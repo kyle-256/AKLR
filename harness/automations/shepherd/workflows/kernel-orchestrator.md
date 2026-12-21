@@ -87,6 +87,7 @@ safe-outputs:
     workflows: [kernel-campaign]
     max: 1
   add-comment:
+    target: "${{ inputs.issue }}"
     max: 1
   steps:
     - name: Allow only the trusted issue and no delivery in the dispatch
