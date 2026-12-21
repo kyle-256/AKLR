@@ -18,7 +18,8 @@ shared=("$src"/shared/*.md)
 ((${#sources[@]})) || { echo "no workflow sources in $src" >&2; exit 1; }
 
 mkdir -p "$stage/$dst/shared" "$stage/$aw"
-cp -p "${sources[@]}" "$dst/run-on-safe.yml" "$stage/$dst/"
+cp -p "${sources[@]}" "$dst/kernel-campaign.yml" "$stage/$dst/"
+cp -p "$src/../playbooks/optimize-and-deliver-kernels.md" "$stage/$dst/shared/"
 ((${#shared[@]} == 0)) || cp -p "${shared[@]}" "$stage/$dst/shared/"
 [[ ! -d $aw ]] || cp -pR "$aw/." "$stage/$aw/"
 [[ ! -f .gitattributes ]] || cp -p .gitattributes "$stage/"
@@ -46,6 +47,7 @@ while IFS= read -r -d '' file; do
   published+=("${file#"$stage"/}")
 done < <({
   find "$stage/$dst" -maxdepth 1 -type f -name '*.lock.yml' -print0
+  [[ ! -f "$stage/$dst/agentics-maintenance.yml" ]] || printf '%s\0' "$stage/$dst/agentics-maintenance.yml"
   find "$stage/$aw" -maxdepth 1 -type f -print0
 } | sort -z)
 [[ ! -f $stage/.gitattributes ]] || published+=(.gitattributes)
