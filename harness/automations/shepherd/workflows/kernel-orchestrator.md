@@ -6,6 +6,8 @@ imports: [shared/optimize-and-deliver-kernels.md]
 inlined-imports: true
 
 on:
+  # The source and playbook live under harness/. compile_workflows.sh --check compares their lock.
+  stale-check: false
   slash_command:
     name: kernel-optimize
     events: [issues, issue_comment]
@@ -44,6 +46,9 @@ timeout-minutes: 15
 permissions:
   contents: read
   issues: read
+
+checkout:
+  pull-request: false
 
 engine:
   id: claude
