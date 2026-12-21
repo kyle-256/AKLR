@@ -2,7 +2,7 @@
 name: kernel-orchestrator
 description: Read an authorized kernel optimization request and dispatch one kernel-campaign run.
 
-imports: [shared/optimize-and-deliver-kernels.md]
+imports: [../playbooks/optimize-and-deliver-kernels.md]
 inlined-imports: true
 
 on:

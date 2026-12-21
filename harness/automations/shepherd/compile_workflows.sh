@@ -19,7 +19,7 @@ shared=("$src"/shared/*.md)
 
 mkdir -p "$stage/$dst/shared" "$stage/$aw"
 cp -p "${sources[@]}" "$dst/kernel-campaign.yml" "$stage/$dst/"
-cp -p "$src/../playbooks/optimize-and-deliver-kernels.md" "$stage/$dst/shared/"
+cp -pR "$src/../playbooks" "$stage/.github/"
 ((${#shared[@]} == 0)) || cp -p "${shared[@]}" "$stage/$dst/shared/"
 [[ ! -d $aw ]] || cp -pR "$aw/." "$stage/$aw/"
 [[ ! -f .gitattributes ]] || cp -p .gitattributes "$stage/"
