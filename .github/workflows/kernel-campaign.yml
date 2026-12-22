@@ -68,6 +68,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: aklr-gpu-mi355x
+    env:
+      GROUP_TARGETS: ${{ toJSON(matrix.targets) }}
+      REQUEST: ${{ needs.plan.outputs.request }}
     container:
       image: ${{ needs.plan.outputs.image }}
     timeout-minutes: 60
@@ -85,10 +88,11 @@ jobs:
           pattern: '{plan-${{ github.run_id }}-*,result-${{ github.run_id }}-*-${{ matrix.group }}}'
           path: artifacts
       - name: Run the test Worker on disjoint devices
-        env:
-          GROUP_TARGETS: ${{ toJSON(matrix.targets) }}
-          REQUEST: ${{ needs.plan.outputs.request }}
-        run: python3 "$SCRIPTS/kernel_worker.py" run
+        uses: ./harness/automations/shepherd/actions/run
+        with:
+          run: python3 "$SCRIPTS/kernel_worker.py" run
+          group: ${{ matrix.group }}
+          targets: ${{ toJSON(matrix.targets) }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

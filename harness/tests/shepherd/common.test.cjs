@@ -7,7 +7,7 @@ const path = require('node:path');
 const common = '../../automations/shepherd/scripts/common';
 const {scenarios, parseTitle, scenarioOf, delegationsOf} = require(`${common}/delegations.cjs`);
 const record = require(`${common}/record.cjs`);
-const dashboard = require(`${common}/dashboard.cjs`);
+const {refresh: dashboard} = require(`${common}/dashboard.cjs`);
 const intake = require(`${common}/intake.cjs`);
 const preflight = require(`${common}/preflight.cjs`);
 

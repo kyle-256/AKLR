@@ -99,10 +99,11 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       contains(fromJSON('["workflow_run", "schedule", "workflow_dispatch"]'), github.event_name)
-    # Each refresh reads every recent run, including those whose events Actions coalesced.
+    # Follows the Workers until none is active, so that their progress shows before a job ends. Each refresh reads
+    # every recent run, including those whose events Actions coalesced.
     concurrency: shepherd-dashboard
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     permissions:
       actions: read
       contents: read
@@ -115,4 +116,4 @@ jobs:
           sparse-checkout: harness/automations/shepherd
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
-          script: await require('./harness/automations/shepherd/scripts/common/dashboard.cjs')({github, context, core})
+          script: await require('./harness/automations/shepherd/scripts/common/dashboard.cjs').follow({github, context, core})

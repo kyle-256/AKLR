@@ -3,11 +3,13 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 
 import contract
+from progress import ProgressReporter
 
 NODE_DEVICES = 8
 PLAN_TARGET_KEYS = {"id", "ranks", "outcome"}
@@ -113,11 +115,15 @@ def run():
         for target in targets
     ]
     outcomes = []
-    for target, process in zip(targets, processes):
-        outcome, goal_met = EXIT_RESULTS.get(process.wait(), ("failure", None))
-        contract.save_result(target, outcome, attempt, goal_met)
-        print(f"{target['id']}: {outcome}", flush=True)
-        outcomes.append(outcome)
+    # Each result is saved as soon as its target ends, whatever the others still do.
+    with ThreadPoolExecutor(contract.MAX_TARGETS) as pool:
+        waiting = {pool.submit(process.wait): target for target, process in zip(targets, processes)}
+        for ended in as_completed(waiting):
+            target = waiting[ended]
+            outcome, goal_met = EXIT_RESULTS.get(ended.result(), ("failure", None))
+            contract.save_result(target, outcome, attempt, goal_met)
+            print(f"{target['id']}: {outcome}", flush=True)
+            outcomes.append(outcome)
     return 0 if set(outcomes) <= set(contract.FINISHED_OUTCOMES) else 1
 
 
@@ -150,11 +156,14 @@ def worker_exit_code(outcome, attempt):
 
 def target(raw_target):
     [checked] = checked_targets([json.loads(raw_target)], GROUP_TARGET_KEYS, {})
+    progress = ProgressReporter()
+    progress.stage(checked["id"], "preparing the GPUs")
     try:
         probe_devices(checked["ranks"])
     except RuntimeError as error:
         print(f"{checked['id']}: device probe failed: {error}", flush=True)
         return 1
+    progress.stage(checked["id"], "GPUs ready")
     return worker_exit_code(checked["outcome"], int(os.environ["GITHUB_RUN_ATTEMPT"]))
 
 

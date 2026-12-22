@@ -54,6 +54,16 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 | 委派或退回的原因 | Ledger `shepherd-decisions`。它在派发之后才写入，不能用来判断是否已派发 |
 | 长期结论 | 原帖中每个 Run 一条的结论评论。Artifact 会过期，Dashboard 只显示最近 7 天 |
 
+### 实时进度
+
+Worker 脚本通过 `progress.py` 的 `ProgressReporter` 上报，`actions/run` 在脚本运行期间发布快照，Dashboard 每分钟读取一次：
+
+- `stage()` 上报阶段，`checkpoint()` 上报恢复点。目标结束由 `contract.save_result()` 自动上报，脚本结束由 `actions/run` 判断。
+- 文字只能是一句简短的英文，不含 Markdown 字符，最长 80 个字符，否则会被忽略。
+- 快照为 Artifact `progress-<run_id>-<attempt>-<group>-<version>`，保留 1 天，每分钟最多一个，内容不变时不上传。
+- 进度只用于展示。结论、重试和唤醒只看 `result` 和报告，上报失败不影响 Worker。
+- GPU Job 不持有写权限。刷新由 `shepherd-events` 在有 Worker 运行时持续进行，不调用模型。
+
 ### 跨 Run 唤醒
 
 Shepherd 派发后即退出，不等待 Worker。Worker 结束后由程序核对，只有需要调整计划时才唤醒模型：
@@ -76,7 +86,7 @@ Shepherd 派发后即退出，不等待 Worker。Worker 结束后由程序核对
 3. **写 Worker 工作流** `workflows/<workflow>.yml`：
    - 只用 `workflow_dispatch` 触发，声明 `request`、`issue`、`targets`、`deliver`、`continues`、`aw_context` 六个输入。
    - `plan`：调用 `contract.save_plan()`，再使用 `actions/preflight`。
-   - `worker`：用 `contract.finished_before()` 跳过已完成的目标，用 `contract.save_result()` 保存结果和 `goal_met`。
+   - `worker`：用 `actions/run` 执行脚本，用 `contract.finished_before()` 跳过已完成的目标，用 `contract.save_result()` 保存结果和 `goal_met`。
    - `report`：调用 `contract.report_main()`，只提供场景自己的字段检查和报告列。
      报告的 Artifact 名使用输出 `artifact`。计划未完成时该 Job 必须失败，唤醒依据 Run 的结论和报告名。
    - `record`：使用 `actions/record` 把结论写回原帖。
@@ -98,6 +108,8 @@ node --test harness/tests/shepherd/*.test.cjs
 | --- | --- | --- | --- |
 | `scripts/common/contract.py` | 计划、结果、断点跳过和报告 | 公共输入、目标 → `plan.json`、`results/`、`report.md` | 无 |
 | `actions/preflight` | 检查 Issue、交付授权和重复请求，保存计划 | `plan.json` → `plan` Artifact | `actions: read`、`issues: read` |
+| `actions/run` | 执行 Worker 脚本并发布实时进度 | 命令、分组、目标 → `progress` Artifact | 无 |
+| `scripts/common/progress.py` | 在 Worker 脚本中上报阶段和恢复点 | 目标、文字 → 进度记录 | 无 |
 | `actions/record` | 把 `report.md` 写入原帖，重试时更新 | Artifact 名、Issue 号 → 一条评论 | `issues: write`、`pull-requests: write` |
 | `scripts/common/delegations.cjs` | 按请求或场景查找委派 | 请求 → 委派列表 | `actions: read` |
 | `scripts/common/wake.cjs` | 核对结束的 Worker，按需唤醒 Shepherd | 最近的 Run → Shepherd Run | `actions: write`、`issues: read`、`pull-requests: read` |

@@ -41,6 +41,7 @@ def test_its_worker_takes_the_common_inputs_and_uses_the_common_steps(name):
     assert COMMON_INPUTS <= set(worker[True]["workflow_dispatch"]["inputs"])
     used = {step.get("uses") for job in worker["jobs"].values() for step in job["steps"]}
     assert "./harness/automations/shepherd/actions/preflight" in used
+    assert "./harness/automations/shepherd/actions/run" in used
     assert "./harness/automations/shepherd/actions/record" in used
 
 

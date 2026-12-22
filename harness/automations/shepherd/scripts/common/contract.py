@@ -16,6 +16,8 @@ import re
 import sys
 from pathlib import Path
 
+from progress import ProgressReporter
+
 MAX_TARGETS = 64
 TARGET_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 REQUEST = re.compile(r"(?:comment|run)-[1-9][0-9]{0,18}")
@@ -138,6 +140,7 @@ def save_result(target, outcome, attempt, goal_met=None, details=None):
     results = Path("results")
     results.mkdir(exist_ok=True)
     (results / f"{target['id']}.json").write_text(json.dumps(result, indent=2) + "\n")
+    ProgressReporter().report(target["id"], target_status(result))
 
 
 def matches(result, target, attempt):
