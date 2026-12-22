@@ -46,8 +46,9 @@ def schema(speedup=None, m=1, contract="gemm@1.0"):
 class Run:
     is_finished = True
 
-    def __init__(self, id, artifacts):
+    def __init__(self, id, artifacts, target="kernel"):
         self.id, self.artifacts, self.repository = id, artifacts, self
+        self.target_ids = {target}
 
     def find_artifact(self, name):
         return self.artifacts.get(name)
@@ -123,9 +124,19 @@ class Request:
         if fields.get("mode") != "acceptance":
             assert self.commit().returncode == 0
             artifacts["round"] = {"round.json": Path("round.json").read_text()}
-        self.runs.append(Run(int(os.environ["GITHUB_RUN_ID"]), artifacts))
+        self.runs.append(Run(int(os.environ["GITHUB_RUN_ID"]), artifacts, "e2e"))
         self.goal_met = result["goal_met"]
         return result["details"]
+
+    def add_interface(self, path):
+        """What a plugin run does meanwhile: a commit of its own on the request's branch."""
+        checkout = self.directory / "plugin"
+        subprocess.run(["git", "clone", "-qb", BRANCH, self.origin, checkout], check=True)
+        (checkout / path).parent.mkdir(parents=True)
+        (checkout / path).write_text("op\n")
+        git(checkout, "add", ".")
+        git(checkout, "commit", "-qm", "op")
+        git(checkout, "push", "-q")
 
     def commit(self):
         script = SCRIPTS / "inference/commit_version.sh"
@@ -187,6 +198,52 @@ def test_a_simulated_request_runs_from_the_baseline_to_final_acceptance(request_
     assert git(request_.origin, "rev-parse", "main") == base
 
 
+def test_a_round_after_a_missed_acceptance_starts_from_the_gain_that_was_accepted(request_):
+    request_.run(simulate={})
+    assert "goal is reached" in request_.run(simulate={"a": 0.11})["next"]
+    request_.run(mode="acceptance", simulate={})
+    results = request_.runs[-1].artifacts["results"]
+    missed = json.loads(results["e2e.json"])
+    missed["details"]["total_gain"] = 0.08
+    results["e2e.json"] = json.dumps(missed)
+
+    again = request_.run(simulate={})
+    assert again["total_gain"] == pytest.approx(0.08) and again["next"] == "the next hotspots"
+    assert Path("results/diagnosis/hotspots.json").is_file() and request_.goal_met
+    after = request_.run(simulate={"b": 0.03})
+    assert after["total_gain"] == pytest.approx(1.08 * 1.03 - 1) and "goal is reached" in after["next"]
+
+
+def test_a_round_after_a_missed_acceptance_profiles_also_when_it_keeps_nothing(request_):
+    request_.run(simulate={})
+    request_.run(simulate={"a": 0.11})
+    request_.run(mode="acceptance", simulate={})
+    request_.run(simulate={"b": -0.05})
+    assert Path("results/diagnosis/hotspots.json").is_file()
+
+
+def test_the_acceptance_names_the_other_concurrencies_that_are_worse():
+    def measured(gain, latency):
+        gains = {"total_token_throughput": gain, "p90_ttft_ms": latency, "p90_tpot_ms": 0.0}
+        return {metric: {"gain": value, "noise": 0.01} for metric, value in gains.items()}
+
+    class Workload:
+        measure = staticmethod(lambda *_, **__: measured(0.12, 0.0))
+        measure_everywhere = staticmethod(
+            lambda *_: {"1": measured(0.05, 0.0), "48": measured(0.12, -0.05), "64": measured(0.1, -0.2)}
+        )
+        accuracy = staticmethod(lambda: "pass")
+
+    noise = dict.fromkeys(("total_token_throughput", "p90_ttft_ms", "p90_tpot_ms"), 0.01)
+    state = {"round": 3, "version": "1", "rounds": [{"commit": "0", "noise": noise}]}
+    target = InferenceScenario.target_type.from_dict({**TARGET, "mode": "acceptance"})
+    result = inference_worker.Acceptance(target, state, Workload).run()
+    # Only the goal's concurrency decides, by its repeated measurement.
+    assert result.goal_met
+    assert result.details["next"] == "accepted; worse at concurrency 64: p90_ttft_ms"
+    assert "worse at concurrency 64" in InferenceScenario().report_columns(target, result)["Next"]
+
+
 def test_two_rounds_in_a_row_without_improvement_end_the_search(request_):
     request_.run(simulate={})
     assert "next hotspots" in request_.run(simulate={"a": 0.0})["next"]
@@ -213,13 +270,13 @@ def test_a_run_takes_every_kernel_that_was_never_tested(request_):
     request_.finish_kernels(21, {new: 1.5})
     every = [(1, KERNEL.format("0")), (20, fast), (20, slow), (21, new)]
 
-    def untested(rounds, directory):
-        found = prepare.collect_candidates(request_.runs, rounds, Path(directory))
+    def untested(rounds):
+        found = prepare.collect_candidates(request_.runs, rounds)
         return [(candidate.run, candidate.path) for candidate in found]
 
-    assert untested([], "first") == every
-    assert (Path("first/21/measured") / new).is_file()
-    assert untested([{"candidates": [{"run": 20, "path": fast}]}], "second") == [every[0], *every[2:]]
+    assert untested([]) == every
+    assert Candidate(21, new).file("measured").is_file()
+    assert untested([{"candidates": [{"run": 20, "path": fast}]}]) == [every[0], *every[2:]]
 
 
 def test_the_first_round_only_completes_the_measurements_of_the_baseline(request_):
@@ -239,6 +296,86 @@ def test_the_first_round_only_completes_the_measurements_of_the_baseline(request
     # A later round takes kernels only: measuring another committed one would move the baseline.
     shutil.rmtree("prepared/candidates")
     assert prepare.prepare_round({}, request_.runs, [{"candidates": []}]) == ([Candidate(2, new)], [])
+
+
+def test_the_baseline_takes_no_measurement_of_another_kernel_than_its_own(request_):
+    committed = KERNEL.format("0")
+    measured = {"measured-schemas": {committed: schema(1.2, m=2)}}
+    request_.runs.append(Run(1, measured))
+    request_.prepare(simulate={})
+    assert prepare.prepare_round({}, request_.runs, []) == ([], [Candidate(1, committed)])
+
+    state = {"round": 1, "version": "0" * 40, "rounds": [], "total_gain": 0.0, "acceptance": None}
+    state |= {"candidates": [], "skipped": [{"run": 1, "path": committed}], "diagnosis": None}
+    profiled = []
+
+    class Workload:
+        measure = staticmethod(
+            lambda *_, **__: dict.fromkeys(
+                inference_worker.METRICS, {"gain": None, "noise": 0.01, "value": 1}
+            )
+        )
+        profile = staticmethod(profiled.append)
+
+    # Nothing is checked out here.
+    request_.monkeypatch.setattr(Version, "create", lambda *_: None)
+    request_.monkeypatch.setattr(inference_worker, "save_patch", lambda *_, **__: None)
+    result = Round(InferenceScenario.target_type.from_dict(TARGET), state, Workload).run()
+    assert "differs" in result.details["trials"][0]["reason"]
+    assert result.details["candidates"] == state["skipped"]
+    assert result.goal_met and profiled
+
+
+def interface_costs(request_, cost):
+    """Every version with another commit than the one before it is slower by the cost."""
+    measure = inference_worker.SimulatedWorkload.measure
+
+    def measure_interface(self, previous, new=None, **options):
+        measured = measure(self, previous, new, **options)
+        if new and new.commit != previous.commit:
+            measured["total_token_throughput"]["gain"] -= cost
+        return measured
+
+    request_.monkeypatch.setattr(inference_worker.SimulatedWorkload, "measure", measure_interface)
+
+
+def decided(details):
+    return [(trial["tested"], trial["kept"]) for trial in details["trials"]]
+
+
+def test_an_interface_that_costs_nothing_stays_and_is_no_round_without_improvement(request_):
+    request_.run(simulate={})
+    request_.add_interface("aklr/plugins/new/contract.py")
+    details = request_.run(simulate={})
+    assert decided(details) == [(["new interfaces"], True)]
+    assert details["improved"] is None and details["rounds_without_improvement"] == 0
+    assert request_.goal_met and Path("results/diagnosis/hotspots.json").is_file()
+    assert "aklr/plugins/new/contract.py" in request_.files()
+    # It was measured once.
+    assert decided(request_.run(simulate={"a": 0.05})) == [(["a"], True)]
+
+
+def test_an_interface_that_costs_time_leaves_the_version_with_its_kernels(request_):
+    request_.run(simulate={})
+    kernel = "aklr/plugins/new/impls/flydsl/k/1.json"
+    request_.add_interface("aklr/plugins/new/contract.py")
+    interface_costs(request_, 0.05)
+    create = prepare.create_candidates
+
+    def create_with_its_kernel(target, run_id):
+        return [*create(target, run_id), Candidate(run_id, kernel)]
+
+    request_.monkeypatch.setattr(prepare, "create_candidates", create_with_its_kernel)
+    details = request_.run(simulate={"a": 0.06})
+    assert decided(details) == [
+        (["new interfaces"], False),
+        (["flydsl/k/1"], False),
+        (["a"], True),
+    ]
+    assert "worse beyond the noise" in details["trials"][0]["reason"]
+    assert details["total_gain"] == pytest.approx(0.06)
+    files = request_.files()
+    assert "aklr/plugins/new/contract.py" not in files and any("a.json" in file for file in files)
 
 
 def test_a_kernel_that_another_one_beats_at_every_point_is_not_tested():
@@ -278,8 +415,10 @@ def run_round(answers, *candidates):
         "round": 2,
         "version": "0" * 40,
         "rounds": [{"noise": noise, "gain": 0.0, "improved": None, "commit": "0" * 40}],
+        "total_gain": 0.0,
+        "acceptance": None,
         "candidates": [],
-        "beaten": [],
+        "skipped": [],
     }
     target = InferenceScenario.target_type.from_dict(TARGET)
     round = Round(target, state, Measurements(*answers))
@@ -331,8 +470,14 @@ def test_kernels_that_are_only_worse_together_keep_the_ones_that_fit():
 
 
 def test_a_kernel_that_is_not_served_or_breaks_the_server_leaves_the_others():
-    round = run_round([NotServed(["a"]), VersionFailed("no"), 0.05, VersionFailed("no")], "a", "b", "c")
+    failed = VersionFailed("no")
+    round = run_round([NotServed(["a"]), failed, 0.05, failed, failed], "a", "b", "c")
     assert decisions(round) == [(["a"], False), (["b", "c"], False), (["b"], True), (["c"], False)]
+
+
+def test_a_single_kernel_that_does_not_run_is_measured_once_more():
+    round = run_round([VersionFailed("no"), 0.05], "a")
+    assert decisions(round) == [(["a"], True)] and len(round.workload.calls) == 2
 
 
 def test_a_failure_of_the_machine_is_no_verdict_on_the_kernels():
@@ -353,14 +498,39 @@ def test_the_commit_keeps_what_another_worker_added_meanwhile(request_):
     request_.run(simulate={})
     request_.prepare(simulate={"a": 0.05})
     assert inference_worker.main() == 0
-    other = request_.directory / "other"
-    subprocess.run(["git", "clone", "-qb", BRANCH, request_.origin, other], check=True)
-    (other / "new_op").touch()
-    git(other, "add", ".")
-    git(other, "commit", "-qm", "op")
-    git(other, "push", "-q")
+    request_.add_interface("aklr/plugins/new/contract.py")
     assert request_.commit().returncode == 0
-    assert "new_op" in request_.files() and any("a.json" in file for file in request_.files())
+    files = request_.files()
+    assert "aklr/plugins/new/contract.py" in files and any("a.json" in file for file in files)
+    # The record names what was measured, so that the next round measures the rest.
+    measured = json.loads(Path("round.json").read_text())["commit"]
+    assert "contract.py" not in git(request_.origin, "ls-tree", "-r", "--name-only", measured)
+    tip = git(request_.origin, "rev-parse", BRANCH)
+    assert request_.commit().returncode == 0
+    assert json.loads(Path("round.json").read_text())["commit"] == measured
+    assert git(request_.origin, "rev-parse", BRANCH) == tip
+
+
+def test_a_change_that_conflicts_with_another_worker_is_not_committed(request_):
+    request_.run(simulate={})
+    request_.prepare(simulate={"a": 0.05})
+    assert inference_worker.main() == 0
+    kernel = next(Path("prepared/candidates").rglob("kernels/**/a.json"))
+    request_.add_interface(str(kernel).split("/kernels/")[1])
+    tip = git(request_.origin, "rev-parse", BRANCH)
+    assert request_.commit().returncode != 0
+    assert git(request_.origin, "rev-parse", BRANCH) == tip
+
+
+def test_a_version_is_checked_out_again_after_its_directory_was_removed(request_):
+    request_.prepare(simulate={})
+    Path("noop.py").touch()
+    request_.monkeypatch.setenv("HOME", str(request_.directory))
+    script = SCRIPTS / "inference/run_on_version.sh"
+    shutil.rmtree("version")
+    done = subprocess.run(["bash", script, "noop.py", "HEAD"], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert Path("version/.git").exists()
 
 
 @pytest.mark.parametrize(

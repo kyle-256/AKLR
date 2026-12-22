@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from inference.decision import METRICS, compound
-from inference.version import CANDIDATES, Candidate
+from inference.version import Candidate
 from inference.workload_cli import NotServed
 
 NOISE = 0.01
@@ -32,7 +32,7 @@ def create_candidates(target, run_id):
     ]
     for candidate in candidates:
         for kind in ("kernels", "measured"):
-            file = candidate.file(kind, CANDIDATES)
+            file = candidate.file(kind)
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(json.dumps({"simulated": candidate.name}) + "\n")
     return candidates
@@ -41,7 +41,8 @@ def create_candidates(target, run_id):
 class SimulatedWorkload:
     def __init__(self, target, state):
         self.gains = target.simulate
-        self.total_gain = compound(round["gain"] for round in state["rounds"])
+        self.is_acceptance = target.mode == "acceptance"
+        self.total_gain = state["total_gain"]
 
     def measure(self, previous, new=None, *, confirm=(), repeats=1):
         not_served = [kernel.path for kernel in confirm if self.gains[kernel.name] is None]
@@ -49,10 +50,10 @@ class SimulatedWorkload:
             raise NotServed(not_served)
         if new is None:
             gain = None
-        elif new.kernels:
-            gain = (1 + self._gain(new)) / (1 + self._gain(previous)) - 1
-        else:
+        elif self.is_acceptance:
             gain = self.total_gain
+        else:
+            gain = (1 + self._gain(new)) / (1 + self._gain(previous)) - 1
         gains = {**dict.fromkeys(METRICS, None if new is None else 0.0), METRICS[0]: gain}
         return {metric: {"gain": gain, "noise": NOISE, "value": 1.0} for metric, gain in gains.items()}
 

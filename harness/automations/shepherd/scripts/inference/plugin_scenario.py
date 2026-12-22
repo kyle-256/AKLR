@@ -25,9 +25,6 @@ class PluginTarget(Target):
     # Ends the target this way, without an agent or a GPU.
     simulate: str | None = None
 
-    # A workload's check asks for it: only the inference target has other modes.
-    mode = "round"
-
     def validate(self):
         super().validate()
         if self.id == TARGET_ID:

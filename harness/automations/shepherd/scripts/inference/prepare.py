@@ -16,6 +16,7 @@ from common.github import Repository
 from common.progress.snapshots import download_results
 from common.runs.worker_run import WorkerRuns
 from common.scenario import PLAN_FILE, set_output
+from inference.inference_scenario import TARGET_ID
 from inference.simulation import create_candidates
 from inference.version import CANDIDATES, MEASURED, PREPARED, VERSION, Candidate
 from inference.workload_cli import group_directory
@@ -50,8 +51,27 @@ def read_artifact(run, name, file):
     return json.loads((directory / file).read_text())
 
 
-def collect_candidates(runs, rounds, directory):
-    """Every kernel that a run delivered and no round has decided on, with its files saved in the directory."""
+def read_result(run, file):
+    """A file of the run's results, or None."""
+    directory = PREPARED / "results" / str(run.id)
+    download_results(run.repository, run.id, directory)
+    return json.loads((directory / file).read_text()) if (directory / file).is_file() else None
+
+
+def read_acceptance(runs):
+    """What the final acceptance measured, when one has ended since the last round."""
+    for run in reversed(runs):
+        if run.find_artifact("round"):
+            return None
+        result = read_result(run, f"{TARGET_ID}.json") if TARGET_ID in run.target_ids else None
+        # A failed step has no accuracy.
+        if result and "accuracy" in result["details"]:
+            return result["details"]
+    return None
+
+
+def collect_candidates(runs, rounds):
+    """Every kernel that a run delivered and no round has decided on, with its files saved in CANDIDATES."""
     decided = [candidate for round in rounds for candidate in round["candidates"]]
     collected = []
     for run in runs:
@@ -59,8 +79,8 @@ def collect_candidates(runs, rounds, directory):
             continue
         for kind, name in KERNEL_ARTIFACTS.items():
             if artifact := run.find_artifact(name):
-                run.repository.download_artifact(artifact, directory / str(run.id) / kind)
-        measured = directory / str(run.id) / "measured"
+                run.repository.download_artifact(artifact, CANDIDATES / str(run.id) / kind)
+        measured = CANDIDATES / str(run.id) / "measured"
         paths = sorted(str(file.relative_to(measured)) for file in measured.rglob("*.json"))
         collected += [
             Candidate(run.id, path) for path in paths if {"run": run.id, "path": path} not in decided
@@ -102,14 +122,23 @@ def read_version_schemas(contracts):
     return [schema for schema in schemas if schema.get("contract_id") in contracts]
 
 
+def is_measured_kernel(candidate):
+    """Whether the version has the kernel that was measured. The branch starts later than the measurement."""
+    file = VERSION / candidate.path
+    measured = json.loads(candidate.file("measured").read_text())
+    return file.is_file() and json.loads(file.read_text())["kernel"] == measured["kernel"]
+
+
 def prepare_round(target, runs, rounds):
-    """The kernels of the next round, and those that are not worth a measurement."""
+    """The kernels of the next round, and those to skip."""
     if target.get("simulate") is not None:
         return create_candidates(target, int(os.environ["GITHUB_RUN_ID"])), []
-    collected = collect_candidates(runs, rounds, CANDIDATES)
+    collected = collect_candidates(runs, rounds)
     if not rounds:
         # Only the measurements that the committed kernels lack belong to the baseline.
-        return [candidate for candidate in collected if not candidate.file("kernels").is_file()], []
+        committed = [candidate for candidate in collected if not candidate.file("kernels").is_file()]
+        measured = [candidate for candidate in committed if is_measured_kernel(candidate)]
+        return measured, [candidate for candidate in committed if candidate not in measured]
     collected = [candidate for candidate in collected if candidate.file("kernels").is_file()]
     schemas = {candidate: json.loads(candidate.file("measured").read_text()) for candidate in collected}
     contracts = {schema["contract_id"] for schema in schemas.values()}
@@ -120,11 +149,9 @@ def prepare_round(target, runs, rounds):
 def read_last_diagnosis(runs):
     for run in reversed(runs):
         if run.find_artifact("round"):
-            directory = PREPARED / "results" / str(run.id)
-            download_results(run.repository, run.id, directory)
-            file = directory / "diagnosis/hotspots.json"
-            if file.is_file():
-                return json.loads(file.read_text())
+            diagnosis = read_result(run, "diagnosis/hotspots.json")
+            if diagnosis:
+                return diagnosis
     return None
 
 
@@ -148,11 +175,21 @@ def main():
     commit = check_out_version(f"shepherd/inference-{request}")
     runs = request_runs(request)
     rounds = read_rounds(runs)
-    state = {"round": len(rounds) + 1, "version": commit, "rounds": rounds, "candidates": [], "beaten": []}
+    acceptance = read_acceptance(runs)
+    measured = acceptance or (rounds[-1] if rounds else {"total_gain": 0.0})
+    state = {
+        "round": len(rounds) + 1,
+        "version": commit,
+        "rounds": rounds,
+        "acceptance": acceptance,
+        "total_gain": measured["total_gain"],
+        "candidates": [],
+        "skipped": [],
+    }
     if target.get("mode") == "round":
-        candidates, beaten = prepare_round(target, runs, rounds)
-        state["candidates"], state["beaten"] = (
-            [vars(kernel) for kernel in kernels] for kernels in (candidates, beaten)
+        candidates, skipped = prepare_round(target, runs, rounds)
+        state["candidates"], state["skipped"] = (
+            [vars(kernel) for kernel in kernels] for kernels in (candidates, skipped)
         )
         state["diagnosis"] = read_last_diagnosis(runs)
     (PREPARED / "state.json").write_text(json.dumps(state, indent=2))

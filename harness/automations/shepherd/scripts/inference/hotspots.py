@@ -63,13 +63,17 @@ def estimate(evidence, speedups, is_last):
     rounds = {file: round for file, round in details.items() if "noise" in round}
     newest = list(rounds.values())[-1]
     diagnoses = [file.parent / "diagnosis/hotspots.json" for file in rounds]
+    # The newest diagnosis with the hotspot gives its share.
     shares = {
         hotspot["id"]: hotspot["share"]
-        for hotspot in read([diagnosis for diagnosis in diagnoses if diagnosis.is_file()][-1])
+        for diagnosis in diagnoses
+        if diagnosis.is_file()
+        for hotspot in read(diagnosis)
     }
-    gain = estimate_gain([(shares[hotspot], speedup) for hotspot, speedup in speedups]) * correction(
-        rounds.values()
-    )
+    # AKLR serves only the best of several kernels of a hotspot.
+    best = dict(sorted(speedups, key=lambda pair: pair[1]))
+    gain = estimate_gain([(shares[hotspot], speedup) for hotspot, speedup in best.items()])
+    gain *= correction(rounds.values())
     is_beyond_noise = gain > CLOSE_TO_NOISE * newest["noise"][newest["metric"]]
     is_goal_near = newest["goal"] is not None and compound([newest["total_gain"], gain]) >= newest["goal"]
     is_worth_it = bool(speedups) and (is_beyond_noise or is_goal_near or is_last)
@@ -78,7 +82,7 @@ def estimate(evidence, speedups, is_last):
 
 def correction(rounds):
     """How much of the estimates so far was measured, at least nothing and at most all."""
-    compared = [round for round in rounds if round["estimate"]]
+    compared = [round for round in rounds if round["estimate"] and round["improved"] is not None]
     estimated = sum(round["estimate"] for round in compared)
     measured = sum(round["gain"] for round in compared)
     return min(max(measured / estimated, 0), 1) if estimated else 1

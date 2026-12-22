@@ -61,6 +61,8 @@ def run(monkeypatch, exported, failing=None, **changes):
 
     def run_in_version(name, *command):
         commands.append(name)
+        if name == "hook tests":
+            Path("tested").write_text("\n".join(command))
         if name == failing:
             raise plugin_worker.StepFailed(f"{name} failed")
         if name == "export":
@@ -104,6 +106,29 @@ def test_an_agent_that_wrote_nothing_is_no_failure_of_the_run(job, monkeypatch):
     Path("plugin/plugin.patch").unlink()
     code, result, commands = run(monkeypatch, [])
     assert code == 0 and result["goal_met"] is False and commands == []
+
+
+def change_patch(path):
+    """Add a file to the agent's patch."""
+    with open("plugin/plugin.patch", "a") as patch:
+        patch.write(f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n")
+        patch.write("@@ -0,0 +1 @@\n+x\n")
+
+
+@pytest.mark.parametrize("path", ["measured/settings.json", "aklr/core/x.py", "tests/conftest.py"])
+def test_a_change_outside_the_plugins_is_refused_before_anything_runs(job, monkeypatch, path):
+    change_patch(path)
+    code, result, commands = run(monkeypatch, [SCHEMA])
+    assert code == 0 and result["goal_met"] is False and commands == []
+    assert path in result["details"]["reason"] and not Path("results/commit.patch").exists()
+
+
+def test_the_tests_of_the_interface_run_with_the_engine_s_own(job, monkeypatch):
+    change_patch("tests/plugins/sglang/test_moe_gate_route.py")
+    change_patch("tests/plugins/sglang/moe_gate_cases.py")
+    run(monkeypatch, [SCHEMA])
+    tests = [name for name in Path("tested").read_text().splitlines() if name.endswith(".py")]
+    assert tests == ["tests/plugins/sglang/test_hook.py", "tests/plugins/sglang/test_moe_gate_route.py"]
 
 
 @pytest.mark.parametrize("ending, goal_met", [("success", True), ("unmet", False)])

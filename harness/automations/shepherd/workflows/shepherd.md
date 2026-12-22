@@ -134,8 +134,8 @@ safe-outputs:
           | (length <= 1 or all(.[]; .inputs.step == "true"))
           and all(.[];
             .ref == null
-            and .inputs.deliver == "false"
-            and .inputs.issue == $issue
+            and (.inputs.deliver // "false") == "false"
+            and (.inputs.issue // "") == $issue
             and .inputs.request == $request
             and (.inputs.continues // "") == $resume
             and (.inputs.targets | fromjson | type) == "array")
@@ -190,7 +190,21 @@ Call `ledger_append` once on `shepherd-decisions` with operation `append`, whate
 run, the issue if there is one, the decision (delegate, ask or stop) and why. It is the history across runs. The plan
 itself is saved by the Worker run.
 
-## Delegate one step of a larger request
+## Delegate
+
+Every Worker takes these inputs, all of them strings. The playbook may add some. Give no `ref`.
+
+- `targets`: the plan, as a compact JSON array.
+- `request`: the supplied request, unchanged, or `run-${{ github.run_id }}` when it is empty.
+- `issue`: the supplied issue number. Leave it out when there is none.
+- `continues`: the Worker run to resume. Leave it out for a new request.
+- `reason`: one sentence on why you delegate this plan.
+- `step`: only as below.
+- `deliver`: leave it out. Only a person may authorize a delivery.
+
+Post no comment after a dispatch: the Worker reports its own progress and its conclusion.
+
+### One step of a larger request
 
 Only when the playbook says that a delegation is one step of a larger request, dispatch it with `step` set to `"true"`.
 You are then woken when it ends, also when it met its goals. Steps may run at the same time: dispatch one Worker for each,

@@ -86,6 +86,8 @@ class InferenceScenario(Scenario):
         (target,) = targets
         if target.simulate is None:
             check_workload(target)
+            if target.mode == "acceptance":
+                check_accuracy(target)
         return [targets]
 
     def report_columns(self, target, result):
@@ -117,15 +119,16 @@ def check_workload(target):
     shown = show_workload(target)
     if shown.returncode:
         raise ValueError(shown.stderr.strip()[-500:])
-    if target.mode == "acceptance":
-        import yaml  # not on every machine that reports
 
-        model, hardware, framework, _ = target.workload.split("/")
-        models = yaml.safe_load(ACCURACY_CONFIG.read_text())["models"]
-        if framework not in models.get(model, {}).get("targets", {}).get(hardware, {}).get("frameworks", []):
-            raise ValueError(
-                f"benchmarks/accuracy/accuracy.yaml has no {model} on {hardware} with {framework}"
-            )
+
+def check_accuracy(target):
+    """Raise ValueError when the accuracy benchmark does not have the target's model."""
+    import yaml  # not on every machine that reports
+
+    model, hardware, framework, _ = target.workload.split("/")
+    models = yaml.safe_load(ACCURACY_CONFIG.read_text())["models"]
+    if framework not in models.get(model, {}).get("targets", {}).get(hardware, {}).get("frameworks", []):
+        raise ValueError(f"benchmarks/accuracy/accuracy.yaml has no {model} on {hardware} with {framework}")
 
 
 def percent(gain):

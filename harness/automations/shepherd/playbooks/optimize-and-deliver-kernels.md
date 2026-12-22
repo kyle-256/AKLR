@@ -72,13 +72,9 @@ call `noop` with the same explanation.
 
 ## Dispatch
 
-When the plan is complete, call `kernel_campaign` once, or once for each step as below, with no `ref` and with exactly
-these string inputs: `request` is the supplied request, unchanged, `issue` is the supplied issue number or an empty
-string, `continues` is the Worker run to resume or an empty string, `reason` is one sentence on why you
-delegate this plan, `targets` is the plan as compact JSON, `deliver` is `"false"`. Only a maintainer dispatching `kernel-campaign` directly may
-authorize delivery. Post no comment after a dispatch: the campaign reports its own progress and
-records its conclusion on the issue. A request of its own has one campaign at a time: a second
-dispatch is refused unless it continues the latest one after it ended.
+When the plan is complete, call `kernel_campaign` once, or once for each step as below. Only a maintainer dispatching
+`kernel-campaign` directly may authorize delivery. A request of its own has one campaign at a time: a second dispatch is
+refused unless it continues the latest one after it ended.
 
 When the kernels are one step of an inference request, add two inputs. `step` is `"true"`. `branch` is the request's work
 branch, `shepherd/inference-<request>`: the campaign then reads its files, starts and compares on the newest commit of that

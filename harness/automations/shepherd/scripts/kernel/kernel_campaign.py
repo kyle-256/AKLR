@@ -279,7 +279,8 @@ class KernelCampaign:
         """What a saved state depends on. After a change of any of these the campaign starts over."""
         inputs = [
             json.dumps(self.schema).encode(),
-            json.dumps(self.schema_file.kernel).encode(),
+            # Only then, so that the states saved before a schema could have a kernel still match.
+            *([json.dumps(self.schema_file.kernel).encode()] if self.schema_file.has_kernel else []),
             (CODE / "stack.json").read_bytes(),
             self.target.backend.encode(),
             (self.target.starting_kernel or "").encode(),

@@ -1,5 +1,6 @@
 """The whole campaign of one target, with stand-ins for the commands it runs and without other users."""
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -280,6 +281,12 @@ def test_a_later_run_resumes_the_saved_state_unless_the_schema_changed(campaign,
     (tmp_path / "repo/stack.json").write_text('{"aiter": "new"}')
     assert campaign(session).run().status == "success"
     assert "prepare" in campaign.commands()
+
+
+def test_a_campaign_saved_before_schemas_could_have_a_kernel_is_still_resumed(campaign):
+    task = {"name": "gemm", "workloads": WORKLOADS, "kernel": {"sources": []}}
+    saved = b"\0".join([json.dumps(task).encode(), b"{}", b"flydsl", b""])
+    assert campaign()._fingerprint() == hashlib.sha256(saved).hexdigest()
 
 
 def test_a_later_run_of_the_same_request_gets_no_new_time_limit(campaign, monkeypatch, tmp_path):

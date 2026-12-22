@@ -28,9 +28,13 @@ class Candidate:
     def name(self):
         return self.path.split("/impls/")[-1].removesuffix(".json")
 
-    def file(self, kind, directory=CANDIDATES):
+    @property
+    def op(self):
+        return self.path.split("/impls/")[0]
+
+    def file(self, kind):
         """Its schema in the artifact `kernels` or, with the measurements, `measured`."""
-        return directory / str(self.run) / kind / self.path
+        return CANDIDATES / str(self.run) / kind / self.path
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,11 @@ class Version:
     kernels: tuple = ()
     # {"arguments" | "env": {name: value}}, on top of the ones that the commit has.
     settings: dict = field(default_factory=dict)
+
+    def has(self, path):
+        """Whether its commit has the path."""
+        command = ["git", "cat-file", "-e", f"{self.commit}:{path}"]
+        return subprocess.run(command, capture_output=True).returncode == 0
 
     def with_kernels(self, kernels):
         return replace(self, kernels=(*self.kernels, *kernels))
@@ -86,10 +95,10 @@ def merge_settings(*settings):
     return merged
 
 
-def save_patch(checkout, added=(".",)):
-    """Save what is staged in the checkout and the added files, for commit_version.sh."""
+def save_patch(checkout, added=(".",), base="HEAD"):
+    """Save how what is staged in the checkout and the added files differ from the base, for commit_version.sh."""
     subprocess.run(["git", "-C", checkout, "add", *added], check=True)
-    command = ["git", "-C", checkout, "diff", "--cached", "--binary", "--no-renames"]
+    command = ["git", "-C", checkout, "diff", "--cached", "--binary", "--no-renames", base]
     PATCH.parent.mkdir(exist_ok=True)
     PATCH.write_bytes(subprocess.run(command, check=True, capture_output=True).stdout)
 

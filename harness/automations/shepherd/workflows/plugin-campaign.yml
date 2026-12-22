@@ -37,8 +37,6 @@ permissions: {}
 env:
   SCRIPTS: harness/automations/shepherd/scripts/inference
   SHEPHERD_REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
-  # AMD-AGI/TraceLens.
-  TRACELENS_COMMIT: 5b44f45f4d83a9ff7650a98e26f320075a88e9b3
 
 jobs:
   plan:
@@ -59,7 +57,6 @@ jobs:
       version: ${{ fromJSON(steps.prepare.outputs.version || '""') }}
       runner: ${{ fromJSON(steps.prepare.outputs.runner || '""') }}
       container: ${{ steps.prepare.outputs.container }}
-      tracelens: ${{ env.TRACELENS_COMMIT }}
     steps:
       # With every branch, for the request's own.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -116,8 +113,6 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     permissions:
       contents: read
-    outputs:
-      confirmed: ${{ steps.patch.outputs.found }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -135,16 +130,13 @@ jobs:
           name: plugin
       - uses: ./harness/automations/shepherd/actions/run
         with:
-          run: bash "$SCRIPTS/run_on_version.sh" "$SCRIPTS/plugin_worker.py" "$VERSION" "$TRACELENS_COMMIT"
+          run: bash "$SCRIPTS/run_on_version.sh" "$SCRIPTS/plugin_worker.py" "$VERSION"
           group: 0
           minutes: 420
-      # Only an interface that the workload calls leaves one.
-      - id: patch
-        run: echo "found=$([[ -s results/commit.patch ]] && echo true)" >> "$GITHUB_OUTPUT"
 
   commit:
     needs: [plan, worker]
-    if: ${{ !cancelled() && needs.worker.result == 'success' && needs.worker.outputs.confirmed == 'true' }}
+    if: ${{ !cancelled() && needs.worker.result == 'success' }}
     # Every Worker that commits to the request's branch, one after the other.
     concurrency:
       group: shepherd-branch-${{ inputs.request || github.run_id }}

@@ -19,6 +19,7 @@ from inference.version import VERSION, Version, save_patch
 from inference.workload_cli import VersionFailed, WorkloadCli
 
 AGENT_PATCH = Path("plugin/plugin.patch")
+ALLOWED = ("aklr/plugins/", "tests/plugins/")
 
 
 class StepFailed(RuntimeError):
@@ -35,16 +36,20 @@ class PluginCheck:
         if not AGENT_PATCH.is_file():
             raise StepFailed("the agent wrote no interface; its answer is in the summary of the run")
         subprocess.run(["git", "apply", "--index", AGENT_PATCH.resolve()], cwd=VERSION, check=True)
+        changed = run_git("diff", "--cached", "--no-renames", "--name-only").splitlines()
+        if refused := [path for path in changed if not path.startswith(ALLOWED)]:
+            raise StepFailed(f"the agent changed files outside the plugins: {', '.join(refused)}")
         framework = self.target.workload.split("/")[2]
+        own_tests = [path for path in changed if Path(path).match("test_*.py") and (VERSION / path).is_file()]
         self._stage("hook tests")
-        run_in_version("hook tests", "pytest", "-q", f"tests/plugins/{framework}/test_hook.py")
+        run_in_version("hook tests", "pytest", "-q", f"tests/plugins/{framework}/test_hook.py", *own_tests)
         self._stage("running the workload")
         calls, schemas = self.directory / "calls", self.directory / "schemas"
         WorkloadCli(self.target, self.directory).export_calls(self._commit(), calls)
         run_in_version(
             "export", "aklr", "export", "--from", calls, "--to", schemas, "--language", self.target.language
         )
-        added = self._add_schemas(schemas)
+        added = self._add_schemas(schemas, changed)
         if not added:
             raise StepFailed("the workload does not call the new interface")
         run_in_version("export check", "aklr", "export", "check")
@@ -59,9 +64,8 @@ class PluginCheck:
         tree = run_git("write-tree")
         return Version(run_git(*identity, "commit-tree", tree, "-p", "HEAD", "-m", "interface"))
 
-    def _add_schemas(self, exported):
+    def _add_schemas(self, exported, changed):
         """Copy the exported schemas of the ops that the agent changed to their place. Returns their paths."""
-        changed = run_git("diff", "--cached", "--name-only").splitlines()
         added = []
         for file in sorted(exported.rglob("*.json")):
             path = file.relative_to(exported)

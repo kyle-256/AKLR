@@ -20,6 +20,7 @@ from inference.workload_cli import TRACES, NotServed, VersionFailed, WorkloadCli
 NOISE_REPEATS = 3
 # How often both versions are measured again after a first pair that was too close to the noise.
 CLOSE_REPEATS = 2
+INTERFACES = ["new interfaces"]
 
 
 class Round:
@@ -29,27 +30,37 @@ class Round:
         self.target = target
         self.state = state
         self.workload = workload
-        self.start = self.current = Version(state["version"])
-        self.noise = state["rounds"][0]["noise"] if state["rounds"] else None
+        rounds = state["rounds"]
+        self.head = Version(state["version"])
+        # What the last round measured. A plugin run may have moved the branch since.
+        self.start = self.current = Version(rounds[-1]["commit"]) if rounds else self.head
+        self.noise = rounds[0]["noise"] if rounds else None
+        self.has_tests = bool(rounds and (state["candidates"] or state["skipped"] or target.settings))
         self.trials = []
         self.gain = 0.0
 
     def run(self):
         candidates = [Candidate(**candidate) for candidate in self.state["candidates"]]
         baseline = {}
-        if self.noise is None:
+        is_first = self.noise is None
+        for skipped in self.state["skipped"]:
+            reason = (
+                "differs from the measured kernel" if is_first else "another kernel is as fast at every Point"
+            )
+            self._drop([Candidate(**skipped).name], reason)
+        if is_first:
             baseline = self._measure_baseline(candidates)
         else:
-            for beaten in self.state["beaten"]:
-                self._drop([Candidate(**beaten).name], "another kernel is as fast at every Point")
+            candidates = self.test_interfaces(candidates)
             self._report(f"measuring {len(candidates)} kernels")
             self.test_kernels(candidates)
             self.test_settings()
         details = {**self._summarize(), **baseline}
         is_reached = self.target.goal is not None and details["total_gain"] >= self.target.goal
-        is_dropped = bool(self.trials) and self.current == self.start
-        # A version that did not change keeps its trace, and one that reached the goal needs none.
-        if not is_dropped and not is_reached:
+        is_dropped = self.has_tests and self.current == self.start
+        # A version that did not change keeps its trace, and one that reached the goal needs none. The version that
+        # missed the final acceptance has none yet.
+        if self.state["acceptance"] or not (is_dropped or is_reached):
             self._report("profiling")
             try:
                 self.workload.profile(self.current)
@@ -58,8 +69,8 @@ class Round:
                 details["next"] = f"no complete trace: {describe(error)}"
         with tempfile.TemporaryDirectory() as directory:
             self.current.create(Path(directory))
-            save_patch(Path(directory, "checkout"))
-        is_valid = details["improved"] is not None or not self.trials
+            save_patch(Path(directory, "checkout"), base=self.head.commit)
+        is_valid = details["improved"] is not None or not self.has_tests
         return Result(
             target=self.target,
             outcome=Outcome.SUCCESS,
@@ -75,30 +86,53 @@ class Round:
         self.noise = {metric: measured[metric]["noise"] for metric in METRICS}
         return {"baseline": {metric: measured[metric]["value"] for metric in METRICS}}
 
+    def test_interfaces(self, kernels):
+        """Keep the interfaces that plugin runs committed since the last round unless they cost time by themselves.
+
+        Returns the kernels that are left to test.
+        """
+        if self.head == self.start:
+            return kernels
+        self._report("measuring the new interfaces")
+        if self._test(self.head, INTERFACES):
+            return kernels
+        lost = [kernel for kernel in kernels if self.head.has(kernel.op) and not self.start.has(kernel.op)]
+        for kernel in lost:
+            self._drop([kernel.name], "its interface was dropped")
+        return [kernel for kernel in kernels if kernel not in lost]
+
     def test_kernels(self, kernels):
         """Keep the kernels together unless they make the version worse, else each one that does not."""
         if not kernels:
             return
-        new = self.current.with_kernels(kernels)
+        names = [kernel.name for kernel in kernels]
+        is_single = len(kernels) == 1
         try:
-            comparison = self._compare(new, confirm=kernels)
-            worse = comparison.worse_metrics
-            reason = f"worse beyond the noise: {', '.join(worse)}" if worse else None
+            new = self.current.with_kernels(kernels)
+            is_kept = self._test(new, names, confirm=kernels, attempts=2 if is_single else 1)
         except NotServed as error:
             unused = [kernel for kernel in kernels if kernel.path in error.paths]
             self._drop([kernel.name for kernel in unused], "AKLR did not serve it")
             self.test_kernels([kernel for kernel in kernels if kernel not in unused])
             return
-        except VersionFailed as error:
-            comparison, reason = None, describe(error)
-        names = [kernel.name for kernel in kernels]
-        if reason is None:
-            self._keep(new, names, comparison)
-            return
-        self._drop(names, reason, comparison)
-        if len(kernels) > 1:
+        if not is_kept and not is_single:
             for kernel in kernels:
                 self.test_kernels([kernel])
+
+    def _test(self, new, names, confirm=(), attempts=2):
+        """Keep the new version unless it is worse, or fails to run in every attempt. Returns whether it was kept."""
+        try:
+            comparison = self._compare(new, confirm)
+        except VersionFailed as error:
+            if attempts > 1:
+                return self._test(new, names, confirm, attempts - 1)
+            self._drop(names, describe(error))
+            return False
+        if comparison.worse_metrics:
+            self._drop(names, f"worse beyond the noise: {', '.join(comparison.worse_metrics)}", comparison)
+            return False
+        self._keep(new, names, comparison)
+        return True
 
     def test_settings(self):
         for setting in self.target.settings:
@@ -144,19 +178,19 @@ class Round:
 
     def _summarize(self):
         rounds = self.state["rounds"]
-        is_measured = any(trial["gains"] or trial["kept"] for trial in self.trials)
+        is_measured = any(trial["gains"] for trial in self.trials if trial["tested"] != INTERFACES)
         improved = self.gain > self.noise[self.target.metric] if is_measured else None
         without_improvement = rounds[-1]["rounds_without_improvement"] if rounds else 0
         if improved is not None:
             without_improvement = 0 if improved else without_improvement + 1
-        total_gain = compound([*(round["gain"] for round in rounds), self.gain])
+        total_gain = compound([self.state["total_gain"], self.gain])
         kept = [name for trial in self.trials if trial["kept"] for name in trial["tested"]]
         return {
             "round": self.state["round"],
             "metric": self.target.metric,
             "goal": self.target.goal,
             "version": self.state["version"],
-            "candidates": [*self.state["candidates"], *self.state["beaten"]],
+            "candidates": [*self.state["candidates"], *self.state["skipped"]],
             "trials": self.trials,
             "noise": self.noise,
             "estimate": self.target.estimate,
@@ -178,14 +212,17 @@ class Round:
                 (TRACES / "previous_hotspots.json").write_text(json.dumps(self.state["diagnosis"], indent=2))
 
     def _report(self, activity):
-        total = compound([*(round["gain"] for round in self.state["rounds"]), self.gain])
+        total = compound([self.state["total_gain"], self.gain])
         ProgressReporter().stage(
             self.target.id, describe_progress(self.state["round"], total, self.target, activity)
         )
 
 
 class Acceptance:
-    """Measure the original baseline against the accumulated version, everywhere, and its accuracy."""
+    """Measure the original baseline against the accumulated version, everywhere, and its accuracy.
+
+    The goal's concurrency decides. The others are only reported.
+    """
 
     def __init__(self, target, state, workload):
         self.target = target
@@ -212,9 +249,13 @@ class Acceptance:
             failures.append(f"{percent(at_goal.gain)} misses the goal of {percent(self.target.goal)}")
         if accuracy != "pass":
             failures.append(f"the accuracy is {accuracy}")
+        verdict = [f"not accepted: {'; '.join(failures)}" if failures else "accepted"]
         points = {f"concurrency {self.target.concurrency}, repeated": at_goal}
         for concurrency, metrics in everywhere.items():
-            points[f"concurrency {concurrency}"] = compare(self.target.metric, metrics, rounds[0]["noise"])
+            point = compare(self.target.metric, metrics, rounds[0]["noise"])
+            points[f"concurrency {concurrency}"] = point
+            if point.worse_metrics and concurrency != str(self.target.concurrency):
+                verdict.append(f"worse at concurrency {concurrency}: {', '.join(point.worse_metrics)}")
         details = {
             "round": self.state["round"] - 1,
             "metric": self.target.metric,
@@ -231,7 +272,7 @@ class Acceptance:
                 }
                 for name, point in points.items()
             ],
-            "next": f"not accepted: {'; '.join(failures)}" if failures else "accepted",
+            "next": "; ".join(verdict),
         }
         return Result(target=self.target, outcome=Outcome.SUCCESS, goal_met=not failures, details=details)
 

@@ -1,10 +1,12 @@
 #!/bin/bash
 # Run a Worker script with the accumulated version checked out and, on a GPU machine, installed into the image.
-# usage: run_on_version.sh <script> <commit> <TraceLens commit>
+# usage: run_on_version.sh <script> <commit> [TraceLens commit]
 set -euo pipefail
 
-script=$1 commit=$2 tracelens=$3
+script=$1 commit=$2 tracelens=${3:-}
 git config --global --add safe.directory '*'
+# An earlier job on this machine may have left its entry.
+git worktree prune
 git worktree add --quiet --detach version "$commit"
 # A simulated target has no image.
 if [[ -f prepared/install.env ]]; then
@@ -18,8 +20,10 @@ if [[ -f prepared/install.env ]]; then
   . /tmp/aklr-cache/aklr.env
   set +a
   export AKLR_EXECUTION_FILE=$PWD/prepared/execution.json HF_HUB_CACHE=/mnt/hf_cache HF_HUB_OFFLINE=1
-  git clone --quiet https://github.com/AMD-AGI/TraceLens /tmp/tracelens
-  git -C /tmp/tracelens checkout --quiet --detach "$tracelens"
+  if [[ -n $tracelens ]]; then
+    git clone --quiet https://github.com/AMD-AGI/TraceLens /tmp/tracelens
+    git -C /tmp/tracelens checkout --quiet --detach "$tracelens"
+  fi
 fi
 python3 "$script"
 # The repository may be public.

@@ -65,6 +65,15 @@ def test_a_worker_takes_the_common_inputs_and_uses_the_common_steps(name):
     )
 
 
+@pytest.mark.parametrize("name", WORKERS)
+def test_a_step_in_a_container_needs_no_bash_of_its_shell(name):
+    # GitHub runs it with sh there, unless the step names a shell.
+    worker = yaml.safe_load((SHEPHERD / f"workflows/{name}.yml").read_text())
+    for job in worker["jobs"].values():
+        for step in job.get("steps", []) if "container" in job else []:
+            assert step.get("run", "bash ").startswith("bash "), step
+
+
 def test_the_common_code_names_no_scenario():
     common = [
         path
@@ -182,6 +191,8 @@ TRUSTED = {
         ({}, True),
         ({"continues": ""}, False),
         ({"deliver": "true"}, False),
+        ({"deliver": None}, True),
+        ({"issue": None}, False),
         ({"issue": "43"}, False),
         ({"request": "comment-8"}, False),
         ({"targets": "{}"}, False),
@@ -199,6 +210,14 @@ def test_shepherd_may_dispatch_only_for_the_trusted_request(tmp_path, changes, a
     output.write_text(json.dumps({"items": [{"type": "dispatch_workflow", "inputs": {**inputs, **changes}}]}))
     code, _ = bash(GUARD, tmp_path, GH_AW_AGENT_OUTPUT=str(output), **TRUSTED)
     assert (code == 0) == allowed
+
+
+def test_a_request_without_an_issue_may_leave_the_issue_out(tmp_path):
+    inputs = {"request": "comment-7", "continues": "10", "targets": "[]"}
+    output = tmp_path / "output.json"
+    output.write_text(json.dumps({"items": [{"type": "dispatch_workflow", "inputs": inputs}]}))
+    code, _ = bash(GUARD, tmp_path, GH_AW_AGENT_OUTPUT=str(output), **{**TRUSTED, "TRUSTED_ISSUE": ""})
+    assert code == 0
 
 
 @pytest.mark.parametrize(

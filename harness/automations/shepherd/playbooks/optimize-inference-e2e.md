@@ -65,7 +65,9 @@ Every dispatch but the final acceptance is a step: set `step` to `"true"`.
 
    When there are any, dispatch `kernel_campaign` with one target `{"id": "baseline", "measure": [...]}`, without
    `branch` because it does not exist yet, and wait for it.
-2. **First round.** Dispatch `inference_campaign`. It measures the baseline and its noise, and diagnoses it.
+2. **First round.** Dispatch `inference_campaign`. It measures the baseline and its noise, and diagnoses it. A kernel
+   that its results say `differs from the measured kernel` was changed on `main` meanwhile: AKLR does not serve it in the
+   baseline. Name it in your report.
 3. **Look up every hotspot.** The diagnosis does not know AKLR. For each hotspot with `confidence` `confirmed` and a
    `max_gain` above the noise, find out whether AKLR has an interface for its call site, shapes and dtypes: step 1 of
    `harness/skills/add-aklr-plugin/SKILL.md` says how, without its run of the workload. A `hypothesis` starts no work.
@@ -76,7 +78,8 @@ Every dispatch but the final acceptance is a step: set `step` to `"true"`.
      different backends.
    - without one: `plugin_campaign`, as below. When it met its goal, its report names the schemas for `kernel_campaign`.
 5. **Decide on an end-to-end run whenever a kernel run ends.** Give the slowest speedup of each untested kernel by its
-   hotspot, over the served kernel, or over the baseline where AKLR serves none, and `--last` when no kernel or plugin run is left:
+   hotspot, over the served kernel, or over the baseline where AKLR serves none, and `--last` when no kernel or plugin run
+   is left. The command counts only the best kernel of each hotspot:
 
    ```bash
    python3 harness/automations/shepherd/scripts/inference/hotspots.py estimate \
@@ -100,18 +103,31 @@ from `hotspots.json`, unchanged) and `language` (`flydsl` by default, `triton` o
 schemas only when the workload calls it. When it did not, read its report before you try once more, and never start kernel work
 on it.
 
+A plugin run that failed although its result met the goal could not commit: its change conflicts with another one on the
+branch. Dispatch the plugin step again, which starts from the newest version. `/shepherd retry` would conflict again.
+
+The next round first measures the interfaces that were added since the last one, without new kernels. Where they alone make
+the version worse, the round takes all of them off the branch and drops their kernels: the row `new interfaces` of its
+results says by how much. An interface has to be free until a kernel is served, so the route does too much before it
+decides. Dispatch the plugin step again with the measured cost in `reason`, one interface at a time when there were
+several, and start kernel work on it only after a round kept it. Do not wait for kernel runs of the dropped interface. After
+a second drop leave the hotspot and report it.
+
 ## The end
 
 Go to final acceptance when a round's `next` says so, or when every remaining `max_gain` is below the noise or outside of what
 is allowed. Wait first for the end-to-end step that is running. Kernel runs that are still working do not matter.
 
 Dispatch `inference_campaign` with `mode` `acceptance` and without `step`. It measures the original baseline and the
-accumulated version at every concurrency, repeats the goal's, and runs the accuracy benchmark. It completes the request when
-the goal is reached, nothing is worse and the accuracy passes.
+accumulated version at every concurrency, repeats the goal's, and runs the accuracy benchmark. It completes the request when,
+at the goal's concurrency, the goal is reached and no other metric is worse, and the accuracy passes. Other concurrencies do
+not decide: `next` names those that are worse. Pass them on to the user.
 
 When it did not:
 
-- the goal was thought to be reached, and directions are left: go on with a round.
+- only the gain is too small, and directions are left: go on with a round, also without new kernels. It starts from the gain
+  that the acceptance measured and profiles the version again.
+- another metric is worse or the accuracy did not pass: say so with `add_comment` and ask. No round finds the cause.
 - no direction was left: finish. Report with `add_comment` the gain of the best version, the gap to the goal, what limits
   the workload now and which permission would help.
 
