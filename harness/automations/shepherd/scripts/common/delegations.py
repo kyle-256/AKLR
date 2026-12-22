@@ -12,15 +12,23 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from common.github_api import GitHubApi
 
 MAX_CONTINUATIONS = 3
 SHEPHERD = "shepherd.lock.yml"
+EVENTS = Path(__file__).resolve().parents[2] / "workflows/shepherd-events.yml"
 BOT = "github-actions[bot]"
 # The run-name of every Worker workflow, and of Shepherd, which adds the Worker attempt it was woken for.
 TITLE = re.compile(r"[^#]+ #(\d+) \(((?:comment|run)-\d+)\)(?: resumes (\d+-\d+))?")
 CONTROL = re.compile(r"/shepherd (pause|resume|cancel|retry) ([1-9]\d*)")
+
+
+def worker_workflows():
+    """The Worker workflow of every scenario: those whose runs shepherd-events.yml listens to."""
+    names = re.search(r"^    workflows: \[(.+)\]$", EVENTS.read_text(), re.M)[1]
+    return [f"{name.strip()}.yml" for name in names.split(",")]
 
 
 class Refused(Exception):
@@ -54,23 +62,16 @@ class Delegations:
         self.all = []
         # The Shepherd runs woken for each Worker attempt.
         self.wakes = {}
-        for run in github.list(
-            "actions/runs?event=workflow_dispatch&branch=main&per_page=100", "workflow_runs"
-        ):
-            title = TITLE.fullmatch(run["display_title"])
-            if not title:
-                continue
-            issue, request, woken_for = title.groups()
-            if run["path"].endswith(f"/{SHEPHERD}"):
-                if woken_for:
-                    self.wakes.setdefault(woken_for, []).append(run["id"])
-                continue
+        for title, run in self._runs(SHEPHERD):
+            if title[3]:
+                self.wakes.setdefault(title[3], []).append(run["id"])
+        for title, run in (found for workflow in worker_workflows() for found in self._runs(workflow)):
             self.all.append(
                 Delegation(
                     id=run["id"],
                     attempt=run["run_attempt"],
-                    request=request,
-                    issue=int(issue),
+                    request=title[2],
+                    issue=int(title[1]),
                     finished=run["status"] == "completed",
                     conclusion=run["conclusion"],
                     by_shepherd=run["actor"]["type"] == "Bot",
@@ -78,6 +79,16 @@ class Delegations:
                 )
             )
         self.all.sort(key=lambda delegation: delegation.id)
+
+    def status(self, delegation):
+        """How the run stands, for people."""
+        if not delegation.finished:
+            return "running"
+        if delegation.conclusion == "cancelled":
+            return "paused or cancelled"
+        if delegation.conclusion != "success":
+            return "failed"
+        return "goals open" if self._left_goal_open(delegation) else "every goal met"
 
     def of_request(self, request):
         """The request's delegations, oldest first. A run refused before it saved a plan delegated nothing."""
@@ -119,9 +130,7 @@ class Delegations:
             return "a person stopped it"
         if not delegation.by_shepherd:
             return "a person dispatched it and decides what follows"
-        if delegation.conclusion == "success" and f"goals-open-{delegation.attempt}" not in self._artifacts(
-            delegation
-        ):
+        if delegation.conclusion == "success" and not self._left_goal_open(delegation):
             return "it met its goals"
         if self.of_request(delegation.request)[-1:] != [delegation]:
             return "it is not the request's latest delegation"
@@ -204,6 +213,17 @@ class Delegations:
             if str(delegation.id) == run_id:
                 return delegation
         raise Refused(f"run {run_id} is not a Worker run on main")
+
+    def _runs(self, workflow):
+        """The workflow's dispatched runs on main whose title names a request, each after its parsed title."""
+        path = f"actions/workflows/{workflow}/runs?event=workflow_dispatch&branch=main&per_page=100"
+        titles = [
+            (TITLE.fullmatch(run["display_title"]), run) for run in self.github.list(path, "workflow_runs")
+        ]
+        return [(title, run) for title, run in titles if title]
+
+    def _left_goal_open(self, delegation):
+        return f"goals-open-{delegation.attempt}" in self._artifacts(delegation)
 
     def _artifacts(self, delegation):
         artifacts = self.github.list(f"actions/runs/{delegation.id}/artifacts?per_page=100", "artifacts")

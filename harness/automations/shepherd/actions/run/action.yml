@@ -1,7 +1,8 @@
 name: Shepherd run
 description: >-
-  Run a Worker's script on its group of targets: restore what earlier attempts finished, publish progress meanwhile and
-  save results/. The script inherits the job's environment. Needs a checkout and no permission of its own.
+  Run a Worker's script on its group of targets: restore what earlier attempts finished, publish progress as the script
+  reports it and save results/. The script inherits the job's environment without this action's credentials. Needs a
+  checkout and, to have the dashboard redrawn, actions write.
 inputs:
   run:
     description: The shell command
@@ -9,6 +10,8 @@ inputs:
   group:
     description: The planned group this job runs
     required: true
+  issue:
+    description: The issue or pull request whose dashboard shows the progress (empty for none)
 runs:
   using: composite
   steps:
@@ -31,14 +34,16 @@ runs:
       env:
         RUN: ${{ inputs.run }}
         GROUP: ${{ inputs.group }}
+        ISSUE: ${{ inputs.issue }}
       with:
         script: |
           const directory = `${process.env.RUNNER_TEMP}/shepherd-progress`;
           const client = await import(`${directory}/node_modules/@actions/artifact/lib/artifact.js`)
             .then(sdk => new sdk.DefaultArtifactClient())
             .catch(error => { core.warning(`No progress is published: ${error.message}`); });
-          await require('./harness/automations/shepherd/scripts/common/publish.cjs')({context, core},
-            {command: process.env.RUN, group: process.env.GROUP, directory, client});
+          const {ProgressPublisher} = require('./harness/automations/shepherd/scripts/common/publish.cjs');
+          const {GROUP: group, ISSUE: issue, RUN: command} = process.env;
+          await new ProgressPublisher({github, context, core}, {group, issue, directory, client}).run(command);
     - if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:

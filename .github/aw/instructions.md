@@ -44,6 +44,14 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 - **续派**：以事件驱动。Worker Run 结束时触发 `shepherd-events.yml`，有目标未达标就唤醒一次 Shepherd。每次事件都会核对
   最近一周的 Run，补上漏掉的事件，每 6 小时的定时任务只作兜底。最多续派 3 次，之后由 Shepherd 请人决定。
   人直接派发、暂停或取消的 Run 不唤醒。
+- **进度**：以事件驱动。脚本调用 `ProgressReporter`，`ProgressPublisher` 发现变化后上传快照，成功后派发
+  `shepherd-dashboard.yml` 重绘评论，30 秒内的变化合并为一次。Run 排队、开始和结束由 `shepherd-events.yml` 通知。
+  脚本不需要凭据：
+
+  ```bash
+  python3 harness/automations/shepherd/scripts/common/progress.py stage <target> <阶段>
+  python3 harness/automations/shepherd/scripts/common/progress.py checkpoint <target> <恢复点>
+  ```
 - **Artifact**：`plan`、`result-<group>`、`report` 每个 Run 各一份，重试时覆盖。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。`progress-*` 只用于展示，保留 1 天。
 
 ## 3. 接入新场景
@@ -51,7 +59,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 1. **写 Playbook**：说明适用范围、`targets` 字段、缺少条件时如何澄清、停止条件和交付条件。
 2. **声明场景** `scripts/<场景>/`：继承 `Target` 增加字段和检查，继承 `Scenario` 提供标题、工作流名、分组和报告列。
 3. **写 Worker 脚本**：用 `job_targets()` 读取目标，用 `finished()` 跳过已完成的，每个目标结束后立即 `record()`。
-4. **写 Worker 工作流**：参照 `workflows/kernel-campaign.yml`，包含 `plan`、`worker`、`dashboard`、`finish` 四个 Job。
+4. **写 Worker 工作流**：参照 `workflows/kernel-campaign.yml`，包含 `plan`、`worker`、`finish` 三个 Job。
 5. **接入 Shepherd**：在 `shepherd.md` 的 `dispatch-workflow.workflows` 和路由表、`shepherd-events.yml` 的 `workflow_run.workflows` 中各加一项。
 6. **检查**：运行 `compile_workflows.sh` 和下列测试。`test_scenarios.py` 会指出漏掉的步骤。
 

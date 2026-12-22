@@ -25,8 +25,12 @@ class GitHub:
         return {"state": self.state}
 
     def list(self, path, key=None):
-        if path.startswith("actions/runs?"):
-            return self.runs
+        if key == "workflow_runs":
+            return [
+                run
+                for run in self.runs
+                if ("shepherd.lock.yml" in path) == ("shepherd.lock.yml" in run["path"])
+            ]
         if path.startswith("actions/runs/"):
             return [{"name": name} for name in self.artifacts[int(path.split("/")[2])]]
         if path.endswith("/reactions"):

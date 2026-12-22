@@ -1,9 +1,14 @@
-"""Progress of a running Worker, one JSON line per event.
+"""Progress of a running Worker, one JSON line per event. Any script of the job may report:
 
-The lines go to the file named by SHEPHERD_PROGRESS, which actions/run publishes for dashboard.py. Without it, as in a
-local run, reporting does nothing. Results are kept by Scenario.record.
+    ProgressReporter().stage("gemm-a", "benchmarking")                    # Python
+    python3 .../common/progress.py stage gemm-a benchmarking              # anything else
+
+The lines go to the file named by SHEPHERD_PROGRESS. publish.cjs watches it, saves each change and has the dashboard
+redrawn, so a script needs no credentials. Without the variable, as in a local run, reporting does nothing. Results are
+kept by Scenario.record.
 """
 
+import argparse
 import json
 import os
 from datetime import datetime, timezone
@@ -32,3 +37,16 @@ class ProgressReporter:
         # One short write in append mode, so that lines of concurrent processes do not mix.
         with open(path, "a") as log:
             log.write(json.dumps(event) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Report progress from a script that is not Python.")
+    parser.add_argument("event", choices=["stage", "checkpoint"])
+    parser.add_argument("target")
+    parser.add_argument("value", help="the stage's name, or what the target can be resumed from")
+    arguments = parser.parse_args()
+    getattr(ProgressReporter(), arguments.event)(arguments.target, arguments.value)
+
+
+if __name__ == "__main__":
+    main()

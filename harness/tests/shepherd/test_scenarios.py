@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,10 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 SHEPHERD = ROOT / "harness/automations/shepherd"
+sys.path.insert(0, str(SHEPHERD / "scripts"))
+
+from common.delegations import worker_workflows
+
 _, FRONTMATTER, BODY = (SHEPHERD / "workflows/shepherd.md").read_text().split("---\n", 2)
 FRONTMATTER = yaml.safe_load(FRONTMATTER)
 EVENTS = yaml.safe_load((SHEPHERD / "workflows/shepherd-events.yml").read_text())
@@ -41,7 +46,7 @@ def test_a_worker_takes_the_common_inputs_and_uses_the_common_steps(name):
         "#${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})"
     )
     assert COMMON_INPUTS <= set(worker[True]["workflow_dispatch"]["inputs"])
-    assert {"plan", "worker", "dashboard", "finish"} <= set(worker["jobs"])
+    assert {"plan", "worker", "finish"} <= set(worker["jobs"])
     used = {step.get("uses") for job in worker["jobs"].values() for step in job["steps"]}
     assert {f"./harness/automations/shepherd/actions/{action}" for action in ("run", "finish")} <= used
     assert "!endsWith(github.actor, '[bot]')" in worker["jobs"].get("deliver", {}).get(
@@ -79,6 +84,20 @@ def bash(script, directory, answers=None, **environment):
     done = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=directory, env=environment)
     calls = (directory / "calls").read_text().splitlines() if (directory / "calls").exists() else []
     return done.returncode, calls
+
+
+def test_the_shared_code_knows_every_worker():
+    assert worker_workflows() == [f"{name}.yml" for name in WORKERS]
+
+
+@pytest.mark.parametrize("title, issue", [("Example #42 (comment-7)", "42"), ("Example #0 (run-7)", None)])
+def test_a_changed_run_redraws_the_dashboard_of_its_thread(tmp_path, title, issue):
+    script = EVENTS["jobs"]["dashboard"]["steps"][0]["run"]
+    code, calls = bash(script, tmp_path, TITLE=title, GITHUB_REPOSITORY="o/r")
+    assert code == 0
+    assert calls == (
+        [f"workflow run shepherd-dashboard.yml --repo o/r --ref main -f issue={issue}"] if issue else []
+    )
 
 
 REQUEST = EVENTS["jobs"]["request"]["steps"][0]["run"]

@@ -1,7 +1,7 @@
 name: shepherd-events
 
 # The entry of dynamic requests. It hands a request to Shepherd on main, applies people's run controls without a model
-# and wakes Shepherd when a Worker run ends. gh-aw's own command triggers cannot do this: the centralized router runs a
+# wakes Shepherd when a Worker run ends and has the dashboard redrawn when one changes. gh-aw's own command triggers cannot do this: the centralized router runs a
 # pull request's command on that branch, and an inline one starts Shepherd for every comment, which fails its ledger.
 on:
   issues:
@@ -11,7 +11,7 @@ on:
   workflow_run:
     # The Worker workflow of every scenario.
     workflows: [kernel-campaign]
-    types: [completed]
+    types: [requested, in_progress, completed]
     branches: [main]
   # Only a safety net: every event above already looks for runs whose own event was lost.
   schedule:
@@ -82,7 +82,9 @@ jobs:
       - run: python3 -m common.delegations control
 
   wake:
-    if: github.ref == 'refs/heads/main' && !contains(fromJSON('["issues", "issue_comment"]'), github.event_name)
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event.action == 'completed' || contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name))
     # A waiting run may be replaced: each one looks at every recent Worker run.
     concurrency: shepherd-wake
     runs-on: ubuntu-latest
@@ -98,3 +100,17 @@ jobs:
           persist-credentials: false
           sparse-checkout: harness/automations/shepherd
       - run: python3 -m common.delegations wake
+
+  dashboard:
+    if: github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      # The title is "<name> #<issue, or 0> (<request>)".
+      - env:
+          TITLE: ${{ github.event.workflow_run.display_title }}
+        run: |
+          [[ $TITLE =~ \#([1-9][0-9]*)\ \( ]] || exit 0
+          gh workflow run shepherd-dashboard.yml --repo "$GITHUB_REPOSITORY" --ref main -f issue="${BASH_REMATCH[1]}"

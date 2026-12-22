@@ -82,6 +82,8 @@ jobs:
     env:
       GROUP_TARGETS: ${{ toJSON(matrix.targets) }}
     permissions:
+      # For the publisher to have the dashboard redrawn. actions/run does not hand the token to the script.
+      actions: write
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -92,31 +94,10 @@ jobs:
         with:
           run: python3 "$SCRIPTS/kernel_worker.py" run
           group: ${{ matrix.group }}
-
-  # Draws the targets' progress on the thread while the workers run, without a model.
-  dashboard:
-    needs: plan
-    if: inputs.issue != ''
-    continue-on-error: true
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          ISSUE: ${{ inputs.issue }}
-          PYTHONPATH: harness/automations/shepherd/scripts
-        run: python3 -m common.dashboard --issue "$ISSUE"
+          issue: ${{ inputs.issue }}
 
   finish:
-    needs: [plan, worker, dashboard]
+    needs: [plan, worker]
     # A paused or cancelled run reports too: what finished before it stopped is kept.
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest

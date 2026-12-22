@@ -43,10 +43,6 @@ runs:
     - shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        ACHIEVED: ${{ steps.report.outputs.achieved }}
-        PYTHONPATH: harness/automations/shepherd/scripts
       run: |
         issue=$(jq -r '.issue // ""' plan.json)
-        [[ -n $issue ]] || exit 0
-        gh issue comment "$issue" --body-file report.md
-        python3 -m common.dashboard --issue "$issue" --status "$([[ $ACHIEVED == true ]] && echo 'every goal met' || echo 'goals open')"
+        [[ -z $issue ]] || gh issue comment "$issue" --body-file report.md
