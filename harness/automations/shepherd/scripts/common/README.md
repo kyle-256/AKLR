@@ -26,5 +26,4 @@ github.py             the GitHub API, and Markdown for comments
 | `runs/delegation.py` | `concurrency` only queues, `skip-if-match` searches only issues and PRs, and Work Queue needs gh-aw workflows as Workers and cannot be used together with the Ledger |
 | `runs/command.py` | gh-aw has no output that cancels or reruns a run |
 
-Fixed processes (releases, stack upgrades) use only `github.py`. Kernel optimization uses everything, with a simulated
-Worker for now. Inference E2E and kernel retirement are not implemented yet.
+Fixed processes (releases, stack upgrades) use only `github.py`. Kernel optimization uses everything. Inference E2E and kernel retirement are not implemented yet.

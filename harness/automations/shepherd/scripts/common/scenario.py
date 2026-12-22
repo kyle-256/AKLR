@@ -16,6 +16,8 @@ from common.github import as_code, table_lines
 from common.progress.reporter import ProgressReporter, replace_file
 
 MAX_TARGETS = 64
+# GitHub allows 65,536 characters in a comment and in the body of a pull request, which adds a few of its own.
+MAX_REPORT_LENGTH = 60_000
 TARGET_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 PLAN_FILE = Path("plan.json")
 REPORT_FILE = Path("report.md")
@@ -117,6 +119,10 @@ class Scenario:
         """More columns for the target's row in the report, by heading. `result` is None when it has none."""
         return {}
 
+    def report_details(self, target, result):
+        """Rows of evidence on the target, shown in a table of their own. `result` is None when it has none."""
+        return []
+
     # For the Worker script.
 
     def unfinished_targets(self):
@@ -194,6 +200,22 @@ class Scenario:
                 "",
                 self._next_steps(plan, results),
             ]
+            details = [row for pair in zip(targets, results) for row in self.report_details(*pair)]
+            if details:
+                evidence = [
+                    "",
+                    "<details><summary>Evidence</summary>",
+                    "",
+                    *table_lines(details),
+                    "",
+                    "</details>",
+                ]
+                is_too_long = len("\n".join([*lines, *evidence])) > MAX_REPORT_LENGTH
+                lines += (
+                    ["", "The evidence is too long to show here: see the results in the run's artifacts."]
+                    if is_too_long
+                    else evidence
+                )
         REPORT_FILE.write_text("\n".join([f"# {self.title}", "", *lines]) + "\n")
         set_output("achieved", achieved)
 
@@ -218,7 +240,7 @@ class Scenario:
             if issue
             else f"`gh run rerun {run_id} --failed`"
         )
-        return f"Run the unfinished targets again with {retry}. {start_over}"
+        return f"Unless the run was cancelled, run the unfinished targets again with {retry}. {start_over}"
 
 
 def set_output(name, value):

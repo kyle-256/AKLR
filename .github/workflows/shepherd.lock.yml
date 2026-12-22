@@ -870,7 +870,7 @@ jobs:
                       },
                       "deliver": {
                         "default": "false",
-                        "description": "Authorize a draft PR containing the simulation report on full success",
+                        "description": "Authorize a draft PR with the validated kernels when every goal is met",
                         "type": "string"
                       },
                       "issue": {
@@ -890,7 +890,7 @@ jobs:
                         "type": "string"
                       },
                       "targets": {
-                        "description": "Test Worker, JSON array e.g. [{\"id\":\"a\",\"ranks\":2},{\"id\":\"b\",\"outcome\":\"interrupted\"}]",
+                        "description": "JSON array as the playbook defines it, e.g. [{\"id\":\"a\",\"schema\":\"gemm_n256_k4096\",\"hours\":6}]",
                         "type": "string"
                       }
                     },

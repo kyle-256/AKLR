@@ -2,34 +2,38 @@
 
 ## Route
 
-Use this playbook for new kernels and reoptimization. The Orchestrator owns the request across
-runs. A fixed, fully specified request can enter `kernel-campaign.yml` directly. The current
-Worker exercises the orchestration path with simulated outcomes. Tell the requester what will
-run if they ask for actual tuning. Never infer a speedup or accuracy claim from a simulation.
+Use this playbook to write kernels for AKLR schemas that have none. The Orchestrator owns the request across
+runs. A fixed, fully specified request can enter `kernel-campaign.yml` directly. Making a kernel that AKLR already
+serves faster is not supported yet: say so, and do not dispatch it.
 
-For real optimization, pin the comparator, baseline SHA, input Points, image and hardware.
-Maximize by default, keeping the best eligible candidate until directions run out. Use Reach
-only with an explicit threshold and statistic. Apply it per Point unless the request specifies
-an aggregate. A target meets its goal when it
-reaches its threshold or, under Maximize, when no direction is left. Escalate conflicting tradeoffs
-and changes to the authorized scope.
+Each target is one schema. Its Worker runs the campaign of `harness/skills/forge-loop-campaign`: it prepares the task,
+runs KernelForge's loop, reviews and stress-tests the kept kernel, and has `aklr validate` measure it in a clone the
+agent had no access to. Only that measurement counts for the goal.
+
+- **Maximize**, the default: keep the best kernel until no direction is left to try. Then the goal is met.
+- **Reach**, only when the request states a speedup: stop once every Point reaches it over AKLR's baseline. When the
+  request asks for an average or another statistic, ask, because the Worker decides per Point.
+
+Escalate conflicting tradeoffs and changes to the authorized scope.
 
 ## The plan
 
-`targets` is a JSON array of 1 to 64 objects `{"id": ..., "ranks": ..., "outcome": ...}`:
+`targets` is a JSON array of 1 to 64 objects:
 
-- `id`: a lowercase slug matching `[a-z0-9][a-z0-9_-]{0,63}`, unique in the plan.
-- `ranks`: an integer from 1 to 8, the GPUs the target uses on one node. Default 1.
-- `outcome`: how the test Worker ends the target. Default `success`.
-  - `success`: finishes.
-  - `failure`: fails on every attempt.
-  - `interrupted`: is interrupted on attempt 1 and finishes when the run is re-run.
-  - `stopped`: stops on purpose and is never retried.
-  - `unmet`: finishes without meeting its goal, in every run.
+- `id`: a lowercase slug matching `[a-z0-9][a-z0-9_-]{0,63}`, unique in the plan. Keep a target's `id` when you
+  continue it: its saved state is found by it.
+- `schema`: the schema's name, the directory under `aklr/plugins/**/impls/<language>/`. It must have no kernel.
+- `backend`: `flydsl` (default), `triton`, `gluon` or `tlx`.
+- `ranks`: an integer from 1 to 8, the GPUs the schema's kernel runs on. Default 1. A node has 8.
+- `hours`: the loop's time limit, from 1 to 12. Default 12. Each hour of a target costs about $10 to $17 of model use.
+- `speedup`: the factor of Reach, or omitted for Maximize.
+- `simulate`: only when the request asks for a simulated campaign. It replaces `schema` and ends the target on a test
+  worker, without an agent or a kernel, as `success`, `unmet`, `failure`, `stopped` or `interrupted` (interrupted on
+  attempt 1, a success when the run is re-run). Never infer a speedup or accuracy from it.
 
 When targets were given at dispatch, use exactly those. Otherwise take the targets the request
 names explicitly and fill in only the defaults it does not state. Never invent a target, a rank
-count or an outcome.
+count, a speedup or a simulation.
 
 ## Missing or unclear conditions
 
@@ -54,16 +58,18 @@ dispatch is refused unless it continues the latest one after it ended.
 Check the saved plan and the result artifact for each target before deciding what to repeat.
 Leave targets that met their goal alone. Continue the others by how they ended:
 
-- `interrupted` or without a result: continue unchanged.
-- `failure`: continue only when the evidence shows what to change, or that the failure was not the target's own.
-- `stopped`, or finished without meeting its goal: continue only with new information, a changed goal or a strategy the
+- `interrupted` or without a result: continue unchanged. The Worker resumes from the last round it saved.
+- `failure`: the report says which step failed. Continue only when the evidence shows what to change, or that the
+  failure was not the target's own.
+- `unmet` because the time limit was reached: ask whether to continue, naming the best speedup and the cost of more
+  hours. Never extend it yourself.
+- `stopped`, or `unmet` for another reason: continue only with new information, a changed goal or a strategy the
   evidence has not ruled out. Otherwise ask whether to accept the best result.
 
-The test Worker ends a `failure`, `stopped` or `unmet` target the same way every time, so ask instead. A person can
+A simulated `failure`, `stopped` or `unmet` target ends the same way every time, so ask instead. A person can
 still rerun the failed jobs with `/shepherd retry <run_id>`. A revised objective or wider scope warrants a
 separate request. A completed assignment alone cannot close a request with outstanding targets.
 
-Only a fully successful, explicitly authorized simulation may deliver its report as a draft.
-For real work, require independent per-Point evidence on the candidate SHA, report regressions
-and gaps, and keep human changes on an existing PR. Ask before a partial delivery outside the
+A run that a maintainer dispatched with `deliver` opens a draft PR with its validated kernels when every goal is met.
+Report regressions and gaps, and keep human changes on an existing PR. Ask before a partial delivery outside the
 agreed scope.
