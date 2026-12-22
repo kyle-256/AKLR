@@ -6,7 +6,7 @@ Use this playbook to write kernels for AKLR schemas that have none. The Orchestr
 runs. A fixed, fully specified request can enter `kernel-campaign.yml` directly. Making a kernel that AKLR already
 serves faster is not supported yet: say so, and do not dispatch it.
 
-Each target is one schema. Its Worker runs the campaign of `harness/skills/forge-loop-campaign`: it prepares the task,
+Each target is one schema, or one regime of its Points. Its Worker runs the campaign of `harness/skills/forge-loop-campaign`: it prepares the task,
 runs KernelForge's loop, reviews and stress-tests the kept kernel, and has `aklr validate` measure it in a clone the
 agent had no access to. Only that measurement counts for the goal.
 
@@ -25,8 +25,10 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
 - `schema`: the schema's name, the directory under `aklr/plugins/**/impls/<language>/`. It must have no kernel,
   and the plan is refused when kernels of the same name already serve all of its Points, or when several schemas without
   a kernel share the name.
+- `points`: the Points this target writes a kernel for, a list of `axes` exactly as the schema's `workloads` write them,
+  e.g. `[{"m":1},{"m":2}]`. Omit it for all Points. Keep it when you continue the target: with other Points it starts over.
 - `starting_kernel`: the kernel to start from, a `kernel.py` or a directory with one, as a path in this repository. It
-  must pass AKLR on every Point of the schema. A plain GEMM, with no inputs but `a`, `b` and `bias`, needs none. Every
+  must pass AKLR on every Point of the target. A plain GEMM, with no inputs but `a`, `b` and `bias`, needs none. Every
   other schema does: when the request names none, ask for it, and propose the nearest kernels under
   `harness/scripts/kernel_book/sources/` or already delivered for the op. `backend` must be its language. A HIP kernel
   cannot be one.
@@ -42,6 +44,11 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
 When targets were given at dispatch, use exactly those. Otherwise take the targets the request
 names explicitly and fill in only the defaults it does not state. Never invent a target, a rank
 count, a speedup or a simulation.
+
+Then follow "Split small M from large M" in `harness/skills/forge-loop-campaign/SKILL.md` § Before step 1: a schema whose
+Points have different bounds becomes one target per regime, with the same `schema`, an `id` and `points` of its own, and
+each Point in exactly one of them. Each regime is a campaign with a card and a cost of its own, so say in `reason` where
+you split and why. Do not split targets that were given at dispatch.
 
 ## Missing or unclear conditions
 

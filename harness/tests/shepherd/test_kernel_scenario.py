@@ -44,6 +44,7 @@ def test_plan_refuses_a_schema_that_cannot_start_or_needs_no_kernel(monkeypatch,
     monkeypatch.setattr(kernel_scenario, "ROOT", tmp_path)
     write_schema(tmp_path, "gemm", "plain", [1, 8])
     write_schema(tmp_path, "gemm", "plain", [1], sources=["kernel.py"])
+    write_schema(tmp_path, "gemm", "wide", [1, 512])
     write_schema(tmp_path, "gemm", "served", [1, 8])
     write_schema(tmp_path, "gemm", "served", [1, 8], sources=["kernel.py"])
     write_schema(tmp_path, "gemm", "scaled", [1], inputs=("a", "b", "a_scale"))
@@ -55,11 +56,15 @@ def test_plan_refuses_a_schema_that_cannot_start_or_needs_no_kernel(monkeypatch,
         return plan(monkeypatch, tmp_path, [{"id": "a", **fields}])
 
     assert plan_one(schema="plain") == [["a"]]
+    regimes = [{"id": f"m{m}", "schema": "wide", "points": [{"m": m}]} for m in (1, 512)]
+    assert plan(monkeypatch, tmp_path, regimes) == [["m1", "m512"]]
     for start in ("start", "start/kernel.py"):
         assert plan_one(schema="moe", starting_kernel=start) == [["a"]]
     for fields, reason in (
         ({"schema": "unknown"}, "no kernel-less schema"),
         ({"schema": "served"}, "already has a kernel"),
+        ({"schema": "plain", "points": [{"m": 1}]}, "already has a kernel"),
+        ({"schema": "plain", "points": [{"m": 2}]}, "has no Point"),
         ({"schema": "scaled"}, "needs a starting_kernel"),
         ({"schema": "moe"}, "needs a starting_kernel"),
         ({"schema": "moe", "starting_kernel": "none"}, "not in AKLR"),
@@ -76,6 +81,9 @@ def test_plan_refuses_a_schema_that_cannot_start_or_needs_no_kernel(monkeypatch,
         {"schema": "../x"},
         {"backend": "hip"},
         {"starting_kernel": 1},
+        {"points": []},
+        {"points": [1]},
+        {"points": [{"m": 1}, {"m": 1}]},
         {"ranks": 0},
         {"ranks": 9},
         {"ranks": True},
@@ -103,6 +111,7 @@ def test_the_report_shows_the_slowest_point_and_every_point_as_evidence():
     )
     columns = KernelScenario().report_columns(target, result)
     assert columns["Slowest / fastest Point"] == "1.050x / 1.400x"
+    assert columns["Points"] == "all"
     assert columns["Goal"] == "every Point 1.1x"
     assert [row["Speedup"] for row in KernelScenario().report_details(target, result)] == ["1.050x", "1.400x"]
     assert KernelScenario().report_details(target, None) == []

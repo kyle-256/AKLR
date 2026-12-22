@@ -24,6 +24,8 @@ with open(fake / "commands", "a") as log:
     log.write(" ".join(Path(argument).name for argument in arguments[:4]) + "\n")
 if "prepare" in arguments:
     run = Path(arguments[arguments.index("--run-dir") + 1])
+    schema = Path(arguments[arguments.index("--schema-file") + 1])
+    (fake / "prepared").write_text(str(schema) + "\n" + schema.read_text())
     (run / "workspace/forge_experiments/kernelforge").mkdir(parents=True)
     (run / "workspace/kernel.py").write_text("best")
     for command in (["init", "-q"], ["add", "kernel.py"], ["commit", "-qm", "best"]):
@@ -68,7 +70,8 @@ elif any(name in arguments for name in (fake / "failing").read_text().split()):
 """
 
 
-KERNEL = json.dumps({"name": "gemm", "workloads": [1], "kernel": {"sources": ["kernel.py"]}})
+WORKLOADS = [{"axes": {"m": 1}}, {"axes": {"m": 512}}]
+KERNEL = json.dumps({"name": "gemm", "workloads": WORKLOADS, "kernel": {"sources": ["kernel.py"]}})
 
 
 class LocalUser(IsolatedUser):
@@ -95,7 +98,7 @@ def campaign(monkeypatch, tmp_path):
     """Builds the campaign of a target whose loop has the given sessions."""
     schema = tmp_path / "repo/aklr/plugins/aiter/gemm/impls/flydsl/gemm/0a.json"
     schema.parent.mkdir(parents=True)
-    schema.write_text(json.dumps({"name": "gemm", "workloads": [1], "kernel": {}}))
+    schema.write_text(json.dumps({"name": "gemm", "workloads": WORKLOADS, "kernel": {}}))
     (tmp_path / "repo/stack.json").write_text("{}")
     subprocess.run("git init -q && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m a", shell=True,
                    cwd=tmp_path / "repo", check=True)  # fmt: skip
@@ -261,6 +264,7 @@ def test_an_unfinished_line_of_the_rounds_is_skipped(campaign):
 def test_the_starting_kernel_is_handed_to_prepare(campaign, monkeypatch):
     steps = {}
     started = campaign(starting_kernel="harness/start")
+    started.agent.prepare()
     monkeypatch.setattr(started, "_step", lambda stage, command, **_: steps.update({stage: command}))
     started._prepare()
     assert steps["preparing"][-2:] == ["--starting-kernel", started.agent.clone / "harness/start"]
@@ -271,6 +275,23 @@ def test_a_kernel_file_that_changes_the_schema_is_refused(campaign, tmp_path):
     with pytest.raises(CampaignError, match="changes the schema"):
         campaign({"rounds": [1.3], "ends": "directions_exhausted"}, published=changed).run()
     assert not (tmp_path / "results/kernels").exists()
+
+
+def test_a_target_with_points_prepares_and_delivers_only_these(campaign, tmp_path):
+    session = {"rounds": [1.3], "ends": "directions_exhausted"}
+    small = {**json.loads(KERNEL), "workloads": WORKLOADS[:1]}
+    fields = {"points": [{"m": 1}], "published": json.dumps(small)}
+    started = campaign(session, **fields)
+    assert started.run().status == "success"
+    path, text = (tmp_path / "bin/prepared").read_text().split("\n")
+    assert json.loads(text) == {**small, "kernel": {}}
+    # Outside the clone, where `aklr export check` would reject it, at the path that tells forge_task the plugin.
+    assert path.endswith("/aklr/plugins/aiter/gemm/impls/flydsl/gemm/0a.json")
+    assert not Path(path).is_relative_to(started.agent.clone)
+
+    shutil.rmtree(tmp_path / "results")
+    with pytest.raises(CampaignError, match="changes the schema"):
+        campaign(session, points=[{"m": 1}]).run()
 
 
 def test_a_path_outside_the_schemas_folder_is_not_published(campaign):

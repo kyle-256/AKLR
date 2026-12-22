@@ -29,9 +29,11 @@ def find_schema(name):
 def check_schema(target):
     """Raise ValueError when the target's schema cannot start, or needs no kernel."""
     path = find_schema(target.schema)
-    schema = json.loads(path.read_text())
+    schema = read_schema(path, target.points)
+    if target.points and len(schema["workloads"]) != len(target.points):
+        raise ValueError(f"target {target.id}: {target.schema} has no Point for some of {target.points}")
     if list_points(schema) <= served_points(path):
-        raise ValueError(f"AKLR already has a kernel for every Point of {target.schema}")
+        raise ValueError(f"AKLR already has a kernel for every Point of target {target.id}: {target.schema}")
     if target.starting_kernel:
         start = (ROOT / target.starting_kernel).resolve()
         kernel = start / "kernel.py" if start.is_dir() else start
@@ -40,6 +42,14 @@ def check_schema(target):
     elif schema["op_type"] != "gemm" or not set(schema["inputs"]) <= {"a", "b", "bias"}:
         # forge_task has a starting kernel of its own only for these.
         raise ValueError(f"target {target.id} needs a starting_kernel: {target.schema} is not a plain GEMM")
+
+
+def read_schema(path, points=None):
+    """The schema with only the workloads at the given Points, or with all of them."""
+    schema = json.loads(path.read_text())
+    if points:
+        schema["workloads"] = [workload for workload in schema["workloads"] if workload["axes"] in points]
+    return schema
 
 
 def list_points(schema):
@@ -54,10 +64,19 @@ def served_points(path):
     return {point for schema in schemas if schema["kernel"]["sources"] for point in list_points(schema)}
 
 
+def is_list_of_points(value):
+    if not isinstance(value, list) or not value:
+        return False
+    is_repeated = any(point in value[:index] for index, point in enumerate(value))
+    return all(isinstance(point, dict) for point in value) and not is_repeated
+
+
 @dataclass(frozen=True, kw_only=True)
 class KernelTarget(Target):
     # The AKLR schema, without a kernel, to write one for.
     schema: str = ""
+    # The Points of the schema to write the kernel for, by their axes. None: all of them.
+    points: list | None = None
     backend: str = "flydsl"
     # The kernel to start from, kernel.py or its directory in this repository. Only a plain GEMM needs none.
     starting_kernel: str | None = None
@@ -83,6 +102,7 @@ class KernelTarget(Target):
             "starting_kernel",
             "a path in the repository, or null",
         )
+        self._check(self.points is None or is_list_of_points(self.points), "points", "distinct axes, or null")
         self._check(self.backend in BACKENDS, "backend", f"one of {BACKENDS}")
         self._check(
             type(self.ranks) is int and 1 <= self.ranks <= NODE_DEVICES,
@@ -128,6 +148,7 @@ class KernelScenario(Scenario):
         speedups = [point["speedup"] for point in details.get("points", []) if point["speedup"]]
         return {
             "Schema": "simulated, no kernel" if target.simulate else as_code(target.schema),
+            "Points": len(target.points) if target.points else "all",
             "Goal": f"every Point {target.speedup}x" if target.speedup else "as fast as possible",
             "Slowest / fastest Point": f"{min(speedups):.3f}x / {max(speedups):.3f}x" if speedups else "-",
             "Why it ended": as_code(details.get("reason") or "-"),

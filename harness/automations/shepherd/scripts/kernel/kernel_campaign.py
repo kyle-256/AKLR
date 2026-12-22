@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from common.progress.reporter import ProgressReporter, replace_file
 from common.scenario import RESULTS_DIRECTORY, Outcome, Result
 from kernel.isolated_user import HOUR, IsolatedUser
-from kernel.kernel_scenario import ROOT, find_schema
+from kernel.kernel_scenario import ROOT, find_schema, read_schema
 
 WORK_DIRECTORY = Path("/tmp/aklr-kernel")
 # Written by install_tools.sh.
@@ -49,6 +49,7 @@ class KernelCampaign:
         self.progress = ProgressReporter()
         self.logs = RESULTS_DIRECTORY / "logs" / target.id
         self.schema_file = find_schema(target.schema)
+        self.schema = read_schema(self.schema_file, target.points)
         directory = WORK_DIRECTORY / target.id
         gpus = {"HIP_VISIBLE_DEVICES": ",".join(map(str, devices)), "GPU_ARCHS": "gfx950"}
         model = {
@@ -101,7 +102,9 @@ class KernelCampaign:
     # The skill's step 1.
 
     def _prepare(self):
-        schema = self.agent.clone / self.schema_file.relative_to(ROOT)
+        # Outside the clone, because its name no longer fits its content when the target has only some of the Points.
+        schema = self.agent.directory / "schema" / self.schema_file.relative_to(ROOT)
+        self.agent.write(schema, json.dumps(self.schema))
         options = ["--schema-file", schema, "--run-dir", self.task, "--kernel-backend", self.target.backend]
         if self.target.starting_kernel:
             options += ["--starting-kernel", self.agent.clone / self.target.starting_kernel]
@@ -223,7 +226,7 @@ class KernelCampaign:
         if code or not is_expected or not DELIVERED_FILE.fullmatch(path):
             raise CampaignError(f"forge_task publish ended with {code}: {output[-300:]}")
         text = self.agent.read(self.agent.clone / path)
-        if without_kernel(text) != without_kernel(self.schema_file.read_text()):
+        if without_kernel(parse_json(text) or {}) != without_kernel(self.schema):
             raise CampaignError(f"{path} changes the schema beside its kernel")
         return path, text
 
@@ -271,7 +274,7 @@ class KernelCampaign:
     def _fingerprint(self):
         """What a saved state depends on. After a change of any of these the campaign starts over."""
         inputs = [
-            self.schema_file.read_bytes(),
+            json.dumps(self.schema).encode(),
             (ROOT / "stack.json").read_bytes(),
             self.target.backend.encode(),
             (self.target.starting_kernel or "").encode(),
@@ -333,9 +336,8 @@ def parse_json(text):
         return None
 
 
-def without_kernel(schema_text):
+def without_kernel(schema):
     """What the schema asks of a kernel: all of its fields but the kernel."""
-    schema = parse_json(schema_text) or {}
     return {name: value for name, value in schema.items() if name != "kernel"}
 
 
