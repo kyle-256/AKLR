@@ -4,17 +4,14 @@ import argparse
 import os
 import re
 import shutil
-import subprocess
 import tempfile
-import zipfile
 from pathlib import Path
 
-from common.github_repository import GitHubRepository
+from common.github_repository import DownloadError, GitHubRepository
 from common.worker_run_history import WorkerRunHistory
 
 # actions/run saves the `final` one when the script ended.
 SNAPSHOT_NAME = re.compile(r"snapshot-(?P<group>\d+)-(?P<attempt>\d+)-(?P<version>\d+|final)")
-DOWNLOAD_ERRORS = (subprocess.CalledProcessError, OSError, zipfile.BadZipFile)
 
 
 class Snapshots:
@@ -29,9 +26,9 @@ class Snapshots:
             if not name or artifact["expired"]:
                 continue
             version = float("inf") if name["version"] == "final" else int(name["version"])
-            age = (int(name["attempt"]), version)
-            if name["group"] not in newest or age > newest[name["group"]][0]:
-                newest[name["group"]] = (age, artifact)
+            recency = (int(name["attempt"]), version)
+            if name["group"] not in newest or recency > newest[name["group"]][0]:
+                newest[name["group"]] = (recency, artifact)
         return [artifact for _, artifact in newest.values()]
 
     def restore_results(self, run_id, directory):
@@ -46,8 +43,8 @@ class Snapshots:
             for artifact, subdirectory in self._checkpoint_sources(run):
                 try:
                     self._merge(artifact, directory, subdirectory)
-                except DOWNLOAD_ERRORS as error:
-                    print(f"::warning::{artifact['name']} of run {run.id} is not used: {error}")
+                except DownloadError as error:
+                    print(f"::warning::A checkpoint artifact of run {run.id} is not used: {error}")
 
     def _checkpoint_sources(self, run):
         """The artifacts that hold the run's checkpoints, each with the directory they are in.
@@ -76,7 +73,9 @@ def main():
     results = commands.add_parser("results", help="restore the results of a run")
     results.add_argument("--run", required=True)
     results.add_argument("--directory", required=True, type=Path)
-    checkpoints = commands.add_parser("checkpoints", help="collect those of earlier runs into checkpoints/")
+    checkpoints = commands.add_parser(
+        "checkpoints", help="collect the checkpoints of earlier runs into checkpoints/"
+    )
     checkpoints.add_argument("--request", required=True)
     checkpoints.add_argument("--issue", default="")
     arguments = parser.parse_args()

@@ -23,6 +23,7 @@
 | `delegation_policy.py` | `DelegationPolicy`：同一请求只委派一次，何时唤醒 Shepherd | `concurrency` 只排队，`skip-if-match` 只查 Issue 和 PR，Work Queue 的 Worker 必须是 gh-aw 工作流，且不能与 Ledger 同时使用 |
 | `run_controls.py` | `RunControls`：暂停、恢复、取消、重试 | gh-aw 没有取消或重跑 Run 的输出 |
 | `github_repository.py` | `GitHubRepository`：用 `gh` 读写一个仓库 | 供上述脚本和固定流程共用 |
+| `files.py` | `replace_file`：一次写完一个文件 | 快照可能在写入途中复制文件 |
 
 `actions/plan`、`actions/run` 和 `actions/finish` 把它们组合成 Worker 工作流的步骤，`workflows/shepherd-events.yml` 把 GitHub 事件接到 `delegation_policy.py` 和 `run_controls.py`。
 

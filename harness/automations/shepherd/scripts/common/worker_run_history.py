@@ -1,12 +1,12 @@
 """The Worker runs of a repository. GitHub's runs and artifacts are the only record: nothing is stored here."""
 
 import re
-import subprocess
 import tempfile
-import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from common.github_repository import DownloadError
 
 EVENTS_WORKFLOW = Path(__file__).resolve().parents[2] / "workflows/shepherd-events.yml"
 # The run-name of every Worker workflow and of Shepherd, which adds the Worker attempt it was woken for.
@@ -53,7 +53,7 @@ class WorkerRun:
 class RequestRun:
     """A run as GitHub describes it, with what its title says about the request."""
 
-    run: dict
+    github_run: dict
     issue: int
     request: str
     # The Worker attempt that Shepherd was woken for, or None.
@@ -107,7 +107,7 @@ class WorkerRunHistory:
             try:
                 self.repository.download_artifact(artifact, directory)
                 return Path(directory, "refused.txt").read_text()
-            except (subprocess.CalledProcessError, OSError, zipfile.BadZipFile):
+            except DownloadError:
                 return "see the run's summary"
 
     def _artifacts(self, run):
@@ -119,7 +119,7 @@ class WorkerRunHistory:
 
     @staticmethod
     def _worker_run(entry):
-        run = entry.run
+        run = entry.github_run
         return WorkerRun(
             id=run["id"],
             attempt=run["run_attempt"],

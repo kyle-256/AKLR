@@ -10,16 +10,13 @@ no credentials. Outside a Worker job reporting does nothing.
 import argparse
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-def replace_file(path, text):
-    """Write the file in one step, because a snapshot may be taken at any time."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    unfinished = path.with_suffix(".tmp")
-    unfinished.write_text(text)
-    os.replace(unfinished, path)
+from common.files import replace_file
 
 
 def directory_from_environment(variable):

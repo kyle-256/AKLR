@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from common.progress_reporter import replace_file
+from common.files import replace_file
 from common.target import Target
 
 RESULTS_DIRECTORY = Path("results")

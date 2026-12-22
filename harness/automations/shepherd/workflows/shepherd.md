@@ -58,6 +58,11 @@ environment:
 runs-on: aklr-shepherd
 timeout-minutes: 15
 
+# The runner has its own Python. gh-aw would otherwise install one before the first step.
+runtimes:
+  python:
+    if: 'false'
+
 permissions:
   actions: read
   contents: read
@@ -90,7 +95,7 @@ pre-steps:
     run: find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
 steps:
-  - name: Stop a repeated request or an outdated wake before the model starts
+  - name: Stop a repeated request or an outdated wake, else fetch the results of the run to resume
     env:
       GH_TOKEN: ${{ github.token }}
       REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
@@ -101,7 +106,10 @@ steps:
       mkdir -p /tmp/gh-aw/agent
       python3 -m common.delegation_policy admit --by shepherd --issue "$ISSUE" --request "$REQUEST" \
         --continues "$RESUME_RUN" > /tmp/gh-aw/agent/continuations_left
-  - name: Fetch the evidence of the run to resume
+      if [ -n "$RESUME_RUN" ]; then
+        python3 -m common.snapshots results --run "$RESUME_RUN" --directory /tmp/gh-aw/agent/evidence/results
+      fi
+  - name: Fetch the plan and report of the run to resume
     if: inputs.resume_run != ''
     uses: actions/download-artifact@v8
     with:
@@ -109,13 +117,6 @@ steps:
       github-token: ${{ github.token }}
       pattern: '{plan,report}'
       path: /tmp/gh-aw/agent/evidence
-  - name: Fetch the result of each target
-    if: inputs.resume_run != ''
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RESUME_RUN: ${{ inputs.resume_run }}
-      PYTHONPATH: harness/automations/shepherd/scripts
-    run: python3 -m common.snapshots results --run "$RESUME_RUN" --directory /tmp/gh-aw/agent/evidence/results
 
 tools:
   github:
@@ -216,7 +217,8 @@ A `plan.json` with `refused` was rejected for that reason before anything starte
 it. One without `head` was never checked: planning failed for a reason outside the plan, so its `targets` may be dispatched
 again. Without a `plan.json`, take the targets from the request again.
 
-A target without a result was not finished. The open targets are all but those whose `goal_met` is true. Take the
+A target without a result was not finished. Where `report.md` differs from the results, it is from an earlier attempt:
+follow the results. The open targets are all but those whose `goal_met` is true. Take the
 objective from the original request, never from a result. Follow the playbook's rules for recovery and do exactly one of these:
 
 - **Continue**: when a changed plan or another try can reach the objective and a continuation is left, dispatch the Worker with `continues` set to

@@ -30,7 +30,7 @@ class DelegationPolicy:
         self.wakes = defaultdict(list)
         for entry in list_request_runs(repository, SHEPHERD_WORKFLOW):
             if entry.resumes:
-                self.wakes[entry.resumes].append(entry.run["id"])
+                self.wakes[entry.resumes].append(entry.github_run["id"])
 
     def admit(self, request, issue, continues, run_id):
         """Check that the run `run_id` may delegate the request. `continues` is the run it continues, or empty.

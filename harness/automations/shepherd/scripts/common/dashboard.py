@@ -10,10 +10,10 @@ import os
 import tempfile
 from pathlib import Path
 
-from common.github_repository import GitHubRepository
+from common.github_repository import DownloadError, GitHubRepository
 from common.markdown import as_code, table_lines
 from common.run_controls import BOT, RunControls
-from common.snapshots import DOWNLOAD_ERRORS, Snapshots
+from common.snapshots import Snapshots
 from common.worker_run_history import WorkerRunHistory
 
 MARKER = "<!-- aklr-shepherd-dashboard -->"
@@ -89,8 +89,8 @@ class Dashboard:
             try:
                 self.repository.download_artifact(snapshot, directory)
                 lines = Path(directory, "progress.jsonl").read_text(errors="replace").splitlines()
-            except DOWNLOAD_ERRORS as error:
-                print(f"::warning::{snapshot['name']} of run {run.id} cannot be read: {error}")
+            except (DownloadError, FileNotFoundError) as error:
+                print(f"::warning::A snapshot of run {run.id} cannot be read: {error}")
                 return []
         events = [parse_event(line) for line in lines]
         return [event for event in events if event]

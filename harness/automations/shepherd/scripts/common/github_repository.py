@@ -3,7 +3,15 @@
 import io
 import json
 import subprocess
+import time
 import zipfile
+
+DOWNLOAD_ATTEMPTS = 3
+RETRY_SECONDS = 5
+
+
+class DownloadError(Exception):
+    """An artifact that could not be downloaded, with GitHub's reason."""
 
 
 class GitHubRepository:
@@ -28,11 +36,21 @@ class GitHubRepository:
         return self.list(f"actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
 
     def download_artifact(self, artifact, directory):
-        """Extract an artifact that `list_artifacts` returned into the directory."""
+        """Extract an artifact that `list_artifacts` returned into the directory. Raises DownloadError."""
         command = ["gh", "api", f"repos/{self.name}/actions/artifacts/{artifact['id']}/zip"]
-        done = subprocess.run(command, capture_output=True, check=True)
-        with zipfile.ZipFile(io.BytesIO(done.stdout)) as archive:
-            archive.extractall(directory)
+        for attempt in range(DOWNLOAD_ATTEMPTS):
+            if attempt:
+                time.sleep(RETRY_SECONDS)
+            done = subprocess.run(command, capture_output=True)
+            if done.returncode == 0:
+                break
+        else:
+            raise DownloadError(f"{artifact['name']}: {done.stderr.decode().strip()}")
+        try:
+            with zipfile.ZipFile(io.BytesIO(done.stdout)) as archive:
+                archive.extractall(directory)
+        except zipfile.BadZipFile as error:
+            raise DownloadError(f"{artifact['name']}: {error}") from error
 
     def _call(self, *arguments, body=None):
         *options, path = arguments

@@ -57,7 +57,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
   python3 harness/automations/shepherd/scripts/common/progress_reporter.py checkpoint <target> <恢复点>
   python3 harness/automations/shepherd/scripts/common/progress_reporter.py last-checkpoint <target>
   ```
-- **Artifact**：`plan`、`report` 每个 Run 各一份，重试时覆盖。`checkpoints-<attempt>` 由 `finish` 汇总，供后续 Run 恢复。`snapshot-<group>-<attempt>-<version>` 是运行中保存的结果、恢复点和进度，只增不改，读取时取每组最新的一份。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。
+- **Artifact**：`plan`、`report` 每个 Run 各一份，重试时覆盖。`earlier-checkpoints` 是 `plan` 从以前的 Run 收集的恢复点，`checkpoints-<attempt>` 由 `finish` 汇总，供后续 Run 恢复。`snapshot-<group>-<attempt>-<version>` 是运行中保存的结果、恢复点和进度，只增不改，读取时取每组最新的一份。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。
 
 ## 3. 接入新场景
 

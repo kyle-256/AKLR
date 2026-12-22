@@ -1,7 +1,6 @@
 """What people see and what later runs read of a Worker's snapshots, on a repository kept in memory."""
 
 import json
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
 from common.dashboard import MARKER, Dashboard
+from common.github_repository import DownloadError
 from common.run_controls import BOT, RunControls
 from common.snapshots import Snapshots
 from common.worker_run_history import WorkerRunHistory
@@ -63,7 +63,7 @@ class Repository:
 
     def download_artifact(self, artifact, directory):
         if artifact["files"] == "unreadable":
-            raise subprocess.CalledProcessError(1, "gh")
+            raise DownloadError("gone")
         for file, text in artifact["files"].items():
             path = Path(directory, file)
             path.parent.mkdir(parents=True, exist_ok=True)
