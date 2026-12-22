@@ -14,6 +14,9 @@ agent had no access to. Only that measurement counts for the goal.
 - **Reach**, only when the request states a speedup: stop once every Point reaches it over AKLR's baseline. When the
   request asks for an average or another statistic, ask, because the Worker decides per Point.
 
+A target covers all Points of its schema, so a schema with small and large M gets one kernel tuned for their mean. One
+run per regime, as the skill advises, is not supported yet: name it as a possible reason when a goal is missed.
+
 Escalate conflicting tradeoffs and changes to the authorized scope.
 
 ## The plan
@@ -27,10 +30,13 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
   a kernel share the name.
 - `starting_kernel`: the kernel to start from, a `kernel.py` or a directory with one, as a path in this repository. It
   must pass AKLR on every Point of the schema. A plain GEMM, with no inputs but `a`, `b` and `bias`, needs none. Every
-  other schema does: when the request names none, ask for it.
+  other schema does: when the request names none, ask for it, and propose the nearest ones that
+  `python harness/scripts/kernel_book/advise.py <the schema's json>` lists. `backend` must be its language. A HIP kernel
+  cannot be one.
 - `backend`: `flydsl` (default), `triton`, `gluon` or `tlx`.
 - `ranks`: an integer from 1 to 8, the GPUs the schema's kernel runs on. Default 1. A node has 8.
-- `hours`: the loop's time limit, from 1 to 12, over all runs of the request. Default 12. Each hour of a target costs about $10 to $17 of model use.
+- `hours`: the loop's time limit, from 1 to 12, over all runs of the request. Default 12. Each hour of a
+  target costs about $10 to $17 of model use.
 - `speedup`: the factor of Reach, or omitted for Maximize.
 - `simulate`: only when the request asks for a simulated campaign. It replaces `schema` and ends the target on a test
   worker, without an agent or a kernel, as `success`, `unmet`, `failure`, `stopped` or `interrupted` (interrupted on

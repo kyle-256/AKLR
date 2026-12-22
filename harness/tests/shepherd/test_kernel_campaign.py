@@ -17,7 +17,7 @@ from kernel.kernel_scenario import KernelTarget
 
 # Stands in for `python`. Behaviour comes from the files in $FAKE, and every command is noted there.
 FAKE_PYTHON = r"""#!{python}
-import json, os, sys
+import json, os, subprocess, sys
 from pathlib import Path
 fake, arguments = Path(os.environ["FAKE"]), sys.argv[1:]
 with open(fake / "commands", "a") as log:
@@ -25,6 +25,9 @@ with open(fake / "commands", "a") as log:
 if "prepare" in arguments:
     run = Path(arguments[arguments.index("--run-dir") + 1])
     (run / "workspace/forge_experiments/kernelforge").mkdir(parents=True)
+    (run / "workspace/kernel.py").write_text("best")
+    for command in (["init", "-q"], ["add", "kernel.py"], ["commit", "-qm", "best"]):
+        subprocess.run(["git", "-C", run / "workspace", *command], check=True)
     for name in ("forge_loop.sh", "forge_loop_resume.sh"):
         (run / name).write_text('#!/bin/sh\nexec python loop ' + name + ' ' + str(run / "workspace") + '\n')
         (run / name).chmod(0o755)
@@ -37,14 +40,18 @@ elif arguments[0] == "loop":
     (fake / "sessions").write_text(json.dumps(sessions))
     with open(experiments / "kernelforge/rounds.jsonl", "a") as rounds:
         for speedup in session["rounds"]:
-            rounds.write(json.dumps({{"kept": bool(speedup), "mean_case_speedup": speedup or None}}) + "\n")
+            rounds.write(json.dumps({{"commit": "HEAD", "kept": bool(speedup), "mean_case_speedup": speedup or None}}) + "\n")
             cases = [{{"speedup": speedup}}]
             (experiments / "dashboard.json").write_text(json.dumps({{"cases": cases}}))
+    if session.get("is_cut_off"):
+        (workspace / "kernel.py").write_text("unfinished")
     if session.get("waits_for_stop"):
         import time
         while not (workspace / ".stop").exists():
             time.sleep(0.01)
     (experiments / "run_state.json").write_text(json.dumps({{"termination_reason": session["ends"]}}))
+elif "forge-finalize" in arguments and Path(arguments[arguments.index("--workspace") + 1], "kernel.py").read_text() != "best":
+    sys.exit("the workspace has uncommitted changes")
 elif "publish" in arguments:
     path = Path((fake / "path").read_text())
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +242,11 @@ def test_a_loop_that_outlasts_its_time_limit_is_ended(campaign, monkeypatch):
     endless = {"rounds": [], "waits_for_stop": True, "ends": None}
     with pytest.raises(CampaignError, match="crashed twice"):
         campaign(endless, endless).run()
+
+
+def test_a_round_that_was_cut_off_does_not_reach_the_review(campaign):
+    session = {"rounds": [1.3], "is_cut_off": True, "ends": "budget_exhausted"}
+    assert campaign(session).run().details["points"]
 
 
 def test_an_unfinished_line_of_the_rounds_is_skipped(campaign):

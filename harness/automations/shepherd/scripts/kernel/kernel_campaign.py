@@ -179,6 +179,10 @@ class KernelCampaign:
         """Review the kept change, stress it and return the kernel's file as (path, text)."""
         forge = ["python", "-m", "kernelforge.cli"]
         workspace = ["--workspace", self.workspace]
+        # A loop that was cut off leaves an unfinished round, which the review refuses.
+        best = self._rounds(kept=True)[-1]["commit"]
+        reset = ["git", "-C", self.workspace, "reset", "-q", "--hard", best]
+        self._step("restoring the best kernel", reset, hours=0.05)
         # What each kept round is worth, for the review. Without it the review still runs.
         self._step(
             "ablating", [*forge, "forge-ablate", *workspace, "--max-hours", 1], hours=1.25, is_required=False
@@ -237,7 +241,7 @@ class KernelCampaign:
         log = self.logs / "validating.log"
         try:
             for command in (["git", "add", path], ["git", "commit", "-qm", "candidate"]):
-                if validator.run(command, log=log)[0]:
+                if validator.run(command, hours=0.05, log=log)[0]:
                     raise CampaignError("the candidate could not be committed")
             is_exported = (
                 validator.run(["python", "-m", "aklr", "export", "check"], hours=0.25, log=log)[0] == 0
