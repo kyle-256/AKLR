@@ -9,10 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
-from common.github import GitHubError
-from common.progress.dashboard import MARKER, Dashboard
-from common.progress.snapshots import download_checkpoints, download_results, earlier_runs
-from common.runs.command import BOT
+from common.github import BOT, GitHubError
+from common.progress.dashboard import MARKER, refresh_dashboard
+from common.progress.snapshots import download_checkpoints, download_results
 from common.runs.worker_run import WorkerRuns
 
 
@@ -70,7 +69,7 @@ class Repository:
             path.write_text(text)
 
     def draw(self):
-        Dashboard(self, 42).refresh()
+        refresh_dashboard(self, 42)
         return self.comments[1]["body"]
 
 
@@ -161,7 +160,7 @@ def test_a_new_request_finds_the_newest_checkpoints_of_its_thread(tmp_path):
     merged = {"checkpoints-1": {"c": "c-9"}, "snapshot-0-1-1": {"checkpoints/c": "unused"}}
     repository.add_run(9, conclusion="failure", artifacts=merged)
     repository.add_run(10, issue=43, artifacts={"snapshot-0-1-1": {"checkpoints/a": "other"}})
-    runs = earlier_runs(WorkerRuns(repository).all, 11, "comment-11", "42")
+    runs = WorkerRuns(repository).before(11, "comment-11", 42)
     assert [run.id for run in runs] == [7, 8, 9]
     download_checkpoints(runs, tmp_path / "checkpoints")
     assert read_files(tmp_path / "checkpoints") == {"a": "a-7", "b": "b-8", "c": "c-9"}
@@ -171,7 +170,7 @@ def test_a_request_without_an_issue_uses_only_its_own_runs():
     repository = Repository()
     repository.add_run(7, issue=0)
     repository.add_run(8, issue=0)
-    assert [run.id for run in earlier_runs(WorkerRuns(repository).all, 11, "comment-8", "")] == [8]
+    assert [run.id for run in WorkerRuns(repository).before(11, "comment-8", 0)] == [8]
 
 
 def test_the_results_of_a_run_come_from_the_newest_snapshot_of_every_group(tmp_path):

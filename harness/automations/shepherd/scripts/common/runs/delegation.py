@@ -27,8 +27,8 @@ class Delegation:
         # The Shepherd runs that were woken for each Worker attempt.
         self.wakes = defaultdict(list)
         for title, data in recent_runs(repository, SHEPHERD_WORKFLOW):
-            if title["resumes"]:
-                self.wakes[title["resumes"]].append(data["id"])
+            if title["woken_for"]:
+                self.wakes[title["woken_for"]].append(data["id"])
 
     def admit(self, request, issue, continues, run_id):
         """Check that the run `run_id` may delegate the request. `continues` is the run it continues, or empty.
@@ -111,8 +111,8 @@ class Delegation:
         self.repository.send("POST", path, {"ref": "main", "inputs": inputs})
 
 
-def print_admission(delegation, arguments):
-    """Print how many delegations are left, or save the reason of a refusal in refused.txt."""
+def run_admission(delegation, arguments):
+    """Admit the current run: print how many delegations are left, or save why not in refused.txt."""
     run_id = int(os.environ["GITHUB_RUN_ID"])
     try:
         left = delegation.admit(arguments.request, int(arguments.issue or 0), arguments.continues, run_id)
@@ -146,7 +146,7 @@ def main():
 
     delegation = Delegation(Repository(os.environ["GITHUB_REPOSITORY"]))
     if arguments.command == "admit":
-        print_admission(delegation, arguments)
+        run_admission(delegation, arguments)
     else:
         sys.exit("\n".join(delegation.wake_shepherd()) or None)
 

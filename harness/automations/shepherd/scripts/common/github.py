@@ -6,6 +6,8 @@ import subprocess
 import time
 import zipfile
 
+# The account of a workflow's own token.
+BOT = "github-actions[bot]"
 DOWNLOAD_ATTEMPTS = 3
 RETRY_SECONDS = 5
 MAX_CODE_LENGTH = 300

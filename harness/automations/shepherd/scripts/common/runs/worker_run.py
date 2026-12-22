@@ -11,7 +11,7 @@ from common.github import GitHubError
 EVENTS_WORKFLOW = Path(__file__).resolve().parents[3] / "workflows/shepherd-events.yml"
 # The run-name of every Worker workflow and of Shepherd, which adds the Worker attempt it was woken for.
 RUN_TITLE = re.compile(
-    r"[^#]+ #(?P<issue>\d+) \((?P<request>(?:comment|run)-\d+)\)(?: resumes (?P<resumes>\d+-\d+))?"
+    r"[^#]+ #(?P<issue>\d+) \((?P<request>(?:comment|run)-\d+)\)(?: resumes (?P<woken_for>\d+-\d+))?"
 )
 # GitHub lets a run be rerun for 30 days after it was created, and an attempt last 35.
 RERUN_PERIOD = timedelta(days=30)
@@ -48,24 +48,24 @@ class WorkerRun:
     @property
     def met_goals(self):
         # actions/finish leaves the artifact when an attempt succeeded with a goal open.
-        return self.conclusion == "success" and not self._artifact(f"goals-open-{self.attempt}")
+        return self.conclusion == "success" and not self.find_artifact(f"goals-open-{self.attempt}")
 
     @property
-    def was_refused(self):
-        """Whether actions/plan refused every attempt."""
+    def was_denied(self):
+        """Whether every attempt was denied admission, so that the run never served its request."""
         refusals = [artifact for artifact in self.artifacts if artifact["name"].startswith("refused-")]
         return self.is_finished and len(refusals) == self.attempt
 
     @property
-    def refusal_reason(self):
+    def denial_reason(self):
         with tempfile.TemporaryDirectory() as directory:
             try:
-                self.repository.download_artifact(self._artifact(f"refused-{self.attempt}"), directory)
+                self.repository.download_artifact(self.find_artifact(f"refused-{self.attempt}"), directory)
                 return Path(directory, "refused.txt").read_text()
             except GitHubError:
                 return "see the run's summary"
 
-    def _artifact(self, name):
+    def find_artifact(self, name):
         return next((artifact for artifact in self.artifacts if artifact["name"] == name), None)
 
 
@@ -87,8 +87,16 @@ class WorkerRuns:
         raise Refused(f"run {run_id} is not a recent Worker run on main")
 
     def of_request(self, request):
-        """The runs that serve the request, without those that were refused before they started."""
-        return [run for run in self.all if run.request == request and not run.was_refused]
+        """The runs that serve the request, without those that were denied admission."""
+        return [run for run in self.all if run.request == request and not run.was_denied]
+
+    def before(self, run_id, request, issue):
+        """The runs before `run_id` on the same issue, or of the same request when `issue` is 0."""
+        return [
+            run
+            for run in self.all
+            if run.id < run_id and (run.issue == issue if issue else run.request == request)
+        ]
 
 
 def worker_workflows():

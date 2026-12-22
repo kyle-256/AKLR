@@ -1,5 +1,6 @@
 """A request is delegated once, Shepherd is woken once for each attempt that needs it, and people control their runs."""
 
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,7 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
-from common.runs.command import BOT, RunCommand
+from common.github import BOT
+from common.runs import command as run_command
+from common.runs.command import RunCommand
 from common.runs.delegation import Delegation
 from common.runs.worker_run import Refused
 
@@ -244,6 +247,15 @@ def test_a_run_that_met_its_goals_is_neither_paused_nor_rerun():
             )
 
 
-def test_a_comment_that_names_no_run_is_no_command():
-    for body in ("/shepherd pause", "/shepherd pause 0", "please /shepherd pause 10"):
-        assert RunCommand.parse({"id": 1, "body": body}) is None
+@pytest.mark.parametrize("body", ["/shepherd pause", "/shepherd pause 0", "/shepherd pause 10 now"])
+def test_a_command_without_a_run_is_answered_with_the_usage(monkeypatch, tmp_path, body):
+    event = {"issue": {"number": 42}, "comment": {"id": 1, "body": body, "user": {"login": "ann"}}}
+    (tmp_path / "event.json").write_text(json.dumps(event))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(tmp_path / "event.json"))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    repository = Repository(run(10, **RUNNING))
+    monkeypatch.setattr(repository, "get", lambda path: {"permission": "write"})
+    monkeypatch.setattr(run_command, "Repository", lambda name: repository)
+    run_command.main()
+    [(path, reply)] = repository.sent
+    assert path == "issues/42/comments" and "@ann Not applied: use `/shepherd pause|" in reply["body"]

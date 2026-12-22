@@ -39,13 +39,12 @@ def download_checkpoints(runs, directory):
     directory.mkdir(exist_ok=True)
     for run in runs:
         # actions/finish merges those of all groups into one artifact.
-        merged = [
-            artifact
-            for artifact in run.artifacts
-            if artifact["name"] == f"checkpoints-{run.attempt}" and not artifact["expired"]
-        ]
-        subdirectory = "." if merged else "checkpoints"
-        for artifact in merged or newest_snapshots(run.artifacts):
+        merged = run.find_artifact(f"checkpoints-{run.attempt}")
+        if merged and not merged["expired"]:
+            artifacts, subdirectory = [merged], "."
+        else:
+            artifacts, subdirectory = newest_snapshots(run.artifacts), "checkpoints"
+        for artifact in artifacts:
             try:
                 merge_artifact(run.repository, artifact, directory, subdirectory)
             except GitHubError as error:
@@ -61,15 +60,6 @@ def merge_artifact(repository, artifact, directory, subdirectory="."):
             # Every group has a progress log of the same name.
             ignored = shutil.ignore_patterns("progress.jsonl")
             shutil.copytree(source, directory, ignore=ignored, dirs_exist_ok=True)
-
-
-def earlier_runs(runs, run_id, request, issue):
-    """The runs before `run_id` on the same issue, or of the same request when it has none."""
-    return [
-        run
-        for run in runs
-        if run.id < run_id and (run.issue == int(issue) if issue else run.request == request)
-    ]
 
 
 def main():
@@ -90,7 +80,7 @@ def main():
         download_results(repository, arguments.run, arguments.directory)
     else:
         run_id = int(os.environ["GITHUB_RUN_ID"])
-        runs = earlier_runs(WorkerRuns(repository).all, run_id, arguments.request, arguments.issue)
+        runs = WorkerRuns(repository).before(run_id, arguments.request, int(arguments.issue or 0))
         download_checkpoints(runs, Path("checkpoints"))
 
 

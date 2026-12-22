@@ -10,7 +10,7 @@ progress/             执行中的进度，按数据流向排列
   snapshots.py          读取快照，恢复结果和恢复点
   dashboard.py          在帖子里显示进度
 runs/                 一次次 Worker Run
-  worker_run.py         一个 Run 的状态：是否结束、达标、被拒绝
+  worker_run.py         一个 Run 的状态：是否结束、达标、获准执行
   delegation.py         同一请求只委派一次，何时唤醒 Shepherd
   command.py            暂停、恢复、取消、重试
 github.py             GitHub API 和评论用的 Markdown
@@ -21,7 +21,7 @@ github.py             GitHub API 和评论用的 Markdown
 | 能力 | 原因 |
 | --- | --- |
 | `scenario.py` | Worker 不经过 gh-aw。Actions 只知道 Job 的成败，不知道目标和是否达标 |
-| `progress/` | gh-aw 看不到 Worker 脚本内部，状态评论只覆盖它自己的 Run。Step 运行中只有 JavaScript SDK 能上传，所以 `publisher.cjs` 不是 Python |
+| `progress/` | gh-aw 看不到 Worker 脚本内部，状态评论只覆盖它自己的 Run。Step 运行中只有 JavaScript SDK 能上传，所以 `publisher.cjs` 不是 Python。Actions 不能按版本选择 Artifact，所以需要 `snapshots.py` |
 | `runs/delegation.py` | `concurrency` 只排队，`skip-if-match` 只查 Issue 和 PR，Work Queue 的 Worker 必须是 gh-aw 工作流，且不能与 Ledger 同时使用 |
 | `runs/command.py` | gh-aw 没有取消或重跑 Run 的输出 |
 

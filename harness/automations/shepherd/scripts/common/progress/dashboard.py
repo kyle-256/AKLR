@@ -10,58 +10,47 @@ import os
 import tempfile
 from pathlib import Path
 
-from common.github import GitHubError, Repository, as_code, table_lines
+from common.github import BOT, GitHubError, Repository, as_code, table_lines
 from common.progress.snapshots import newest_snapshots
-from common.runs.command import BOT, last_applied_action
+from common.runs.command import last_applied_action
 from common.runs.worker_run import WorkerRuns
 
 MARKER = "<!-- aklr-shepherd-dashboard -->"
 MAX_RUNS = 10
 
 
-class Dashboard:
-    def __init__(self, repository, issue):
-        self.repository = repository
-        self.issue = issue
+def refresh_dashboard(repository, issue):
+    runs = [run for run in WorkerRuns(repository).all if run.issue == issue][-MAX_RUNS:]
+    body = "\n\n".join([MARKER, "### Shepherd", *map(describe_run, reversed(runs))])
+    for comment in repository.list(f"issues/{issue}/comments?per_page=100"):
+        if comment["user"]["login"] == BOT and comment["body"].startswith(MARKER):
+            repository.send("PATCH", f"issues/comments/{comment['id']}", {"body": body})
+            return
+    repository.send("POST", f"issues/{issue}/comments", {"body": body})
 
-    def refresh(self):
-        runs = [run for run in WorkerRuns(self.repository).all if run.issue == self.issue][-MAX_RUNS:]
-        sections = [self._section(run) for run in reversed(runs)]
-        body = "\n\n".join([MARKER, "### Shepherd", *sections])
-        comment = self._find_comment()
-        if comment:
-            self.repository.send("PATCH", f"issues/comments/{comment['id']}", {"body": body})
-        else:
-            self.repository.send("POST", f"issues/{self.issue}/comments", {"body": body})
 
-    def _find_comment(self):
-        for comment in self.repository.list(f"issues/{self.issue}/comments?per_page=100"):
-            if comment["user"]["login"] == BOT and comment["body"].startswith(MARKER):
-                return comment
-        return None
-
-    def _section(self, run):
-        url = f"https://github.com/{self.repository.name}/actions/runs/{run.id}"
-        lines = [f"**[Run {run.id}]({url})**, attempt {run.attempt}: {describe_status(run)}"]
-        rows = [
-            {
-                "Target": as_code(target),
-                "Now": as_code(facts.get("stage")),
-                "Resume from": as_code(facts.get("checkpoint")),
-                "Reported (UTC)": as_code(facts.get("at")),
-            }
-            for target, facts in sorted(read_progress(run).items())
-        ]
-        if rows:
-            lines += ["", *table_lines(rows)]
-        return "\n".join(lines)
+def describe_run(run):
+    url = f"https://github.com/{run.repository.name}/actions/runs/{run.id}"
+    lines = [f"**[Run {run.id}]({url})**, attempt {run.attempt}: {describe_status(run)}"]
+    rows = [
+        {
+            "Target": as_code(target),
+            "Now": as_code(facts.get("stage")),
+            "Resume from": as_code(facts.get("checkpoint")),
+            "Reported (UTC)": as_code(facts.get("at")),
+        }
+        for target, facts in sorted(read_progress(run).items())
+    ]
+    if rows:
+        lines += ["", *table_lines(rows)]
+    return "\n".join(lines)
 
 
 def describe_status(run):
     if not run.is_finished:
         return "running"
-    if run.was_refused:
-        return f"refused: {as_code(run.refusal_reason)}"
+    if run.was_denied:
+        return f"refused: {as_code(run.denial_reason)}"
     if run.met_goals:
         return "every goal met"
     last_action = last_applied_action(run)
@@ -104,7 +93,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--issue", required=True, type=int)
     arguments = parser.parse_args()
-    Dashboard(Repository(os.environ["GITHUB_REPOSITORY"]), arguments.issue).refresh()
+    refresh_dashboard(Repository(os.environ["GITHUB_REPOSITORY"]), arguments.issue)
 
 
 if __name__ == "__main__":

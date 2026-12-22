@@ -9,10 +9,9 @@ import re
 import sys
 from dataclasses import dataclass
 
-from common.github import GitHubError, Repository
+from common.github import BOT, GitHubError, Repository
 from common.runs.worker_run import Refused, WorkerRuns
 
-BOT = "github-actions[bot]"
 COMMAND = re.compile(r"/shepherd (?P<action>pause|resume|cancel|retry) (?P<run_id>[1-9]\d*)")
 
 
