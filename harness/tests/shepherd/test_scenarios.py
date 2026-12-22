@@ -29,7 +29,7 @@ def shepherd():
 def test_a_scenario_is_registered_completely(name):
     assert re.fullmatch(r"[a-z][a-z0-9-]*", name)
     assert name not in {"pause", "resume", "cancel", "retry", "running"}
-    assert set(SCENARIOS[name]) == {"title", "workflow", "playbook"}
+    assert set(SCENARIOS[name]) == {"title", "workflow"}
 
 
 @pytest.mark.parametrize("name", SCENARIOS)
@@ -45,13 +45,23 @@ def test_its_worker_takes_the_common_inputs_and_uses_the_common_steps(name):
 
 
 @pytest.mark.parametrize("name", SCENARIOS)
-def test_shepherd_can_delegate_it_by_its_playbook(name, shepherd):
-    frontmatter, body = shepherd
-    scenario = SCENARIOS[name]
-    assert (SHEPHERD / f"playbooks/{scenario['playbook']}.md").is_file()
-    assert f"../playbooks/{scenario['playbook']}.md" in frontmatter["imports"]
-    assert scenario["workflow"] in frontmatter["safe-outputs"]["dispatch-workflow"]["workflows"]
-    assert re.search(rf"^\| `{name}` \| .+ \| `{scenario['workflow']}` \|$", body, re.MULTILINE)
+def test_shepherd_may_dispatch_its_worker(name, shepherd):
+    frontmatter, _ = shepherd
+    assert SCENARIOS[name]["workflow"] in frontmatter["safe-outputs"]["dispatch-workflow"]["workflows"]
+
+
+def test_the_routing_table_describes_every_scenario(shepherd):
+    _, body = shepherd
+    rows = [
+        [cell.strip() for cell in line.strip("|").split("|")]
+        for line in body.splitlines()
+        if line.startswith("| `")
+    ]
+    assert [row[0] for row in rows] == [f"`{name}`" for name in SCENARIOS]
+    for _, asks, not_this, playbook in rows:
+        assert asks and not_this
+        assert (ROOT / playbook.strip("`")).is_file()
+        assert Path(playbook.strip("`")).parent == Path("harness/automations/shepherd/playbooks")
 
 
 def test_the_dashboard_follows_every_worker():

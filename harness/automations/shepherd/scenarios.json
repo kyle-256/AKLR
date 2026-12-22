@@ -1,7 +1,6 @@
 {
   "kernel": {
     "title": "Kernel optimization",
-    "workflow": "kernel-campaign",
-    "playbook": "optimize-and-deliver-kernels"
+    "workflow": "kernel-campaign"
   }
 }

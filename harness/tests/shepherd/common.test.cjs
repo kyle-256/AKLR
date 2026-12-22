@@ -14,7 +14,7 @@ const preflight = require(`${common}/preflight.cjs`);
 const repo = {owner: 'o', repo: 'r'};
 
 // The shared code must serve a scenario it has never heard of.
-scenarios.example = {title: 'Example', workflow: 'example-worker', playbook: 'example'};
+scenarios.example = {title: 'Example', workflow: 'example-worker'};
 
 const workerRun = (id, workflow, title) => ({id, display_title: title, path: `.github/workflows/${workflow}.yml`,
   run_attempt: 1, html_url: `https://run/${id}`, head_sha: 'a'.repeat(40), status: 'completed', conclusion: 'success'});
