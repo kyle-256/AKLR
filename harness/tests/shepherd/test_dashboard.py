@@ -9,11 +9,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
-from common.dashboard import MARKER, Dashboard
-from common.github_repository import DownloadError
-from common.run_controls import BOT, RunControls
-from common.snapshots import Snapshots
-from common.worker_run_history import WorkerRunHistory
+from common.github import GitHubError
+from common.progress.dashboard import MARKER, Dashboard
+from common.progress.snapshots import download_checkpoints, download_results, earlier_runs
+from common.runs.command import BOT
+from common.runs.worker_run import WorkerRuns
 
 
 class Repository:
@@ -63,15 +63,14 @@ class Repository:
 
     def download_artifact(self, artifact, directory):
         if artifact["files"] == "unreadable":
-            raise DownloadError("gone")
+            raise GitHubError("gone")
         for file, text in artifact["files"].items():
             path = Path(directory, file)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
 
     def draw(self):
-        history = WorkerRunHistory(self)
-        Dashboard(self, history, RunControls(self, history), Snapshots(self)).refresh(42)
+        Dashboard(self, 42).refresh()
         return self.comments[1]["body"]
 
 
@@ -162,9 +161,9 @@ def test_a_new_request_finds_the_newest_checkpoints_of_its_thread(tmp_path):
     merged = {"checkpoints-1": {"c": "c-9"}, "snapshot-0-1-1": {"checkpoints/c": "unused"}}
     repository.add_run(9, conclusion="failure", artifacts=merged)
     repository.add_run(10, issue=43, artifacts={"snapshot-0-1-1": {"checkpoints/a": "other"}})
-    runs = WorkerRunHistory(repository).runs_before(11, "comment-11", 42)
+    runs = earlier_runs(WorkerRuns(repository).all, 11, "comment-11", "42")
     assert [run.id for run in runs] == [7, 8, 9]
-    Snapshots(repository).collect_checkpoints(runs, tmp_path / "checkpoints")
+    download_checkpoints(runs, tmp_path / "checkpoints")
     assert read_files(tmp_path / "checkpoints") == {"a": "a-7", "b": "b-8", "c": "c-9"}
 
 
@@ -172,7 +171,7 @@ def test_a_request_without_an_issue_uses_only_its_own_runs():
     repository = Repository()
     repository.add_run(7, issue=0)
     repository.add_run(8, issue=0)
-    assert [run.id for run in WorkerRunHistory(repository).runs_before(11, "comment-8", 0)] == [8]
+    assert [run.id for run in earlier_runs(WorkerRuns(repository).all, 11, "comment-8", "")] == [8]
 
 
 def test_the_results_of_a_run_come_from_the_newest_snapshot_of_every_group(tmp_path):
@@ -183,5 +182,5 @@ def test_the_results_of_a_run_come_from_the_newest_snapshot_of_every_group(tmp_p
         "snapshot-1-1-final": {"b.json": "b", "checkpoints/b": "round-1"},
     }
     repository.add_run(7, attempt=2, artifacts=artifacts)
-    Snapshots(repository).restore_results("7", tmp_path / "results")
+    download_results(repository, "7", tmp_path / "results")
     assert read_files(tmp_path / "results") == {"a.json": "new", "b.json": "b", "checkpoints/b": "round-1"}

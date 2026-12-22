@@ -16,7 +16,7 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path
 
-from common.github_repository import GitHubRepository
+from common.github import Repository
 from release_schedule import beijing_today, off_week_reason
 
 CI_JOBS = ("code-lint", "aiter-test", "sglang-test", "vllm-test")
@@ -234,15 +234,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
-            print(json.dumps(plan(GitHubRepository(args.repository), args.sha, args.now)))
+            print(json.dumps(plan(Repository(args.repository), args.sha, args.now)))
         elif args.command == "check-dist":
             check_dist(args.version, args.source, args.dist)
         else:
-            print(
-                json.dumps(
-                    publish_check(GitHubRepository(args.repository), args.sha, args.version, args.dist)
-                )
-            )
+            print(json.dumps(publish_check(Repository(args.repository), args.sha, args.version, args.dist)))
     except ReleaseError as error:
         print(f"release_gate.py {args.command}: {error}", file=sys.stderr)
         sys.exit(1)

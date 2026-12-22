@@ -4,9 +4,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const COMMON = path.resolve(__dirname, '../../automations/shepherd/scripts/common');
-const {ProgressPublisher} = require(path.join(COMMON, 'progress_publisher.cjs'));
-const REPORTER = path.join(COMMON, 'progress_reporter.py');
+const COMMON = path.resolve(__dirname, '../../automations/shepherd/scripts/common/progress');
+const {ProgressPublisher} = require(path.join(COMMON, 'publisher.cjs'));
+const REPORTER = path.join(COMMON, 'reporter.py');
 
 // Runs the command in an empty workspace. `saved` holds what each uploaded artifact contained, `calls` the order.
 async function run(t, command, options = {}) {

@@ -36,4 +36,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ISSUE: ${{ inputs.issue }}
           PYTHONPATH: harness/automations/shepherd/scripts
-        run: python3 -m common.dashboard --issue "$ISSUE"
+        run: python3 -m common.progress.dashboard --issue "$ISSUE"

@@ -1,5 +1,5 @@
 name: kernel-campaign
-# common/worker_run_history.py reads the issue and the request from this title.
+# common/runs/worker_run.py reads the issue and the request from this title.
 run-name: "Kernel campaign #${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})"
 
 on:

@@ -25,7 +25,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
         PYTHONPATH: harness/automations/shepherd/scripts
       run: |
-        python3 -m common.snapshots results --run "$GITHUB_RUN_ID" --directory results
+        python3 -m common.progress.snapshots results --run "$GITHUB_RUN_ID" --directory results
         # An artifact cannot be empty.
         mkdir -p results/checkpoints
         touch results/checkpoints/.keep
@@ -54,7 +54,7 @@ runs:
         name: report
         path: report.md
         overwrite: true
-    # Its name tells common/worker_run_history.py that this attempt, though it succeeded, left a goal open.
+    # Its name tells common/runs/worker_run.py that this attempt, though it succeeded, left a goal open.
     - if: steps.report.outputs.achieved != 'true'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:

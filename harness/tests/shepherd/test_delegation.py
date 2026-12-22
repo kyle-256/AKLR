@@ -8,9 +8,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
-from common.delegation_policy import DelegationPolicy
-from common.run_controls import BOT, RunControls
-from common.worker_run_history import RefusedError, WorkerRunHistory
+from common.runs.command import BOT, RunCommand
+from common.runs.delegation import Delegation
+from common.runs.worker_run import Refused
 
 
 class Repository:
@@ -53,15 +53,6 @@ class Repository:
         return self.comments[-1]
 
 
-def controls(repository):
-    return RunControls(repository, WorkerRunHistory(repository))
-
-
-def policy(repository):
-    history = WorkerRunHistory(repository)
-    return DelegationPolicy(repository, history, RunControls(repository, history))
-
-
 def run(
     id,
     request="comment-7",
@@ -89,7 +80,7 @@ def woken(id, attempt):
 
 
 def test_a_request_is_delegated_once_and_continues_only_its_latest_finished_run():
-    delegation = policy(Repository(run(10), run(11), run(20, "comment-8", status="in_progress")))
+    delegation = Delegation(Repository(run(10), run(11), run(20, "comment-8", status="in_progress")))
     assert delegation.admit("comment-9", 42, "", 99) == 4
     assert delegation.admit("comment-7", 42, "11", 99) == 2
     # The run that asks, and later ones, do not count.
@@ -100,15 +91,15 @@ def test_a_request_is_delegated_once_and_continues_only_its_latest_finished_run(
         ("comment-8", "20"),
         ("comment-9", "10"),
     ]:
-        with pytest.raises(RefusedError):
+        with pytest.raises(Refused):
             delegation.admit(request, 42, continues, 99)
 
 
 def test_a_run_that_was_refused_delegated_nothing():
     repository = Repository(run(10), run(11, conclusion="failure"))
     repository.artifacts[11] = ["refused-1"]
-    assert policy(repository).admit("comment-7", 42, "10", 99) == 3
-    policy(repository).wake_shepherd()
+    assert Delegation(repository).admit("comment-7", 42, "10", 99) == 3
+    Delegation(repository).wake_shepherd()
     assert [body["inputs"]["resume_run"] for _, body in repository.sent] == ["10"]
 
 
@@ -126,7 +117,7 @@ def test_a_run_that_was_refused_delegated_nothing():
 )
 def test_a_run_that_left_a_goal_open_wakes_shepherd_with_the_same_request(ended, state, wakes):
     repository = Repository(run(10, **ended), state=state)
-    assert policy(repository).wake_shepherd() == []
+    assert Delegation(repository).wake_shepherd() == []
     inputs = {"issue": "42", "request": "comment-7", "resume_run": "10", "resume_attempt": "1"}
     dispatch = ("actions/workflows/shepherd.lock.yml/dispatches", {"ref": "main", "inputs": inputs})
     assert repository.sent == ([dispatch] if wakes else [])
@@ -135,20 +126,20 @@ def test_a_run_that_left_a_goal_open_wakes_shepherd_with_the_same_request(ended,
 def test_no_wake_when_the_goals_are_met_or_a_person_cancelled_the_ended_run():
     repository = Repository(run(10))
     repository.artifacts[10] = ["plan"]
-    policy(repository).wake_shepherd()
+    Delegation(repository).wake_shepherd()
     repository.artifacts[10] = ["plan", "goals-open-1"]
     repository.say(1, "/shepherd cancel 10")
-    policy(repository).wake_shepherd()
+    Delegation(repository).wake_shepherd()
     assert repository.sent == []
 
 
 def test_an_attempt_wakes_shepherd_once():
     repository = Repository(run(10, conclusion="failure"), woken(30, "10-1"), woken(31, "10-1"))
-    policy(repository).wake_shepherd()
+    Delegation(repository).wake_shepherd()
     assert repository.sent == []
-    policy(repository).check_wake("10", 30)
-    with pytest.raises(RefusedError, match="already woken"):
-        policy(repository).check_wake("10", 31)
+    Delegation(repository).check_wake("10", 30)
+    with pytest.raises(Refused, match="already woken"):
+        Delegation(repository).check_wake("10", 31)
 
 
 def test_a_resumed_run_that_only_reported_again_wakes_shepherd_again():
@@ -157,7 +148,7 @@ def test_a_resumed_run_that_only_reported_again_wakes_shepherd_again():
     repository.artifacts[10] = ["goals-open-1", "goals-open-2"]
     repository.say(1, "/shepherd pause 10")
     repository.say(2, "/shepherd resume 10")
-    policy(repository).wake_shepherd()
+    Delegation(repository).wake_shepherd()
     assert [body["inputs"]["resume_attempt"] for _, body in repository.sent] == ["2"]
 
 
@@ -182,7 +173,6 @@ STOPPED = {"conclusion": "cancelled"}
         ("pause 10", {}, None, ""),
         ("resume 10", {}, "pause", "actions/jobs/2/rerun"),
         ("pause 11", RUNNING, None, None),
-        ("pause", RUNNING, None, None),
     ],
 )
 def test_a_control_applies_only_when_the_run_allows_it(command, state, before, sent):
@@ -193,54 +183,54 @@ def test_a_control_applies_only_when_the_run_allows_it(command, state, before, s
     repository.say(2, "/shepherd cancel 10", applied=False)
     comment = repository.say(3, f"/shepherd {command}", applied=False)
     if sent is not None:
-        controls(repository).apply(comment, 42)
+        RunCommand.parse(comment).apply(repository, 42)
         applied = [sent] if sent else []
         assert [path for path, _ in repository.sent] == [*applied, "issues/comments/3/reactions"]
     else:
-        with pytest.raises(RefusedError):
-            controls(repository).apply(comment, 42)
+        with pytest.raises(Refused):
+            RunCommand.parse(comment).apply(repository, 42)
         assert repository.sent == []
 
 
 def test_a_control_reaches_only_the_latest_run_of_its_own_thread():
     repository = Repository(run(10), run(11, **RUNNING))
-    with pytest.raises(RefusedError, match="not a Worker run of this thread"):
-        controls(repository).apply(repository.say(1, "/shepherd cancel 11"), 43)
-    with pytest.raises(RefusedError, match="continued by run 11"):
-        controls(repository).apply(repository.say(2, "/shepherd cancel 10"), 42)
+    with pytest.raises(Refused, match="not a Worker run of this thread"):
+        RunCommand.parse(repository.say(1, "/shepherd cancel 11")).apply(repository, 43)
+    with pytest.raises(Refused, match="continued by run 11"):
+        RunCommand.parse(repository.say(2, "/shepherd cancel 10")).apply(repository, 42)
 
 
 def test_a_run_whose_planning_failed_is_a_delegation_that_wakes_shepherd():
     repository = Repository(run(10), run(11, conclusion="failure"), woken(30, "10-1"))
     repository.artifacts[11] = []
-    policy(repository).wake_shepherd()
+    Delegation(repository).wake_shepherd()
     assert [body["inputs"]["resume_run"] for _, body in repository.sent] == ["11"]
 
 
 def test_a_request_stopped_while_shepherd_plans_is_not_continued():
     repository = Repository(run(10, conclusion="failure"))
-    assert policy(repository).admit("comment-7", 42, "10", 99) == 3
+    assert Delegation(repository).admit("comment-7", 42, "10", 99) == 3
     repository.say(1, "/shepherd cancel 10")
-    with pytest.raises(RefusedError, match="stopped run 10"):
-        policy(repository).admit("comment-7", 42, "10", 99)
+    with pytest.raises(Refused, match="stopped run 10"):
+        Delegation(repository).admit("comment-7", 42, "10", 99)
     for request, continues in [("comment-7", "10"), ("comment-9", "")]:
-        with pytest.raises(RefusedError, match="#42 is closed"):
-            policy(Repository(run(10), state="closed")).admit(request, 42, continues, 99)
+        with pytest.raises(Refused, match="#42 is closed"):
+            Delegation(Repository(run(10), state="closed")).admit(request, 42, continues, 99)
 
 
 def test_only_a_person_continues_a_run_that_was_cancelled_without_a_command():
     repository = Repository(run(10, conclusion="cancelled"))
-    delegation = policy(repository)
+    delegation = Delegation(repository)
     assert delegation.admit("comment-7", 42, "10", 99) == 0
 
 
 def test_a_run_resumed_after_weeks_still_wakes_shepherd():
     old = {**run(10), "created_at": "2026-01-01T00:00:00Z"}
     repository = Repository(old)
-    policy(repository).wake_shepherd()
+    Delegation(repository).wake_shepherd()
     assert len(repository.sent) == 1
     repository = Repository({**old, "run_started_at": "2026-01-01T00:00:00Z"})
-    policy(repository).wake_shepherd()
+    Delegation(repository).wake_shepherd()
     assert repository.sent == []
 
 
@@ -248,5 +238,12 @@ def test_a_run_that_met_its_goals_is_neither_paused_nor_rerun():
     repository = Repository(run(10))
     repository.artifacts[10] = ["plan"]
     for id, action in enumerate(("pause", "retry"), 1):
-        with pytest.raises(RefusedError):
-            controls(repository).apply(repository.say(id, f"/shepherd {action} 10", applied=False), 42)
+        with pytest.raises(Refused):
+            RunCommand.parse(repository.say(id, f"/shepherd {action} 10", applied=False)).apply(
+                repository, 42
+            )
+
+
+def test_a_comment_that_names_no_run_is_no_command():
+    for body in ("/shepherd pause", "/shepherd pause 0", "please /shepherd pause 10"):
+        assert RunCommand.parse({"id": 1, "body": body}) is None

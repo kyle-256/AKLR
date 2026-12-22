@@ -1,22 +1,25 @@
 """Report progress from any script of a Worker job, in Python or on the command line:
 
     ProgressReporter().stage("gemm-a", "benchmarking")
-    python3 .../common/progress_reporter.py stage gemm-a benchmarking
+    python3 .../common/progress/reporter.py stage gemm-a benchmarking
 
-The reporter only writes to the results directory, which progress_publisher.cjs watches and publishes, so a script needs
+The reporter only writes to the results directory, which publisher.cjs watches and publishes, so a script needs
 no credentials. Outside a Worker job reporting does nothing.
 """
 
 import argparse
 import json
 import os
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from common.files import replace_file
+def replace_file(path, text):
+    """Write the file in one step, because a snapshot may be taken at any time."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    unfinished = path.with_suffix(".tmp")
+    unfinished.write_text(text)
+    os.replace(unfinished, path)
 
 
 def directory_from_environment(variable):

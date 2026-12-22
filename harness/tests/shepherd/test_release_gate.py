@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
-GitHubRepository = importlib.import_module("common.github_repository").GitHubRepository
+Repository = importlib.import_module("common.github").Repository
 release_gate = importlib.import_module("release_gate")
 
 REPOSITORY = "AMD-AGI/AKLR"
@@ -30,8 +30,8 @@ def github(monkeypatch):
             raise AssertionError(f"unexpected GitHub API call {path}")
         return routes[path]
 
-    monkeypatch.setattr(GitHubRepository, "_call", lambda self, *args: read(f"repos/{self.name}/{args[-1]}"))
-    monkeypatch.setattr(GitHubRepository, "list", lambda self, path, key=None: self.get(path))
+    monkeypatch.setattr(Repository, "_call", lambda self, *args: read(f"repos/{self.name}/{args[-1]}"))
+    monkeypatch.setattr(Repository, "list", lambda self, path, key=None: self.get(path))
     monkeypatch.setattr(release_gate, "beijing_today", lambda: RELEASE_FRIDAY)
     routes[f"repos/{REPOSITORY}/commits/main"] = {"sha": HEAD}
     routes[f"repos/{REPOSITORY}/git/matching-refs/tags/v"] = []

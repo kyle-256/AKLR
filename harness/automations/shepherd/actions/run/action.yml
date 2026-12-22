@@ -45,7 +45,7 @@ runs:
           const artifacts = await import(sdk)
             .then(({DefaultArtifactClient}) => new DefaultArtifactClient())
             .catch(error => { core.warning(`No progress is published: ${error.message}`); });
-          const {ProgressPublisher} = require('./harness/automations/shepherd/scripts/common/progress_publisher.cjs');
+          const {ProgressPublisher} = require('./harness/automations/shepherd/scripts/common/progress/publisher.cjs');
           const {GROUP: group, ISSUE: issue, MINUTES: minutes, RUN: command} = process.env;
           await new ProgressPublisher({github, context, core}, {artifacts, group, issue, minutes}).run(command);
     # Also saves the results when the SDK could not be loaded.

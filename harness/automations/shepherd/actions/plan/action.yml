@@ -35,7 +35,7 @@ runs:
         CONTINUES: ${{ fromJSON(inputs.inputs).continues }}
         PYTHONPATH: harness/automations/shepherd/scripts
       run: |
-        python3 -m common.delegation_policy admit --by worker --issue "$ISSUE" --request "$REQUEST" --continues "$CONTINUES"
+        python3 -m common.runs.delegation admit --by worker --issue "$ISSUE" --request "$REQUEST" --continues "$CONTINUES"
     - if: steps.admit.outputs.refused == 'true'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
@@ -49,7 +49,7 @@ runs:
         REQUEST: ${{ fromJSON(inputs.inputs).request || format('run-{0}', github.run_id) }}
         PYTHONPATH: harness/automations/shepherd/scripts
       run: |
-        python3 -m common.snapshots checkpoints --issue "$ISSUE" --request "$REQUEST"
+        python3 -m common.progress.snapshots checkpoints --issue "$ISSUE" --request "$REQUEST"
         # An artifact cannot be empty.
         touch checkpoints/.keep
     - if: steps.admit.outputs.refused != 'true'

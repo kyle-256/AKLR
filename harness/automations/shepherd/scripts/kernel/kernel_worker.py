@@ -6,12 +6,13 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from common.progress_reporter import ProgressReporter
-from common.result import Outcome, Result
+from common.progress.reporter import ProgressReporter
+from common.scenario import Outcome, Result
 from kernel.kernel_scenario import NODE_DEVICES, KernelScenario, KernelTarget
 
 INTERRUPTED_EXIT = 75
@@ -47,7 +48,7 @@ def start_targets(targets):
         devices = list(range(next_device, next_device + target.ranks))
         next_device += target.ranks
         process = subprocess.Popen(
-            [*TARGET_COMMAND, json.dumps(target.to_dict())],
+            [*TARGET_COMMAND, json.dumps(asdict(target))],
             env=dict(os.environ, HIP_VISIBLE_DEVICES=",".join(map(str, devices))),
         )
         processes[process] = target, devices
@@ -55,16 +56,8 @@ def start_targets(targets):
 
 
 def run():
-    scenario = KernelScenario()
     check_device_variables()
-    pending = []
-    for target in scenario.assigned_targets():
-        if scenario.is_finished(target):
-            print(f"{target.id}: finished in an earlier attempt", flush=True)
-        else:
-            pending.append(target)
-
-    processes = start_targets(pending)
+    processes = start_targets(KernelScenario().unfinished_targets())
     outcomes = []
     # Each result is saved as soon as its target ends, whatever the others still do.
     with ThreadPoolExecutor(NODE_DEVICES) as pool:
@@ -72,8 +65,7 @@ def run():
         for ended in as_completed(waiting):
             target, devices = waiting[ended]
             outcome, goal_met = EXIT_RESULTS.get(ended.result(), (Outcome.FAILURE, None))
-            details = {"devices": devices}
-            scenario.save_result(Result(target=target, outcome=outcome, goal_met=goal_met, details=details))
+            Result(target=target, outcome=outcome, goal_met=goal_met, details={"devices": devices}).save()
             print(f"{target.id}: {outcome.value}", flush=True)
             outcomes.append(outcome)
     return 0 if all(outcome.is_final for outcome in outcomes) else 1

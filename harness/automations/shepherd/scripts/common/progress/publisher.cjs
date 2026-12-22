@@ -10,7 +10,7 @@ const DASHBOARD_WORKFLOW = 'shepherd-dashboard.yml';
 const MIN_INTERVAL_MS = 30_000;
 // GitHub allows 500 artifacts per job.
 const MAX_SNAPSHOTS = 400;
-// As long as a run can still be rerun and end: HISTORY_PERIOD in worker_run_history.py.
+// As long as a run can still be rerun and end: HISTORY_PERIOD in runs/worker_run.py.
 const RETENTION_DAYS = 65;
 const TIMEOUT_EXIT_CODE = 124;
 
@@ -112,7 +112,7 @@ class ProgressPublisher {
   }
 
   async #uploadSnapshot() {
-    // A copy, because the script keeps writing. progress_reporter.py renames its .tmp files when they are complete.
+    // A copy, because the script keeps writing. reporter.py renames its .tmp files when they are complete.
     const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-snapshot-'));
     try {
       fs.cpSync(this.results, snapshot, {recursive: true, filter: file => !file.endsWith('.tmp')});

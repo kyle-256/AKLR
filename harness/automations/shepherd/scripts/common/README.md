@@ -1,34 +1,28 @@
 # 自动化公共能力
 
-这里只放 gh-aw 和 GitHub Actions 无法覆盖的内容。权限、路由、派发、串行、决策记录和评论都由 gh-aw 完成，见 `workflows/shepherd.md`。
+这里只放 gh-aw 和 GitHub Actions 无法覆盖的内容。**接入场景只需要读 `scenario.py` 和 `progress/reporter.py`**，其余是框架内部，由 `actions/` 和 `workflows/` 调用。
 
-## 场景使用的接口
+```text
+scenario.py           一个场景：Target 是什么，Result 如何，Scenario 怎样分组和报告
+progress/             执行中的进度，按数据流向排列
+  reporter.py           脚本上报阶段和恢复点
+  publisher.cjs         上传结果目录的快照，并通知 Dashboard
+  snapshots.py          读取快照，恢复结果和恢复点
+  dashboard.py          在帖子里显示进度
+runs/                 一次次 Worker Run
+  worker_run.py         一个 Run 的状态：是否结束、达标、被拒绝
+  delegation.py         同一请求只委派一次，何时唤醒 Shepherd
+  command.py            暂停、恢复、取消、重试
+github.py             GitHub API 和评论用的 Markdown
+```
 
-| 文件 | 能力 | 为什么需要自研 |
-| --- | --- | --- |
-| `target.py` | `Target`：一个目标是什么 | 领域定义，Worker 不经过 gh-aw |
-| `result.py` | `Result`、`Outcome`：目标如何结束，是否达标 | 同上。Actions 只有 Job 的成败 |
-| `scenario.py` | `Scenario`：场景的基类，负责计划、分组和跳过已完成的目标 | Actions Matrix 只负责并行，不了解目标 |
-| `progress_reporter.py` | `ProgressReporter`：任何脚本上报阶段、保存和读取恢复点 | gh-aw 看不到 Worker 脚本内部的进度 |
+## 为什么 gh-aw 不能替代
 
-## 框架内部
+| 能力 | 原因 |
+| --- | --- |
+| `scenario.py` | Worker 不经过 gh-aw。Actions 只知道 Job 的成败，不知道目标和是否达标 |
+| `progress/` | gh-aw 看不到 Worker 脚本内部，状态评论只覆盖它自己的 Run。Step 运行中只有 JavaScript SDK 能上传，所以 `publisher.cjs` 不是 Python |
+| `runs/delegation.py` | `concurrency` 只排队，`skip-if-match` 只查 Issue 和 PR，Work Queue 的 Worker 必须是 gh-aw 工作流，且不能与 Ledger 同时使用 |
+| `runs/command.py` | gh-aw 没有取消或重跑 Run 的输出 |
 
-| 文件 | 能力 | 为什么需要自研 |
-| --- | --- | --- |
-| `report.py`、`markdown.py` | `RunReport`：逐目标报告 | gh-aw 只报告它自己的 Run |
-| `progress_publisher.cjs` | `ProgressPublisher`：运行脚本，进度变化时上传结果快照并通知 Dashboard | Step 运行中只有 JavaScript 的 Artifact SDK 能上传 |
-| `snapshots.py` | `Snapshots`：读取每组最新的快照，汇总结果和恢复点 | Actions 不能按版本选择 Artifact |
-| `dashboard.py` | `Dashboard`：每个帖子一条评论，汇总各 Run 的进度 | gh-aw 的状态评论只覆盖它自己的 Run，更新评论需要运行 Agent |
-| `worker_run_history.py` | `WorkerRunHistory`：查询 Worker Run 及其是否达标 | gh-aw 不提供历史 Run 的查询 |
-| `delegation_policy.py` | `DelegationPolicy`：同一请求只委派一次，何时唤醒 Shepherd | `concurrency` 只排队，`skip-if-match` 只查 Issue 和 PR，Work Queue 的 Worker 必须是 gh-aw 工作流，且不能与 Ledger 同时使用 |
-| `run_controls.py` | `RunControls`：暂停、恢复、取消、重试 | gh-aw 没有取消或重跑 Run 的输出 |
-| `github_repository.py` | `GitHubRepository`：用 `gh` 读写一个仓库 | 供上述脚本和固定流程共用 |
-| `files.py` | `replace_file`：一次写完一个文件 | 快照可能在写入途中复制文件 |
-
-`actions/plan`、`actions/run` 和 `actions/finish` 把它们组合成 Worker 工作流的步骤，`workflows/shepherd-events.yml` 把 GitHub 事件接到 `delegation_policy.py` 和 `run_controls.py`。
-
-| 场景 | 使用的能力 | 状态 |
-| --- | --- | --- |
-| Kernel 优化 | 全部 | 已接入，Worker 为模拟 |
-| Inference E2E、Kernel 淘汰 | 全部 | 未实现 |
-| Release、Stack 升级 | `github_repository.py` | 已接入，双周判断在 `scripts/release_schedule.py` |
+固定流程（Release、Stack 升级）只使用 `github.py`。Kernel 优化使用全部能力，其 Worker 目前为模拟。Inference E2E 和 Kernel 淘汰尚未实现。

@@ -6,57 +6,60 @@ accepts only gh-aw workflows as Workers.
 
 import argparse
 import os
-import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from common.github_repository import GitHubRepository
-from common.run_controls import RunControls
-from common.worker_run_history import RefusedError, WorkerRunHistory, list_request_runs
+from common.github import GitHubError, Repository
+from common.runs.command import last_applied_action
+from common.runs.worker_run import Refused, WorkerRuns, recent_runs
 
 SHEPHERD_WORKFLOW = "shepherd.lock.yml"
 MAX_CONTINUATIONS = 3
 WAKE_PERIOD = timedelta(days=7)
 
 
-class DelegationPolicy:
-    def __init__(self, repository, history, controls):
+class Delegation:
+    def __init__(self, repository):
         self.repository = repository
-        self.history = history
-        self.controls = controls
+        self.runs = WorkerRuns(repository)
         # The Shepherd runs that were woken for each Worker attempt.
         self.wakes = defaultdict(list)
-        for entry in list_request_runs(repository, SHEPHERD_WORKFLOW):
-            if entry.resumes:
-                self.wakes[entry.resumes].append(entry.github_run["id"])
+        for title, data in recent_runs(repository, SHEPHERD_WORKFLOW):
+            if title["resumes"]:
+                self.wakes[title["resumes"]].append(data["id"])
 
     def admit(self, request, issue, continues, run_id):
         """Check that the run `run_id` may delegate the request. `continues` is the run it continues, or empty.
 
-        Returns how many delegations are left, this one included. At 0 a person has to decide. Raises RefusedError for
-        a repeated request and for one that a person stopped.
+        Returns how many delegations are left, this one included. At 0 a person has to decide. Raises Refused for a
+        repeated request and for one that a person stopped.
         """
-        earlier = [run for run in self.history.of_request(request) if run.id < run_id]
+        earlier = [run for run in self.runs.of_request(request) if run.id < run_id]
         latest = earlier[-1] if earlier else None
-        self._check_continues_latest(request, continues, latest)
+        if not latest and continues:
+            raise Refused(f"{request} has no run {continues}")
+        if latest and str(latest.id) != continues:
+            raise Refused(f"{request} was already delegated to run {latest.id}")
+        if latest and not latest.is_finished:
+            raise Refused(f"run {latest.id} has not finished")
         stop_reason = self._stop_reason(issue, latest)
         if stop_reason:
-            raise RefusedError(stop_reason)
+            raise Refused(stop_reason)
         if latest and latest.conclusion == "cancelled":
             # By a time limit or by a person on GitHub's page, which cannot be told apart.
             return 0
         return MAX_CONTINUATIONS + 1 - len(earlier)
 
     def check_wake(self, worker_run_id, shepherd_run_id):
-        """Raise RefusedError when the Shepherd run has nothing to decide about the Worker run."""
-        run = self.history.find(worker_run_id)
+        """Raise Refused when the Shepherd run has nothing to decide about the Worker run."""
+        run = self.runs.find(worker_run_id)
         settled_reason = self._settled_reason(run)
         if settled_reason:
-            raise RefusedError(f"run {run.id} needs no decision: {settled_reason}")
+            raise Refused(f"run {run.id} needs no decision: {settled_reason}")
         if any(wake < shepherd_run_id for wake in self.wakes[run.attempt_id]):
-            raise RefusedError(f"Shepherd was already woken for {run.attempt_id}")
+            raise Refused(f"Shepherd was already woken for {run.attempt_id}")
 
     def wake_shepherd(self):
         """Wake Shepherd for every recent attempt that needs a decision. Returns the errors.
@@ -65,24 +68,15 @@ class DelegationPolicy:
         """
         errors = []
         since = datetime.now(timezone.utc) - WAKE_PERIOD
-        for run in self.history.runs:
-            if run.started_at < since or self.wakes[run.attempt_id]:
+        for run in self.runs.all:
+            if run.attempt_started_at < since or self.wakes[run.attempt_id]:
                 continue
             try:
                 if not self._settled_reason(run):
                     self._dispatch_shepherd(run)
-            except subprocess.CalledProcessError as error:
-                errors.append(f"run {run.id}: {error.stderr}")
+            except GitHubError as error:
+                errors.append(f"run {run.id}: {error}")
         return errors
-
-    @staticmethod
-    def _check_continues_latest(request, continues, latest):
-        if not latest and continues:
-            raise RefusedError(f"{request} has no run {continues}")
-        if latest and continues != str(latest.id):
-            raise RefusedError(f"{request} was already delegated to run {latest.id}")
-        if latest and not latest.is_finished:
-            raise RefusedError(f"run {latest.id} has not finished")
 
     def _settled_reason(self, run):
         """Why Shepherd has nothing to decide about the run, or None."""
@@ -90,9 +84,9 @@ class DelegationPolicy:
             return "it has not finished"
         if not run.dispatched_by_shepherd:
             return "a person dispatched it and decides what follows"
-        if self.history.met_goals(run):
+        if run.met_goals:
             return "it met its goals"
-        if self.history.of_request(run.request)[-1:] != [run]:
+        if self.runs.of_request(run.request)[-1:] != [run]:
             return "it is not the request's latest run"
         if run.conclusion == "cancelled" and not run.issue:
             return "it was cancelled and has no issue to ask on"
@@ -102,7 +96,7 @@ class DelegationPolicy:
         """How a person stopped the request, or None."""
         if issue and self.repository.get(f"issues/{issue}")["state"] != "open":
             return f"#{issue} is closed"
-        if latest and self.controls.last_action(latest) in ("pause", "cancel"):
+        if latest and last_applied_action(latest) in ("pause", "cancel"):
             return f"a person stopped run {latest.id}"
         return None
 
@@ -117,18 +111,18 @@ class DelegationPolicy:
         self.repository.send("POST", path, {"ref": "main", "inputs": inputs})
 
 
-def run_admission(policy, arguments):
+def print_admission(delegation, arguments):
     """Print how many delegations are left, or save the reason of a refusal in refused.txt."""
     run_id = int(os.environ["GITHUB_RUN_ID"])
     try:
-        left = policy.admit(arguments.request, int(arguments.issue or 0), arguments.continues, run_id)
+        left = delegation.admit(arguments.request, int(arguments.issue or 0), arguments.continues, run_id)
         if arguments.by == "shepherd" and arguments.continues:
-            policy.check_wake(arguments.continues, run_id)
+            delegation.check_wake(arguments.continues, run_id)
         # With none left Shepherd still starts, to ask a person.
         if arguments.by == "worker" and left < 1:
-            raise RefusedError(f"{arguments.request} may only be continued by a person")
+            raise Refused(f"{arguments.request} may only be continued by a person")
         print(left)
-    except RefusedError as reason:
+    except Refused as reason:
         Path("refused.txt").write_text(str(reason))
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             summary.write(f"Refused: {reason}.\n")
@@ -143,20 +137,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("wake", help="wake Shepherd for the runs that need a decision")
-    admission = commands.add_parser("admit", help="refuse a repeated or stopped request")
-    admission.add_argument("--by", choices=["shepherd", "worker"], required=True, help="who asks")
-    admission.add_argument("--request", required=True)
-    admission.add_argument("--issue", default="")
-    admission.add_argument("--continues", default="", help="the Worker run it continues")
+    admit = commands.add_parser("admit", help="refuse a repeated or stopped request")
+    admit.add_argument("--by", choices=["shepherd", "worker"], required=True, help="who asks")
+    admit.add_argument("--request", required=True)
+    admit.add_argument("--issue", default="")
+    admit.add_argument("--continues", default="", help="the Worker run it continues")
     arguments = parser.parse_args()
 
-    repository = GitHubRepository(os.environ["GITHUB_REPOSITORY"])
-    history = WorkerRunHistory(repository)
-    policy = DelegationPolicy(repository, history, RunControls(repository, history))
+    delegation = Delegation(Repository(os.environ["GITHUB_REPOSITORY"]))
     if arguments.command == "admit":
-        run_admission(policy, arguments)
+        print_admission(delegation, arguments)
     else:
-        sys.exit("\n".join(policy.wake_shepherd()) or None)
+        sys.exit("\n".join(delegation.wake_shepherd()) or None)
 
 
 if __name__ == "__main__":

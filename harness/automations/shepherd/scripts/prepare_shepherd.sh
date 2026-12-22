@@ -7,8 +7,8 @@ inputs=/tmp/gh-aw/agent
 export PYTHONPATH=harness/automations/shepherd/scripts
 
 mkdir -p "$inputs"
-python3 -m common.delegation_policy admit --by shepherd --issue "$ISSUE" --request "$REQUEST" \
+python3 -m common.runs.delegation admit --by shepherd --issue "$ISSUE" --request "$REQUEST" \
   --continues "$RESUME_RUN" > "$inputs/continuations_left"
 if [[ -n $RESUME_RUN ]]; then
-  python3 -m common.snapshots results --run "$RESUME_RUN" --directory "$inputs/evidence/results"
+  python3 -m common.progress.snapshots results --run "$RESUME_RUN" --directory "$inputs/evidence/results"
 fi

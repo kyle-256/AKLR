@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SHEPHERD = ROOT / "harness/automations/shepherd"
 sys.path.insert(0, str(SHEPHERD / "scripts"))
 
-from common.worker_run_history import worker_workflows
+from common.runs.worker_run import worker_workflows
 
 _, FRONTMATTER, BODY = (SHEPHERD / "workflows/shepherd.md").read_text().split("---\n", 2)
 FRONTMATTER = yaml.safe_load(FRONTMATTER)
@@ -47,7 +47,7 @@ def test_a_worker_takes_the_common_inputs_and_uses_the_common_steps(name):
     )
     assert COMMON_INPUTS <= set(worker[True]["workflow_dispatch"]["inputs"])
     assert {"plan", "worker", "finish"} <= set(worker["jobs"])
-    # RunControls finds the job by its key, which is its name on GitHub unless it has another.
+    # runs/command.py finds the job by its key, which is its name on GitHub unless it has another.
     assert "name" not in worker["jobs"]["finish"]
     used = {step.get("uses") for job in worker["jobs"].values() for step in job["steps"]}
     assert {

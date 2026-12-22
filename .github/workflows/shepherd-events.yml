@@ -83,7 +83,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: harness/automations/shepherd
-      - run: python3 -m common.run_controls
+      - run: python3 -m common.runs.command
 
   wake:
     if: >-
@@ -103,7 +103,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: harness/automations/shepherd
-      - run: python3 -m common.delegation_policy wake
+      - run: python3 -m common.runs.delegation wake
 
   dashboard:
     if: github.event_name == 'workflow_run'

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
-GitHubRepository = importlib.import_module("common.github_repository").GitHubRepository
+Repository = importlib.import_module("common.github").Repository
 stack_candidates = importlib.import_module("stack_candidates")
 
 REPOSITORY = "AMD-AGI/AKLR"
@@ -59,9 +59,9 @@ def upstream(monkeypatch, tmp_path):
 
     monkeypatch.setattr(stack_candidates, "http_get", lambda url: read(pages, url))
     monkeypatch.setattr(
-        GitHubRepository, "_call", lambda self, *args: read(github, f"repos/{self.name}/{args[-1]}")
+        Repository, "_call", lambda self, *args: read(github, f"repos/{self.name}/{args[-1]}")
     )
-    monkeypatch.setattr(GitHubRepository, "list", lambda self, path, key=None: self.get(path))
+    monkeypatch.setattr(Repository, "list", lambda self, path, key=None: self.get(path))
     monkeypatch.setattr(stack_candidates, "beijing_today", lambda: date(2026, 12, 27))
     stack_file = tmp_path / "stack.json"
     stack_file.write_text(

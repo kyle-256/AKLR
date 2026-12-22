@@ -14,11 +14,11 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from common.github_repository import GitHubRepository
+from common.github import Repository
 from release_schedule import beijing_today, off_week_reason
 
 STACK_FILE = Path(__file__).resolve().parents[4] / "stack.json"
-AITER = GitHubRepository("ROCm/aiter")
+AITER = Repository("ROCm/aiter")
 # The first aiter that supports kernel providers; the stack never goes below it.
 AITER_FLOOR = "a6c759b1fc700cbe856ebc57770c549ac010ea3b"
 UPGRADE_LABEL, UPGRADE_BRANCH_PREFIX = "upgrade-stack", "upgrade-stack/"
@@ -178,7 +178,7 @@ def main(argv=None):
         if args.command == "candidate":
             print(json.dumps(candidate(args.stack_file), indent=2))
         else:
-            print(json.dumps(plan(GitHubRepository(args.repository), args.event, args.stack_file)))
+            print(json.dumps(plan(Repository(args.repository), args.event, args.stack_file)))
     except StackError as error:
         print(f"stack_candidates.py {args.command}: {error}", file=sys.stderr)
         sys.exit(1)

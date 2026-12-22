@@ -6,9 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from common.result import Outcome
-from common.scenario import Scenario
-from common.target import Target
+from common.scenario import Outcome, Scenario, Target
 
 NODE_DEVICES = 8
 TEST_OUTCOMES = (*(outcome.value for outcome in Outcome), "unmet")

@@ -1,6 +1,5 @@
 """The shared code, driven by a scenario that only declares a target field and a report column."""
 
-import importlib
 import json
 import sys
 from dataclasses import dataclass
@@ -9,11 +8,9 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
-Target = importlib.import_module("common.target").Target
-Scenario = importlib.import_module("common.scenario").Scenario
-result = importlib.import_module("common.result")
-Outcome, Result = result.Outcome, result.Result
-ProgressReporter = importlib.import_module("common.progress_reporter").ProgressReporter
+
+from common.progress.reporter import ProgressReporter
+from common.scenario import Outcome, Result, Scenario, Target
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,12 +66,10 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
     targets = []
     for entry in jobs:
         monkeypatch.setenv("GROUP_TARGETS", json.dumps(entry["targets"]))
-        targets += worker.assigned_targets()
+        targets += worker.unfinished_targets()
     one, two = targets
 
-    worker.save_result(
-        Result(target=one, outcome=Outcome.SUCCESS, goal_met=True, details={"throughput": 1500})
-    )
+    Result(target=one, outcome=Outcome.SUCCESS, goal_met=True, details={"throughput": 1500}).save()
     assert ProgressReporter().last_checkpoint("two") is None
     monkeypatch.setenv("SHEPHERD_EARLIER_CHECKPOINTS", str(job / "checkpoints"))
     (job / "checkpoints").mkdir()
@@ -82,8 +77,10 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
     assert ProgressReporter().last_checkpoint("two") == "round-1"
     ProgressReporter().checkpoint("two", "round-3")
     assert ProgressReporter().last_checkpoint("two") == "round-3"
-    worker.save_result(Result(target=two, outcome=Outcome.INTERRUPTED))
-    assert [worker.is_finished(target) for target in targets] == [True, False]
+    Result(target=two, outcome=Outcome.INTERRUPTED).save()
+    everything = [target for entry in jobs for target in entry["targets"]]
+    monkeypatch.setenv("GROUP_TARGETS", json.dumps(everything))
+    assert worker.unfinished_targets() == [two]
     achieved, text = report(job)
     assert not achieved
     assert "- Why: `two lines`\n" in text
@@ -95,11 +92,11 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
     assert "again with `/shepherd retry 456`, or `/shepherd resume 456` after a pause." in text
     assert 'gh workflow run example-worker.yml -f issue=7 -f targets=\'[{"id":"one","model":"m"}' in text
 
-    worker.save_result(Result(target=two, outcome=Outcome.SUCCESS, goal_met=False))
+    Result(target=two, outcome=Outcome.SUCCESS, goal_met=False).save()
     achieved, text = report(job)
     assert (achieved, "| two | unmet | - | `round-3` |\n" in text) == (False, True)
     assert "/shepherd retry" not in text
-    worker.save_result(Result(target=two, outcome=Outcome.SUCCESS, goal_met=True))
+    Result(target=two, outcome=Outcome.SUCCESS, goal_met=True).save()
     assert report(job)[0]
 
     events = [json.loads(line) for line in (job / "results/progress.jsonl").read_text().splitlines()]
@@ -124,7 +121,7 @@ def test_a_plan_whose_targets_cannot_be_grouped_is_refused(job, monkeypatch):
 def test_a_result_saved_for_another_plan_does_not_count(job, monkeypatch):
     dispatch(monkeypatch, [{"id": "one", "model": "new"}])
     Result(target=ExampleTarget(id="one", model="old"), outcome=Outcome.SUCCESS, goal_met=True).save()
-    assert not ExampleScenario().is_finished(ExampleTarget(id="one", model="new"))
+    assert Result.load(ExampleTarget(id="one", model="new")) is None
     outputs(job)
     achieved, text = report(job)
     assert (achieved, "| one | missing | - | - |\n" in text) == (False, True)

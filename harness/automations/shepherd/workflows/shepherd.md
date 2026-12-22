@@ -2,7 +2,7 @@
 name: shepherd
 description: Plan an authorized dynamic request by its playbook and delegate it to a Worker.
 
-# common/worker_run_history.py reads the end of this title to see which Worker attempts Shepherd was already woken for.
+# common/runs/worker_run.py reads the end of this title to see which Worker attempts Shepherd was already woken for.
 run-name: "Shepherd #${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})${{ inputs.resume_run && format(' resumes {0}-{1}', inputs.resume_run, inputs.resume_attempt) || '' }}"
 
 # The compiled prompt cannot import this source at run time, because it lives under harness/.

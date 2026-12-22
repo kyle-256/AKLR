@@ -1,24 +1,104 @@
-"""The base class of every scenario."""
+"""What a scenario declares, and how its targets are planned, recorded and reported.
+
+A scenario subclasses Target and Scenario. Its Worker script saves a Result as soon as a target ends.
+"""
 
 import argparse
 import json
 import os
+import re
 import sys
+from dataclasses import asdict, dataclass, field
+from enum import Enum
 from pathlib import Path
 
-from common.progress_reporter import ProgressReporter
-from common.report import RunReport
-from common.result import Result
-from common.target import Target
+from common.github import as_code, table_lines
+from common.progress.reporter import ProgressReporter, replace_file
 
 MAX_TARGETS = 64
+TARGET_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 PLAN_FILE = Path("plan.json")
 REPORT_FILE = Path("report.md")
+RESULTS_DIRECTORY = Path("results")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Target:
+    """One unit of work. A scenario adds its fields in a subclass and checks them in `validate`."""
+
+    id: str
+
+    def __post_init__(self):
+        self.validate()
+
+    def validate(self):
+        """Raise ValueError when a field is invalid. A subclass calls super().validate() first."""
+        if not isinstance(self.id, str) or not TARGET_ID.fullmatch(self.id):
+            raise ValueError(f"target id must be a lowercase slug of at most 64 characters: {self.id!r}")
+
+    @classmethod
+    def from_dict(cls, data):
+        try:
+            return cls(**data)
+        except TypeError as error:
+            raise ValueError(f"invalid target {data!r}: {error}") from error
+
+
+class Outcome(str, Enum):
+    """How the execution ended. Whether the goal was met is a separate fact, `Result.goal_met`."""
+
+    SUCCESS = "success"
+    STOPPED = "stopped"
+    INTERRUPTED = "interrupted"
+    FAILURE = "failure"
+
+    @property
+    def is_final(self):
+        """Whether a rerun skips the target."""
+        return self in (Outcome.SUCCESS, Outcome.STOPPED)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Result:
+    """How one target ended."""
+
+    target: Target
+    outcome: Outcome
+    # A boolean for a success, None for every other outcome.
+    goal_met: bool | None = None
+    # Metrics, evidence and stop reason. Only the scenario reads them.
+    details: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        is_success = self.outcome == Outcome.SUCCESS
+        is_valid = isinstance(self.goal_met, bool) if is_success else self.goal_met is None
+        if not is_valid:
+            raise ValueError(f"goal_met must be a boolean for a success, else None: {self.goal_met!r}")
+
+    @property
+    def status(self):
+        """The outcome, except that a success that missed its goal is `unmet`."""
+        return "unmet" if self.goal_met is False else self.outcome.value
+
+    def save(self):
+        """Save the result and report it as the target's last stage."""
+        path = RESULTS_DIRECTORY / f"{self.target.id}.json"
+        replace_file(path, json.dumps(asdict(self), indent=2) + "\n")
+        ProgressReporter().stage(self.target.id, self.status)
+
+    @classmethod
+    def load(cls, target):
+        """The target's saved result, or None when there is none for exactly this target."""
+        path = RESULTS_DIRECTORY / f"{target.id}.json"
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text())
+        if data["target"] != asdict(target):
+            return None
+        return cls(**{**data, "target": target, "outcome": Outcome(data["outcome"])})
 
 
 class Scenario:
-    """Declares a scenario's targets and gives its Worker script and workflow what they need to run them."""
-
     # Declared by the scenario.
     title: str
     worker_workflow: str
@@ -39,19 +119,17 @@ class Scenario:
 
     # For the Worker script.
 
-    def assigned_targets(self):
-        """The targets of the current job."""
-        return [self.target_type.from_dict(target) for target in json.loads(os.environ["GROUP_TARGETS"])]
-
-    def is_finished(self, target):
-        """Whether an earlier attempt already finished the target."""
-        result = Result.load(target)
-        return result is not None and result.outcome.is_final
-
-    def save_result(self, result):
-        """Save and publish how a target ended. Call it as soon as the target ends."""
-        result.save()
-        ProgressReporter().stage(result.target.id, result.status)
+    def unfinished_targets(self):
+        """The targets of the current job, without those that an earlier attempt finished."""
+        unfinished = []
+        for data in json.loads(os.environ["GROUP_TARGETS"]):
+            target = self.target_type.from_dict(data)
+            result = Result.load(target)
+            if result and result.outcome.is_final:
+                print(f"{target.id}: finished in an earlier attempt", flush=True)
+            else:
+                unfinished.append(target)
+        return unfinished
 
     # For the workflow, which runs the scenario's module with the command `plan` or `report`.
 
@@ -71,11 +149,12 @@ class Scenario:
             targets = self._parse_targets(inputs["targets"])
             groups = self.group_targets(targets)
         except ValueError as error:
-            write_json(PLAN_FILE, {**plan, "refused": str(error)})
+            PLAN_FILE.write_text(json.dumps({**plan, "refused": str(error)}, indent=2) + "\n")
             sys.exit(f"The plan was refused: {error}")
-        write_json(PLAN_FILE, {**plan, "targets": [target.to_dict() for target in targets]})
+        plan["targets"] = [asdict(target) for target in targets]
+        PLAN_FILE.write_text(json.dumps(plan, indent=2) + "\n")
         jobs = [
-            {"group": index, "targets": [target.to_dict() for target in group]}
+            {"group": index, "targets": [asdict(target) for target in group]}
             for index, group in enumerate(groups)
         ]
         set_output("matrix", {"include": jobs})
@@ -93,13 +172,53 @@ class Scenario:
     def _write_report(self):
         """Write the report and output whether every target met its goal."""
         plan = json.loads(PLAN_FILE.read_text()) if PLAN_FILE.is_file() else {}
-        report = RunReport(self, plan)
-        REPORT_FILE.write_text(report.to_markdown())
-        set_output("achieved", report.achieved)
+        run = f"{os.environ['GITHUB_RUN_ID']}, attempt {os.environ['GITHUB_RUN_ATTEMPT']}"
+        # A plan without `head` was saved before it was checked.
+        if "head" not in plan or "refused" in plan:
+            reason = plan.get("refused") or "planning failed before the plan was saved; see the run's log"
+            achieved = False
+            lines = [f"No target was started in run {run}: {as_code(reason)}"]
+        else:
+            targets = [self.target_type.from_dict(target) for target in plan["targets"]]
+            results = [Result.load(target) for target in targets]
+            achieved = all(result and result.goal_met for result in results)
+            lines = [
+                *([self.notice, ""] if self.notice else []),
+                f"- Run: {run}",
+                f"- Commit: `{plan['head']}`",
+                f"- Continues run: {plan.get('continues') or 'none'}",
+                f"- Why: {as_code(plan.get('reason') or 'dispatched by a person')}",
+                f"- Every goal met: {json.dumps(achieved)}",
+                "",
+                *table_lines([self._report_row(*pair) for pair in zip(targets, results)]),
+                "",
+                self._next_steps(plan, results),
+            ]
+        REPORT_FILE.write_text("\n".join([f"# {self.title}", "", *lines]) + "\n")
+        set_output("achieved", achieved)
 
+    def _report_row(self, target, result):
+        return {
+            "Target": target.id,
+            "Status": result.status if result else "missing",
+            **self.report_columns(target, result),
+            "Resume from": as_code(ProgressReporter().last_checkpoint(target.id)),
+        }
 
-def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2) + "\n")
+    def _next_steps(self, plan, results):
+        run_id = os.environ["GITHUB_RUN_ID"]
+        issue = plan.get("issue", "")
+        targets = json.dumps(plan["targets"], separators=(",", ":"))
+        start_over = f"Start over with `gh workflow run {self.worker_workflow}.yml -f issue={issue} -f targets='{targets}'`."
+        if all(result and result.outcome.is_final for result in results):
+            return start_over
+        # On a thread only the commands are named, because a rerun from outside ignores a pause.
+        retry = (
+            f"`/shepherd retry {run_id}`, or `/shepherd resume {run_id}` after a pause"
+            if issue
+            else f"`gh run rerun {run_id} --failed`"
+        )
+        return f"Run the unfinished targets again with {retry}. {start_over}"
 
 
 def set_output(name, value):
