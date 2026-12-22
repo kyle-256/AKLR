@@ -1,8 +1,9 @@
 name: shepherd-events
 
-# The entry of dynamic requests. It hands a request to Shepherd on main, applies people's run controls without a model
-# wakes Shepherd when a Worker run ends and has the dashboard redrawn when one changes. gh-aw's own command triggers cannot do this: the centralized router runs a
-# pull request's command on that branch, and an inline one starts Shepherd for every comment, which fails its ledger.
+# The entry of dynamic requests. It hands a request to Shepherd on main, applies people's run controls without a model,
+# wakes Shepherd when a Worker run ends and has the dashboard redrawn when a run changes. gh-aw's own command triggers
+# cannot do this: the centralized router runs a pull request's command on that branch, and an inline one starts Shepherd
+# for every comment, which fails its ledger.
 on:
   issues:
     types: [opened, labeled]
@@ -13,7 +14,7 @@ on:
     workflows: [kernel-campaign]
     types: [requested, in_progress, completed]
     branches: [main]
-  # Only a safety net: every event above already looks for runs whose own event was lost.
+  # Only a safety net: whenever a Worker run ends, runs whose own event was lost are looked for too.
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
@@ -26,10 +27,12 @@ env:
 
 jobs:
   request:
+    # An issue opened with the label as well gets a labeled event of its own, which is the one that counts.
     if: >-
       github.event.sender.type == 'User' &&
       ((github.event.action == 'labeled' && startsWith(github.event.label.name, 'shepherd:')) ||
-       (github.event.action == 'opened' && startsWith(github.event.issue.body, '/shepherd ')) ||
+       (github.event.action == 'opened' && startsWith(github.event.issue.body, '/shepherd ') &&
+        !contains(toJSON(github.event.issue.labels.*.name), '"shepherd:')) ||
        (github.event.action == 'created' && startsWith(github.event.comment.body, '/shepherd ') &&
         !startsWith(github.event.comment.body, '/shepherd pause') &&
         !startsWith(github.event.comment.body, '/shepherd resume') &&

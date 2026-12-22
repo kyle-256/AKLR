@@ -137,7 +137,8 @@ def plan(github, event, stack_file):
     upgrades = [
         pull
         for pull in pulls
-        if pull["head"]["repo"]["full_name"] == github.repository
+        # The repository is null when a fork was deleted.
+        if (pull["head"]["repo"] or {}).get("full_name") == github.repository
         and pull["head"]["ref"].startswith(UPGRADE_BRANCH_PREFIX)
         and UPGRADE_LABEL in {label["name"] for label in pull["labels"]}
     ]

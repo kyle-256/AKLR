@@ -3,8 +3,14 @@
     ProgressReporter().stage("gemm-a", "benchmarking")                    # Python
     python3 .../common/progress.py stage gemm-a benchmarking              # anything else
 
+and continue where an earlier attempt or the run this one continues left a target:
+
+    ProgressReporter().last_checkpoint("gemm-a")
+    python3 .../common/progress.py last-checkpoint gemm-a
+
 The lines go to the file named by SHEPHERD_PROGRESS. publish.cjs watches it, saves each change and has the dashboard
-redrawn, so a script needs no credentials. Without the variable, as in a local run, reporting does nothing. Results are
+redrawn, so a script needs no credentials. Checkpoints are also kept with the results, in SHEPHERD_CHECKPOINTS, which
+actions/run saves and restores. Without the variables, as in a local run, reporting does nothing. Results are
 kept by Scenario.record.
 """
 
@@ -12,6 +18,7 @@ import argparse
 import json
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 
 class ProgressReporter:
@@ -27,7 +34,16 @@ class ProgressReporter:
 
     def checkpoint(self, target_id, reference):
         """The target can be resumed from this artifact, branch or commit."""
+        directory = os.environ.get("SHEPHERD_CHECKPOINTS")
+        if directory:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+            Path(directory, target_id).write_text(reference)
         self._append({"target": target_id, "checkpoint": reference})
+
+    def last_checkpoint(self, target_id):
+        """What the target was last said to be resumable from, or None. The script checks that it can still be used."""
+        saved = Path(os.environ.get("SHEPHERD_CHECKPOINTS", ""), target_id)
+        return saved.read_text() if saved.is_file() else None
 
     def _append(self, event):
         path = os.environ.get("SHEPHERD_PROGRESS")
@@ -41,11 +57,18 @@ class ProgressReporter:
 
 def main():
     parser = argparse.ArgumentParser(description="Report progress from a script that is not Python.")
-    parser.add_argument("event", choices=["stage", "checkpoint"])
-    parser.add_argument("target")
-    parser.add_argument("value", help="the stage's name, or what the target can be resumed from")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, value in (("stage", "the stage's name"), ("checkpoint", "what the target can be resumed from")):
+        command = commands.add_parser(name)
+        command.add_argument("target")
+        command.add_argument("value", help=value)
+    commands.add_parser("last-checkpoint", help="print it, or nothing").add_argument("target")
     arguments = parser.parse_args()
-    getattr(ProgressReporter(), arguments.event)(arguments.target, arguments.value)
+    reporter = ProgressReporter()
+    if arguments.command == "last-checkpoint":
+        print(reporter.last_checkpoint(arguments.target) or "", end="")
+    else:
+        getattr(reporter, arguments.command)(arguments.target, arguments.value)
 
 
 if __name__ == "__main__":

@@ -90,6 +90,8 @@ def test_a_newer_upstream_opens_an_upgrade_and_leaves_older_upgrades_to_people(u
     upstream["github"][f"repos/{REPOSITORY}/pulls?state=open"] = [
         upgrade_pull(40, "upgrade-stack/sglang-v1.0.0-vllm-v0.35.0"),
         upgrade_pull(41, BRANCH, repository="someone/AKLR"),
+        # The fork of this one was deleted.
+        {**upgrade_pull(43, BRANCH), "head": {"ref": BRANCH, "repo": None}},
     ]
 
     decided = plan(capsys, upstream)

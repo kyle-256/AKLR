@@ -15,12 +15,11 @@ from pathlib import Path
 
 from common.delegations import BOT, Delegations
 from common.github_api import GitHubApi
+from common.text import as_code
 
 MARKER = "<!-- aklr-shepherd-dashboard -->"
 SHOWN_RUNS = 10
 PROGRESS = re.compile(r"progress-(\d+)-(\d+)-(\d+)")
-# The Worker's job wrote these texts and the comment shows them as code in a table, so nothing may end either.
-TEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@%+,()-]{0,79}")
 
 
 class Dashboard:
@@ -45,8 +44,8 @@ class Dashboard:
         if targets:
             lines += ["", "| Target | Now | Resume from | Reported (UTC) |", "| --- | --- | --- | --- |"]
             for name, facts in sorted(targets.items()):
-                cells = [f"`{facts[key]}`" if key in facts else "-" for key in ("stage", "checkpoint")]
-                lines.append(f"| {name} | {' | '.join(cells)} | {facts['at']} |")
+                cells = [as_code(facts.get(key)) for key in ("stage", "checkpoint", "at")]
+                lines.append(f"| {as_code(name)} | {' | '.join(cells)} |")
         return "\n".join(lines)
 
     def _progress(self, run):
@@ -58,10 +57,14 @@ class Dashboard:
                 latest[name[2]] = max(latest.get(name[2], 0), int(name[3]))
         targets = {}
         for group, version in latest.items():
-            for line in self._download(run, f"progress-{run.attempt}-{group}-{version}").splitlines():
-                event = json.loads(line)
-                if all(isinstance(text, str) and TEXT.fullmatch(text) for text in event.values()):
+            # A snapshot that is gone or damaged hides its own targets only.
+            try:
+                snapshot = self._download(run, f"progress-{run.attempt}-{group}-{version}")
+                events = [json.loads(line) for line in snapshot.splitlines()]
+                for event in events:
                     targets.setdefault(event.pop("target"), {}).update(event)
+            except (subprocess.CalledProcessError, OSError, ValueError, KeyError, AttributeError) as error:
+                print(f"::warning::progress of run {run.id}, group {group}: {error}")
         return targets
 
     def _download(self, run, artifact):

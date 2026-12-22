@@ -41,9 +41,13 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 - **标题格式**：`<名称> #<issue 或 0> (<请求>)`。`delegations.py` 据此识别 Run 属于哪个帖子和请求。
 - **请求标识**：`comment-<id>` 或 `run-<id>`，说明请求写在哪里。派发前由程序核对，Agent 不能改写。
 - **执行成功不等于业务达标。** `outcome` 表示执行状态，`goal_met` 表示是否达标，由场景判断。指标、证据、停止原因写入 `details`。
-- **续派**：以事件驱动。Worker Run 结束时触发 `shepherd-events.yml`，有目标未达标就唤醒一次 Shepherd。每次事件都会核对
-  最近一周的 Run，补上漏掉的事件，每 6 小时的定时任务只作兜底。最多续派 3 次，之后由 Shepherd 请人决定。
+- **续派**：以事件驱动。Worker Run 结束时触发 `shepherd-events.yml`，有目标未达标就唤醒一次 Shepherd。每次 Run 结束都会
+  核对最近一周的 Run，补上漏掉的事件，每 6 小时的定时任务只作兜底。最多续派 3 次，之后由 Shepherd 请人决定。
   人直接派发、暂停或取消的 Run 不唤醒。
+  没有控制命令却被取消的 Run（超时或在 GitHub 页面取消）只唤醒 Shepherd 请人决定，不自动续派。
+- **停止请求**：`/shepherd cancel <run_id>` 或关闭 Issue。Shepherd 正在规划时也生效，Worker 占用 GPU 前会再查一次。
+- **预检**：`actions/plan` 拒绝重复请求，并检查计划。计划不合格时，原因写入报告和帖子，并唤醒 Shepherd 修正。
+- **恢复点**：`checkpoint()` 随结果保存，重试和续派时用 `last_checkpoint()` 读取，是否仍有效由脚本核对。
 - **进度**：以事件驱动。脚本调用 `ProgressReporter`，`ProgressPublisher` 发现变化后上传快照，成功后派发
   `shepherd-dashboard.yml` 重绘评论，30 秒内的变化合并为一次。Run 排队、开始和结束由 `shepherd-events.yml` 通知。
   脚本不需要凭据：
@@ -51,6 +55,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
   ```bash
   python3 harness/automations/shepherd/scripts/common/progress.py stage <target> <阶段>
   python3 harness/automations/shepherd/scripts/common/progress.py checkpoint <target> <恢复点>
+  python3 harness/automations/shepherd/scripts/common/progress.py last-checkpoint <target>
   ```
 - **Artifact**：`plan`、`result-<group>`、`report` 每个 Run 各一份，重试时覆盖。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。`progress-*` 只用于展示，保留 1 天。
 

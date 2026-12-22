@@ -65,7 +65,7 @@ def run(
         "status": status,
         "conclusion": conclusion if status == "completed" else None,
         "actor": {"type": by},
-        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "run_started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
 
@@ -75,10 +75,10 @@ def woken(id, attempt):
 
 def test_a_request_is_delegated_once_and_continues_only_its_latest_finished_run():
     delegations = Delegations(GitHub(run(10), run(11), run(20, "comment-8", status="in_progress")))
-    assert delegations.admit("comment-9", "", 99) == 4
-    assert delegations.admit("comment-7", "11", 99) == 2
+    assert delegations.admit("comment-9", 42, "", 99) == 4
+    assert delegations.admit("comment-7", 42, "11", 99) == 2
     # The run that asks, and later ones, do not count.
-    assert delegations.admit("comment-7", "", 10) == 4
+    assert delegations.admit("comment-7", 42, "", 10) == 4
     for request, continues in [
         ("comment-7", ""),
         ("comment-7", "10"),
@@ -86,13 +86,13 @@ def test_a_request_is_delegated_once_and_continues_only_its_latest_finished_run(
         ("comment-9", "10"),
     ]:
         with pytest.raises(Refused):
-            delegations.admit(request, continues, 99)
+            delegations.admit(request, 42, continues, 99)
 
 
 def test_a_run_that_was_refused_delegated_nothing():
     github = GitHub(run(10), run(11, conclusion="failure"))
-    github.artifacts[11] = []
-    assert Delegations(github).admit("comment-7", "10", 99) == 3
+    github.artifacts[11] = ["refused-1"]
+    assert Delegations(github).admit("comment-7", 42, "10", 99) == 3
     Delegations(github).wake()
     assert [body["inputs"]["resume_run"] for _, body in github.sent] == ["10"]
 
@@ -102,7 +102,8 @@ def test_a_run_that_was_refused_delegated_nothing():
     [
         ({}, "open", True),
         ({"conclusion": "failure"}, "open", True),
-        ({"conclusion": "cancelled"}, "open", False),
+        # A time limit cancels a run too. Shepherd then asks a person.
+        ({"conclusion": "cancelled"}, "open", True),
         ({"status": "in_progress"}, "open", False),
         ({"by": "User"}, "open", False),
         ({}, "closed", False),
@@ -179,3 +180,40 @@ def test_a_control_reaches_only_the_latest_run_of_its_own_thread():
         Delegations(github).control(github.say(1, "/shepherd cancel 11"), 43)
     with pytest.raises(Refused, match="continued by run 11"):
         Delegations(github).control(github.say(2, "/shepherd cancel 10"), 42)
+
+
+def test_a_run_whose_planning_failed_is_a_delegation_that_wakes_shepherd():
+    github = GitHub(run(10), run(11, conclusion="failure"), woken(30, "10-1"))
+    github.artifacts[11] = []
+    Delegations(github).wake()
+    assert [body["inputs"]["resume_run"] for _, body in github.sent] == ["11"]
+
+
+def test_a_request_stopped_while_shepherd_plans_is_not_continued():
+    github = GitHub(run(10, conclusion="failure"))
+    assert Delegations(github).admit("comment-7", 42, "10", 99) == 3
+    github.say(1, "/shepherd cancel 10")
+    with pytest.raises(Refused, match="stopped run 10"):
+        Delegations(github).admit("comment-7", 42, "10", 99)
+    for request, continues in [("comment-7", "10"), ("comment-9", "")]:
+        with pytest.raises(Refused, match="#42 is closed"):
+            Delegations(GitHub(run(10), state="closed")).admit(request, 42, continues, 99)
+
+
+def test_only_a_person_continues_a_run_that_was_cancelled_without_a_command():
+    github = GitHub(run(10, conclusion="cancelled"))
+    delegations = Delegations(github)
+    assert delegations.admit("comment-7", 42, "10", 99) == 0
+    assert "time limit" in delegations.status(delegations.all[0])
+    github.say(1, "/shepherd pause 10")
+    assert delegations.status(delegations.all[0]) == "paused"
+
+
+def test_a_run_resumed_after_weeks_still_wakes_shepherd():
+    old = {**run(10), "created_at": "2026-01-01T00:00:00Z"}
+    github = GitHub(old)
+    Delegations(github).wake()
+    assert len(github.sent) == 1
+    github = GitHub({**old, "run_started_at": "2026-01-01T00:00:00Z"})
+    Delegations(github).wake()
+    assert github.sent == []

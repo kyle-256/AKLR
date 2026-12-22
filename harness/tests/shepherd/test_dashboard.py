@@ -31,7 +31,7 @@ class GitHub:
                 "status": "completed" if conclusion else "in_progress",
                 "conclusion": conclusion,
                 "actor": {"type": "Bot"},
-                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "run_started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
         )
 
@@ -55,9 +55,10 @@ def event(**facts):
 @pytest.fixture
 def draw(monkeypatch):
     files = {
-        "progress-2-0-10": event(target="a", stage="benchmarking") + event(target="a", checkpoint="round-3"),
-        "progress-2-1-1": event(target="b", stage="x` | [link](https://evil)")
-        + event(target="c", stage="ready"),
+        "progress-2-0-10": event(target="a", stage="benchmarking")
+        + event(target="a", checkpoint="https://example.com/" + "x" * 100),
+        "progress-2-1-1": event(target="b", stage="准备 x` | [link](https://evil)\n@someone"),
+        "progress-2-3-1": "not json\n",
     }
     monkeypatch.setattr(Dashboard, "_download", lambda self, run, name: files[name])
 
@@ -70,12 +71,12 @@ def draw(monkeypatch):
 
 def test_the_latest_progress_of_the_current_attempt_is_shown(draw):
     github = GitHub()
-    progress = [f"progress-{part}" for part in ("1-0-9", "2-0-9", "2-0-10", "2-1-1", "2-2-99")]
+    progress = [f"progress-{part}" for part in ("1-0-9", "2-0-9", "2-0-10", "2-1-1", "2-2-99", "2-3-1")]
     github.add_run(7, attempt=2, artifacts=["plan", *progress])
     body = draw(github)
     assert "attempt 2: running" in body
-    assert "| a | `benchmarking` | `round-3` | 2026-12-22 01:02:03 |" in body
-    assert "| c | `ready` | - |" in body and "evil" not in body
+    assert f"| `a` | `benchmarking` | `https://example.com/{'x' * 100}` | `2026-12-22 01:02:03` |" in body
+    assert "| `b` | `准备 x' / [link](https://evil) @someone` | - |" in body
 
 
 def test_every_refresh_draws_all_runs_of_the_thread_in_one_comment(draw):
@@ -89,4 +90,4 @@ def test_every_refresh_draws_all_runs_of_the_thread_in_one_comment(draw):
     body = github.comments[1]["body"]
     assert len(github.comments) == 2 and "Run 11" not in body
     states = [line.split(": ")[1] for line in body.splitlines() if line.startswith("**[Run")]
-    assert states == ["failed", "paused or cancelled", "every goal met", "goals open"]
+    assert states == ["failed", "cancelled by a time limit or on GitHub", "every goal met", "goals open"]

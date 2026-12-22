@@ -42,33 +42,27 @@ jobs:
     permissions:
       actions: read
       contents: read
+      issues: read
+      pull-requests: read
     outputs:
+      refused: ${{ steps.plan.outputs.refused }}
       matrix: ${{ steps.plan.outputs.matrix }}
-      image: ${{ steps.plan.outputs.image }}
+      image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - id: plan
-        env:
-          INPUTS: ${{ toJSON(inputs) }}
+        uses: ./harness/automations/shepherd/actions/plan
+        with:
+          scenario: harness/automations/shepherd/scripts/kernel/kernel_scenario.py
+          inputs: ${{ toJSON(inputs) }}
+      - if: steps.plan.outputs.refused == 'true'
+        run: exit 1
+      - id: image
         run: |
-          python3 "$SCRIPTS/kernel_scenario.py" plan
           image=$(jq -er '.aiter_image | select(test("^[a-zA-Z0-9./_:-]+@sha256:[0-9a-f]{64}$"))' stack.json)
           echo "image=$image" >> "$GITHUB_OUTPUT"
-      # A repeated request stops here, before any GPU is taken. Without a saved plan the run counts as no delegation.
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
-          CONTINUES: ${{ inputs.continues }}
-          PYTHONPATH: harness/automations/shepherd/scripts
-        run: python3 -m common.delegations admit --by worker --request "$REQUEST" --continues "$CONTINUES"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: plan
-          path: plan.json
-          if-no-files-found: error
-          overwrite: true
 
   worker:
     needs: plan
@@ -95,11 +89,13 @@ jobs:
           run: python3 "$SCRIPTS/kernel_worker.py" run
           group: ${{ matrix.group }}
           issue: ${{ inputs.issue }}
+          continues: ${{ inputs.continues }}
+          minutes: 50
 
   finish:
     needs: [plan, worker]
-    # A paused or cancelled run reports too: what finished before it stopped is kept.
-    if: always() && needs.plan.result == 'success'
+    # A paused or cancelled run reports too, with what finished before it stopped, and so does one whose plan failed.
+    if: always() && github.ref == 'refs/heads/main' && needs.plan.outputs.refused != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -117,12 +113,16 @@ jobs:
         uses: ./harness/automations/shepherd/actions/finish
         with:
           scenario: harness/automations/shepherd/scripts/kernel/kernel_scenario.py
+          issue: ${{ inputs.issue }}
 
   # Only a person may authorize delivery.
   deliver:
     needs: finish
     if: needs.finish.outputs.achieved == 'true' && inputs.deliver == 'true' && !endsWith(github.actor, '[bot]')
     concurrency: kernel-report-${{ github.run_id }}
+    environment:
+      name: shepherd
+      deployment: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

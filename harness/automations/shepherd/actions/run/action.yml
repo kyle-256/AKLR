@@ -2,7 +2,7 @@ name: Shepherd run
 description: >-
   Run a Worker's script on its group of targets: restore what earlier attempts finished, publish progress as the script
   reports it and save results/. The script inherits the job's environment without this action's credentials. Needs a
-  checkout and, to have the dashboard redrawn, actions write.
+  checkout, GROUP_TARGETS and actions write, to have the dashboard redrawn.
 inputs:
   run:
     description: The shell command
@@ -10,6 +10,11 @@ inputs:
   group:
     description: The planned group this job runs
     required: true
+  minutes:
+    description: The script's time limit, shorter than the job's so that results are still saved
+    required: true
+  continues:
+    description: The Worker run this one continues, whose checkpoints the script may resume from (empty for none)
   issue:
     description: The issue or pull request whose dashboard shows the progress (empty for none)
 runs:
@@ -21,6 +26,25 @@ runs:
       with:
         name: result-${{ inputs.group }}
         path: results
+    - if: inputs.continues != ''
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        run-id: ${{ inputs.continues }}
+        github-token: ${{ github.token }}
+        pattern: result-*
+        path: ${{ runner.temp }}/continued
+        merge-multiple: true
+    # Only for this group's targets: another group may already have a newer one for its own. One that an
+    # earlier attempt of this run saved stays.
+    - if: inputs.continues != ''
+      shell: bash
+      run: |
+        mkdir -p results/checkpoints
+        for target in $(jq -r '.[].id' <<< "$GROUP_TARGETS"); do
+          saved="$RUNNER_TEMP/continued/checkpoints/$target"
+          [[ ! -f $saved || -f results/checkpoints/$target ]] || cp "$saved" results/checkpoints/
+        done
     # The runner has Node.js for actions but no npm.
     - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
       continue-on-error: true
@@ -35,6 +59,7 @@ runs:
         RUN: ${{ inputs.run }}
         GROUP: ${{ inputs.group }}
         ISSUE: ${{ inputs.issue }}
+        MINUTES: ${{ inputs.minutes }}
       with:
         script: |
           const directory = `${process.env.RUNNER_TEMP}/shepherd-progress`;
@@ -42,12 +67,12 @@ runs:
             .then(sdk => new sdk.DefaultArtifactClient())
             .catch(error => { core.warning(`No progress is published: ${error.message}`); });
           const {ProgressPublisher} = require('./harness/automations/shepherd/scripts/common/publish.cjs');
-          const {GROUP: group, ISSUE: issue, RUN: command} = process.env;
-          await new ProgressPublisher({github, context, core}, {group, issue, directory, client}).run(command);
+          const {GROUP: group, ISSUE: issue, MINUTES: minutes, RUN: command} = process.env;
+          await new ProgressPublisher({github, context, core}, {group, issue, directory, client, minutes}).run(command);
     - if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: result-${{ inputs.group }}
-        path: results/*.json
+        path: results/
         if-no-files-found: warn
         overwrite: true

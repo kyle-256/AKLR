@@ -12,6 +12,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from pathlib import Path
 
 from common.github_api import GitHubApi
@@ -19,6 +20,8 @@ from common.github_api import GitHubApi
 MAX_CONTINUATIONS = 3
 SHEPHERD = "shepherd.lock.yml"
 EVENTS = Path(__file__).resolve().parents[2] / "workflows/shepherd-events.yml"
+# GitHub lets a run be rerun for 30 days after it was created and an attempt last 35.
+HISTORY = timedelta(days=65)
 BOT = "github-actions[bot]"
 # The run-name of every Worker workflow, and of Shepherd, which adds the Worker attempt it was woken for.
 TITLE = re.compile(r"[^#]+ #(\d+) \(((?:comment|run)-\d+)\)(?: resumes (\d+-\d+))?")
@@ -47,7 +50,8 @@ class Delegation:
     finished: bool
     conclusion: str | None
     by_shepherd: bool
-    created: datetime
+    # When this attempt started: a rerun keeps the time the run was created.
+    started: datetime
 
     @property
     def attempt_id(self):
@@ -60,11 +64,7 @@ class Delegations:
     def __init__(self, github):
         self.github = github
         self.all = []
-        # The Shepherd runs woken for each Worker attempt.
-        self.wakes = {}
-        for title, run in self._runs(SHEPHERD):
-            if title[3]:
-                self.wakes.setdefault(title[3], []).append(run["id"])
+        self._artifact_names = {}
         for title, run in (found for workflow in worker_workflows() for found in self._runs(workflow)):
             self.all.append(
                 Delegation(
@@ -75,32 +75,46 @@ class Delegations:
                     finished=run["status"] == "completed",
                     conclusion=run["conclusion"],
                     by_shepherd=run["actor"]["type"] == "Bot",
-                    created=datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")),
+                    started=datetime.fromisoformat(run["run_started_at"].replace("Z", "+00:00")),
                 )
             )
         self.all.sort(key=lambda delegation: delegation.id)
+
+    @cached_property
+    def wakes(self):
+        """The Shepherd runs that were woken for each Worker attempt."""
+        wakes = {}
+        for title, run in self._runs(SHEPHERD):
+            if title[3]:
+                wakes.setdefault(title[3], []).append(run["id"])
+        return wakes
 
     def status(self, delegation):
         """How the run stands, for people."""
         if not delegation.finished:
             return "running"
+        if self._refused(delegation):
+            return "refused as a repeated or stopped request"
         if delegation.conclusion == "cancelled":
-            return "paused or cancelled"
+            controls = {"pause": "paused", "cancel": "cancelled"}
+            return controls.get(self._last_control(delegation), "cancelled by a time limit or on GitHub")
         if delegation.conclusion != "success":
             return "failed"
         return "goals open" if self._left_goal_open(delegation) else "every goal met"
 
     def of_request(self, request):
-        """The request's delegations, oldest first. A run refused before it saved a plan delegated nothing."""
+        """The request's delegations, oldest first, without the runs that `admit` refused."""
         return [
             delegation
             for delegation in self.all
-            if delegation.request == request
-            and (not delegation.finished or "plan" in self._artifacts(delegation))
+            if delegation.request == request and not self._refused(delegation)
         ]
 
-    def admit(self, request, continues, run_id):
-        """How often the request may still be continued, asked by run `run_id`. Raises Refused for a repeated one."""
+    def admit(self, request, issue, continues, run_id):
+        """How often the request may still be continued, asked by run `run_id`; 0 when a person has to decide.
+
+        Raises Refused for a repeated request and for one that a person stopped, even while Shepherd was planning it.
+        """
         earlier = [delegation for delegation in self.of_request(request) if delegation.id < run_id]
         latest = str(earlier[-1].id) if earlier else ""
         if continues != latest:
@@ -111,6 +125,12 @@ class Delegations:
             )
         if earlier and not earlier[-1].finished:
             raise Refused(f"run {latest} has not finished")
+        stopped = self._stopped(issue, earlier[-1] if earlier else None)
+        if stopped:
+            raise Refused(stopped)
+        if earlier and earlier[-1].conclusion == "cancelled":
+            # A time limit, or a person on GitHub's page: nothing tells them apart.
+            return 0
         return MAX_CONTINUATIONS + 1 - len(earlier)
 
     def admit_wake(self, continues, run_id):
@@ -126,30 +146,33 @@ class Delegations:
         """Why Shepherd has nothing to decide about a delegation; None when it has."""
         if not delegation.finished:
             return "it has not finished"
-        if delegation.conclusion == "cancelled":
-            return "a person stopped it"
         if not delegation.by_shepherd:
             return "a person dispatched it and decides what follows"
         if delegation.conclusion == "success" and not self._left_goal_open(delegation):
             return "it met its goals"
         if self.of_request(delegation.request)[-1:] != [delegation]:
             return "it is not the request's latest delegation"
-        if delegation.issue:
-            if self.github.get(f"issues/{delegation.issue}")["state"] != "open":
-                return "its issue is closed"
-            if self._last_control(delegation) in ("pause", "cancel"):
-                return "a person stopped it"
+        if delegation.conclusion == "cancelled" and not delegation.issue:
+            return "it was cancelled and has no issue to ask on"
+        return self._stopped(delegation.issue, delegation)
+
+    def _stopped(self, issue, delegation):
+        """Why a person's decision keeps the request from going on after its latest delegation, if it has one."""
+        if issue and self.github.get(f"issues/{issue}")["state"] != "open":
+            return f"#{issue} is closed"
+        if delegation and self._last_control(delegation) in ("pause", "cancel"):
+            return f"a person stopped run {delegation.id}"
         return None
 
     def wake(self):
         """Wake Shepherd once for each attempt of the last week that needs a decision; return those that failed.
 
-        It reads every recent run, not only the one whose event started it, so any event makes up for a lost one.
+        It reads every recent run, not only the one that just ended, so it makes up for a lost event.
         """
         failed = []
         since = datetime.now(timezone.utc) - timedelta(days=7)
         for delegation in self.all:
-            if delegation.created < since or delegation.attempt_id in self.wakes:
+            if delegation.started < since or delegation.attempt_id in self.wakes:
                 continue
             try:
                 if not self.settled(delegation):
@@ -192,6 +215,8 @@ class Delegations:
     def _last_control(self, delegation, before=float("inf")):
         """The last command applied to a run: a pause and a cancel both end it as `cancelled`."""
         applied = None
+        if not delegation.issue:
+            return applied
         for comment in self.github.list(f"issues/{delegation.issue}/comments?per_page=100"):
             command = CONTROL.fullmatch(comment["body"].strip())
             if (
@@ -212,22 +237,33 @@ class Delegations:
         for delegation in self.all:
             if str(delegation.id) == run_id:
                 return delegation
-        raise Refused(f"run {run_id} is not a Worker run on main")
+        raise Refused(f"run {run_id} is not a recent Worker run on main")
 
     def _runs(self, workflow):
         """The workflow's dispatched runs on main whose title names a request, each after its parsed title."""
-        path = f"actions/workflows/{workflow}/runs?event=workflow_dispatch&branch=main&per_page=100"
+        since = (datetime.now(timezone.utc) - HISTORY).strftime("%Y-%m-%d")
+        path = (
+            f"actions/workflows/{workflow}/runs?event=workflow_dispatch&branch=main&per_page=100"
+            f"&created=%3E%3D{since}"
+        )
         titles = [
             (TITLE.fullmatch(run["display_title"]), run) for run in self.github.list(path, "workflow_runs")
         ]
         return [(title, run) for title, run in titles if title]
 
+    def _refused(self, delegation):
+        """Whether `admit` refused every attempt; a run that failed before it could ask was not refused."""
+        refusals = [name for name in self._artifacts(delegation) if name.startswith("refused-")]
+        return delegation.finished and len(refusals) == delegation.attempt
+
     def _left_goal_open(self, delegation):
         return f"goals-open-{delegation.attempt}" in self._artifacts(delegation)
 
     def _artifacts(self, delegation):
-        artifacts = self.github.list(f"actions/runs/{delegation.id}/artifacts?per_page=100", "artifacts")
-        return {artifact["name"] for artifact in artifacts}
+        if delegation.id not in self._artifact_names:
+            artifacts = self.github.list(f"actions/runs/{delegation.id}/artifacts?per_page=100", "artifacts")
+            self._artifact_names[delegation.id] = {artifact["name"] for artifact in artifacts}
+        return self._artifact_names[delegation.id]
 
     def _dispatch_shepherd(self, delegation):
         inputs = {
@@ -251,7 +287,8 @@ def control_from_event(github):
         sys.exit(f"{author} has no write permission")
     try:
         Delegations(github).control(comment, issue)
-    except Refused as reason:
+    except (Refused, subprocess.CalledProcessError) as error:
+        reason = f"GitHub refused it, {error.stderr.strip()}" if hasattr(error, "stderr") else error
         github.send("POST", f"issues/{issue}/comments", {"body": f"@{author} Not applied: {reason}."})
 
 
@@ -264,6 +301,7 @@ def main():
         "admit", help="refuse a repeated request; print how often it may be continued"
     )
     admit.add_argument("--request", required=True)
+    admit.add_argument("--issue", default="")
     admit.add_argument("--continues", default="", help="the Worker run it continues")
     admit.add_argument("--by", choices=["shepherd", "worker"], required=True, help="who asks")
     arguments = parser.parse_args()
@@ -279,14 +317,21 @@ def main():
         run_id = int(os.environ["GITHUB_RUN_ID"])
         delegations = Delegations(github)
         try:
-            left = delegations.admit(arguments.request, arguments.continues, run_id)
+            left = delegations.admit(
+                arguments.request, int(arguments.issue or 0), arguments.continues, run_id
+            )
             if arguments.by == "shepherd" and arguments.continues:
                 delegations.admit_wake(arguments.continues, run_id)
             # Shepherd is still woken when none is left, to ask a person.
             if arguments.by == "worker" and left < 1:
-                raise Refused(f"{arguments.request} was already continued {MAX_CONTINUATIONS} times")
+                raise Refused(f"{arguments.request} may only be continued by a person")
         except Refused as reason:
-            sys.exit(f"Refused: {reason}")
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                summary.write(f"Refused: {reason}.\n")
+            # The caller decides how its run ends; actions/plan first marks it as no delegation.
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                output.write("refused=true\n")
+            sys.exit(0 if arguments.by == "worker" else f"Refused: {reason}")
         print(left)
 
 

@@ -98,7 +98,8 @@ def test_plan_splits_targets_in_order_into_eight_device_groups(monkeypatch, tmp_
 def test_plan_rejects_targets_outside_the_interface(monkeypatch, tmp_path, target, error):
     with pytest.raises(SystemExit, match=error):
         plan(monkeypatch, tmp_path, [{"id": "gemm", **target}])
-    assert not (tmp_path / "plan.json").exists()
+    refused = json.loads((tmp_path / "plan.json").read_text())
+    assert error in refused["refused"] and "targets" in refused
 
 
 def test_run_starts_every_target_at_once_on_its_devices_and_fails_after_all_finish(monkeypatch, tmp_path):

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from common.contract import ContractError, Result, Target, require
 from common.progress import ProgressReporter
+from common.text import as_code
 
 MAX_TARGETS = 64
 PLAN = Path("plan.json")
@@ -63,9 +64,25 @@ class Scenario:
     # The commands
 
     def plan(self):
-        """Write plan.json from the dispatch inputs and output the Worker's matrix."""
+        """Write plan.json from the dispatch inputs and output the Worker's matrix.
+
+        A refused plan is written too, with the reason, for the report and for Shepherd to correct it.
+        """
         inputs = json.loads(os.environ["INPUTS"])
-        requested = json.loads(inputs["targets"])
+        plan = {**inputs, "workflow": self.workflow, "head": os.environ["GITHUB_SHA"]}
+        try:
+            targets = self._planned_targets(inputs["targets"])
+        except ValueError as error:
+            PLAN.write_text(json.dumps({**plan, "refused": str(error)}, indent=2) + "\n")
+            raise ContractError(error) from error
+        planned = [asdict(target) for target in targets]
+        PLAN.write_text(json.dumps({**plan, "targets": planned}, indent=2) + "\n")
+        groups = sorted({target.group for target in targets})
+        jobs = [{"group": group, "targets": [t for t in planned if t["group"] == group]} for group in groups]
+        set_outputs(matrix={"include": jobs})
+
+    def _planned_targets(self, stated):
+        requested = json.loads(stated)
         require(
             isinstance(requested, list) and 1 <= len(requested) <= MAX_TARGETS,
             f"targets must be a JSON array of 1 to {MAX_TARGETS} targets",
@@ -73,16 +90,13 @@ class Scenario:
         targets = self.arrange([self.target_type.from_request(target) for target in requested])
         ids = [target.id for target in targets]
         require(len(set(ids)) == len(ids), f"target ids must be unique: {ids}")
-        planned = [asdict(target) for target in targets]
-        plan = {**inputs, "workflow": self.workflow, "head": os.environ["GITHUB_SHA"], "targets": planned}
-        PLAN.write_text(json.dumps(plan, indent=2) + "\n")
-        groups = sorted({target.group for target in targets})
-        jobs = [{"group": group, "targets": [t for t in planned if t["group"] == group]} for group in groups]
-        set_outputs(matrix={"include": jobs})
+        return targets
 
     def report(self):
         """Write report.md, and output whether every target reached its goal."""
-        plan = json.loads(PLAN.read_text())
+        plan = json.loads(PLAN.read_text()) if PLAN.is_file() else {}
+        if not plan or "refused" in plan:
+            return self._report_no_plan(plan)
         targets = [self.target_type(**target) for target in plan["targets"]]
         results = {target.id: self._result(target) for target in targets}
         achieved = all(result and result.goal_met for result in results.values())
@@ -96,7 +110,7 @@ class Scenario:
             f"- Run: {os.environ['GITHUB_RUN_ID']}, attempt {os.environ['GITHUB_RUN_ATTEMPT']}",
             f"- Commit: `{plan['head']}`",
             f"- Continues run: {plan.get('continues') or 'none'}",
-            f"- Why: {' '.join((plan.get('reason') or 'dispatched by a person').split())}",
+            f"- Why: {as_code(plan.get('reason') or 'dispatched by a person')}",
             f"- Every goal met: {json.dumps(achieved)}",
             "",
             *(f"| {' | '.join(map(str, cells))} |" for cells in table),
@@ -106,6 +120,15 @@ class Scenario:
         ]
         Path("report.md").write_text("\n".join(lines) + "\n")
         set_outputs(achieved=achieved)
+
+    def _report_no_plan(self, plan):
+        reason = as_code(
+            plan.get("refused") or "planning failed before the plan was saved; see the run's log"
+        )
+        run = f"{os.environ['GITHUB_RUN_ID']}, attempt {os.environ['GITHUB_RUN_ATTEMPT']}"
+        lines = [f"# {self.title}", "", f"No target was started in run {run}: {reason}"]
+        Path("report.md").write_text("\n".join(lines) + "\n")
+        set_outputs(achieved=False)
 
     def main(self, argv=None):
         parser = argparse.ArgumentParser(description=self.title)
@@ -124,9 +147,14 @@ class Scenario:
         result = Result.from_json(json.loads(path.read_text()), self.target_type)
         return result if result.target == target else None
 
+    def _checkpoint(self, target):
+        path = RESULTS / "checkpoints" / target.id
+        return path.read_text() if path.is_file() else None
+
     def _row(self, target, result):
         return {
             "Target": target.id,
             "Status": result.status if result else "missing",
             **self.columns(target, result),
+            "Resume from": as_code(self._checkpoint(target)),
         }

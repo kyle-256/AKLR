@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shephe
 contract = importlib.import_module("common.contract")
 scenario = importlib.import_module("common.scenario")
 Outcome = contract.Outcome
+ProgressReporter = importlib.import_module("common.progress").ProgressReporter
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -36,6 +37,7 @@ def job(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
     monkeypatch.setenv("SHEPHERD_PROGRESS", str(tmp_path / "events.jsonl"))
+    monkeypatch.setenv("SHEPHERD_CHECKPOINTS", str(tmp_path / "results/checkpoints"))
     return tmp_path
 
 
@@ -71,23 +73,29 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
     one, two = targets
 
     worker.record(one, Outcome.SUCCESS, goal_met=True, details={"throughput": 1500})
+    assert ProgressReporter().last_checkpoint("two") is None
+    ProgressReporter().checkpoint("two", "round-3")
+    assert ProgressReporter().last_checkpoint("two") == "round-3"
     worker.record(two, Outcome.INTERRUPTED)
     assert [worker.finished(target) for target in targets] == [True, False]
     achieved, text = report(job)
     assert not achieved
-    assert "- Why: two lines\n" in text
-    assert "| Target | Status | Throughput |\n| --- | --- | --- |\n| one | success | 1500 |\n" in text
-    assert "| two | interrupted | - |\n" in text
+    assert "- Why: `two lines`\n" in text
+    assert (
+        "| Target | Status | Throughput | Resume from |\n| --- | --- | --- | --- |\n| one | success | 1500 | - |\n"
+        in text
+    )
+    assert "| two | interrupted | - | `round-3` |\n" in text
     assert 'gh workflow run example-worker.yml -f issue=7 -f targets=\'[{"id":"one","model":"m"}' in text
 
     worker.record(two, Outcome.SUCCESS, goal_met=False)
     achieved, text = report(job)
-    assert (achieved, "| two | unmet | - |\n" in text) == (False, True)
+    assert (achieved, "| two | unmet | - | `round-3` |\n" in text) == (False, True)
     worker.record(two, Outcome.SUCCESS, goal_met=True)
     assert report(job)[0]
 
     events = [json.loads(line) for line in (job / "events.jsonl").read_text().splitlines()]
-    assert [(event["target"], event["stage"]) for event in events][:3] == [
+    assert [(event["target"], event["stage"]) for event in events if "stage" in event][:3] == [
         ("one", "success"),
         ("two", "interrupted"),
         ("two", "unmet"),
@@ -100,7 +108,7 @@ def test_a_result_saved_for_another_plan_does_not_count(job, monkeypatch):
     assert not ExampleScenario().finished(ExampleTarget(id="one", model="new"))
     outputs(job)
     achieved, text = report(job)
-    assert (achieved, "| one | missing | - |\n" in text) == (False, True)
+    assert (achieved, "| one | missing | - | - |\n" in text) == (False, True)
 
 
 @pytest.mark.parametrize(
@@ -119,7 +127,9 @@ def test_a_result_saved_for_another_plan_does_not_count(job, monkeypatch):
 def test_a_plan_outside_the_contract_stops_before_any_resource(job, monkeypatch, targets, error):
     with pytest.raises(SystemExit, match=error):
         dispatch(monkeypatch, targets)
-    assert not (job / "plan.json").exists()
+    assert not (job / "output").exists()
+    achieved, text = report(job)
+    assert not achieved and "No target was started in run 456, attempt 1: `" in text and error in text
 
 
 @pytest.mark.parametrize(
@@ -134,5 +144,13 @@ def test_exactly_a_success_says_whether_it_met_its_goal(job, outcome, goal_met):
 def test_reporting_progress_outside_a_worker_job_does_nothing(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("SHEPHERD_PROGRESS", raising=False)
-    importlib.import_module("common.progress").ProgressReporter().stage("one", "benchmarking")
+    monkeypatch.delenv("SHEPHERD_CHECKPOINTS", raising=False)
+    ProgressReporter().stage("one", "benchmarking")
+    ProgressReporter().checkpoint("one", "round-3")
+    assert ProgressReporter().last_checkpoint("one") is None
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_run_whose_planning_failed_reports_that_nothing_started(job):
+    achieved, text = report(job)
+    assert not achieved and "planning failed before the plan was saved" in text
