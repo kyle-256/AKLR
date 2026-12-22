@@ -74,6 +74,7 @@ def run(
         "conclusion": conclusion if status == "completed" else None,
         "actor": {"type": by},
         "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-01T01:00:00Z",
         "run_started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 

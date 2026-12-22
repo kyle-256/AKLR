@@ -31,7 +31,8 @@ COMMON_INPUTS = {"issue", "targets", "deliver", "request", "reason", "continues"
 
 
 def test_every_scenario_has_a_row_a_playbook_and_a_worker_that_wakes_shepherd():
-    assert SCENARIOS and [row[3] for row in ROWS] == WORKERS
+    # A playbook may use more Workers than the one its row names.
+    assert SCENARIOS and {row[3] for row in ROWS} <= set(WORKERS)
     for _, asks, not_this, _, playbook in ROWS:
         assert asks and not_this
         assert (ROOT / playbook).parent == SHEPHERD / "playbooks" and (ROOT / playbook).is_file()
@@ -42,10 +43,16 @@ def test_every_scenario_has_a_row_a_playbook_and_a_worker_that_wakes_shepherd():
 @pytest.mark.parametrize("name", WORKERS)
 def test_a_worker_takes_the_common_inputs_and_uses_the_common_steps(name):
     worker = yaml.safe_load((SHEPHERD / f"workflows/{name}.yml").read_text())
-    assert worker["run-name"].endswith(
-        "#${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})"
-    )
-    assert COMMON_INPUTS <= set(worker[True]["workflow_dispatch"]["inputs"])
+    inputs = set(worker[True]["workflow_dispatch"]["inputs"])
+    title = "#${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})"
+    if "step" in inputs:
+        title += "${{ inputs.step == 'true' && ' step' || '' }}"
+        assert worker["jobs"]["plan"]["concurrency"] == {
+            "group": "shepherd-plan-${{ inputs.request || github.run_id }}",
+            "queue": "max",
+        }
+    assert worker["run-name"].endswith(title)
+    assert COMMON_INPUTS <= inputs
     assert {"plan", "worker", "finish"} <= set(worker["jobs"])
     # runs/command.py finds the job by its key, which is its name on GitHub unless it has another.
     assert "name" not in worker["jobs"]["finish"]
@@ -191,4 +198,33 @@ def test_shepherd_may_dispatch_only_for_the_trusted_request(tmp_path, changes, a
     output = tmp_path / "output.json"
     output.write_text(json.dumps({"items": [{"type": "dispatch_workflow", "inputs": {**inputs, **changes}}]}))
     code, _ = bash(GUARD, tmp_path, GH_AW_AGENT_OUTPUT=str(output), **TRUSTED)
+    assert (code == 0) == allowed
+
+
+@pytest.mark.parametrize(
+    "dispatches, given, allowed",
+    [
+        ([], '[{"id": "a"}]', True),
+        ([{"targets": '[{"id": "a"}]'}], '[{"id": "a"}]', True),
+        ([{"targets": '[{"id": "a"}]'}], '[{"id": "b"}]', False),
+        ([{}, {}], "", False),
+        ([{"step": "true"}, {}], "", False),
+        ([{"step": "true"}, {"step": "true"}], "", True),
+        ([{"step": "true"}, {"step": "true", "issue": "43"}], "", False),
+        (
+            [{"step": "true", "targets": '[{"id": "a"}]'}, {"step": "true", "targets": '[{"id": "b"}]'}],
+            '[{"id": "a"}, {"id": "b"}]',
+            True,
+        ),
+        ([{"step": "true", "targets": '[{"id": "a"}]'}] * 2, '[{"id": "a"}]', False),
+    ],
+)
+def test_only_steps_are_dispatched_together_and_they_share_the_given_targets(
+    tmp_path, dispatches, given, allowed
+):
+    inputs = {"deliver": "false", "issue": "42", "request": "comment-7", "continues": "10", "targets": "[]"}
+    items = [{"type": "dispatch_workflow", "inputs": {**inputs, **changes}} for changes in dispatches]
+    output = tmp_path / "output.json"
+    output.write_text(json.dumps({"items": items}))
+    code, _ = bash(GUARD, tmp_path, GH_AW_AGENT_OUTPUT=str(output), **{**TRUSTED, "GIVEN_TARGETS": given})
     assert (code == 0) == allowed
