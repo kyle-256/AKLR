@@ -14,9 +14,6 @@ agent had no access to. Only that measurement counts for the goal.
 - **Reach**, only when the request states a speedup: stop once every Point reaches it over AKLR's baseline. When the
   request asks for an average or another statistic, ask, because the Worker decides per Point.
 
-A target covers all Points of its schema, so a schema with small and large M gets one kernel tuned for their mean. One
-run per regime, as the skill advises, is not supported yet: name it as a possible reason when a goal is missed.
-
 Escalate conflicting tradeoffs and changes to the authorized scope.
 
 ## The plan
