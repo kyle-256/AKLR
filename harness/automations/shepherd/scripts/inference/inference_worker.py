@@ -102,7 +102,7 @@ class Round:
         return [kernel for kernel in kernels if kernel not in lost]
 
     def test_kernels(self, kernels):
-        """Keep the kernels together unless they make the version worse, else each one that does not."""
+        """Keep the kernels together when they are better, else each one that is not worse."""
         if not kernels:
             return
         names = [kernel.name for kernel in kernels]
@@ -130,6 +130,10 @@ class Round:
             return False
         if comparison.worse_metrics:
             self._drop(names, f"worse beyond the noise: {', '.join(comparison.worse_metrics)}", comparison)
+            return False
+        if len(confirm) > 1 and not comparison.is_improved:
+            # One that is worse could hide behind the others.
+            self._drop(names, "no gain together: measured one by one", comparison)
             return False
         self._keep(new, names, comparison)
         return True
