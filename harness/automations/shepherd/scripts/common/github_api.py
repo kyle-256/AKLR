@@ -25,4 +25,4 @@ class GitHubApi:
         *options, path = arguments
         command = ["gh", "api", *options, f"repos/{self.repository}/{path}"]
         done = subprocess.run(command, input=json.dumps(body), capture_output=True, text=True, check=True)
-        return json.loads(done.stdout)
+        return json.loads(done.stdout or "null")

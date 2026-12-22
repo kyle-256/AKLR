@@ -33,6 +33,12 @@ runs:
         name: report
         path: report.md
         overwrite: true
+    # Its name tells common/delegations.py that this attempt, though it succeeded, left a goal open.
+    - if: steps.report.outputs.achieved != 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: goals-open-${{ github.run_attempt }}
+        path: report.md
     # Artifacts expire; the thread keeps the conclusion of every attempt.
     - shell: bash
       env:

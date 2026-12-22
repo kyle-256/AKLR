@@ -1,0 +1,177 @@
+"""A request is delegated once, Shepherd is woken once for each attempt that needs it, and people control their runs."""
+
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
+
+from common.delegations import BOT, Delegations, Refused
+
+
+class GitHub:
+    """Answers from what a test put in it and keeps what was sent."""
+
+    def __init__(self, *runs, state="open"):
+        self.runs = runs
+        self.state = state
+        self.artifacts = {run["id"]: ["plan", "goals-open-1"] for run in runs}
+        self.comments = []
+        self.sent = []
+
+    def get(self, path):
+        return {"state": self.state}
+
+    def list(self, path, key=None):
+        if path.startswith("actions/runs?"):
+            return self.runs
+        if path.startswith("actions/runs/"):
+            return [{"name": name} for name in self.artifacts[int(path.split("/")[2])]]
+        if path.endswith("/reactions"):
+            applied = next(c["applied"] for c in self.comments if c["id"] == int(path.split("/")[2]))
+            return [{"user": {"login": BOT if applied else "ann"}, "content": "+1"}]
+        return self.comments
+
+    def send(self, method, path, body):
+        self.sent.append((path, body))
+
+    def say(self, id, body, applied=True):
+        self.comments.append(
+            {"id": id, "body": body, "applied": applied, "created_at": "a", "updated_at": "a"}
+        )
+        return self.comments[-1]
+
+
+def run(
+    id,
+    request="comment-7",
+    title=None,
+    workflow="example.yml",
+    status="completed",
+    conclusion="success",
+    by="Bot",
+):
+    return {
+        "id": id,
+        "run_attempt": 1,
+        "display_title": title or f"Example #42 ({request})",
+        "path": f".github/workflows/{workflow}",
+        "status": status,
+        "conclusion": conclusion if status == "completed" else None,
+        "actor": {"type": by},
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def woken(id, attempt):
+    return run(id, title=f"Shepherd #42 (comment-7) resumes {attempt}", workflow="shepherd.lock.yml")
+
+
+def test_a_request_is_delegated_once_and_continues_only_its_latest_finished_run():
+    delegations = Delegations(GitHub(run(10), run(11), run(20, "comment-8", status="in_progress")))
+    assert delegations.admit("comment-9", "", 99) == 4
+    assert delegations.admit("comment-7", "11", 99) == 2
+    # The run that asks, and later ones, do not count.
+    assert delegations.admit("comment-7", "", 10) == 4
+    for request, continues in [
+        ("comment-7", ""),
+        ("comment-7", "10"),
+        ("comment-8", "20"),
+        ("comment-9", "10"),
+    ]:
+        with pytest.raises(Refused):
+            delegations.admit(request, continues, 99)
+
+
+def test_a_run_that_was_refused_delegated_nothing():
+    github = GitHub(run(10), run(11, conclusion="failure"))
+    github.artifacts[11] = []
+    assert Delegations(github).admit("comment-7", "10", 99) == 3
+    Delegations(github).wake()
+    assert [body["inputs"]["resume_run"] for _, body in github.sent] == ["10"]
+
+
+@pytest.mark.parametrize(
+    "ended, state, wakes",
+    [
+        ({}, "open", True),
+        ({"conclusion": "failure"}, "open", True),
+        ({"conclusion": "cancelled"}, "open", False),
+        ({"status": "in_progress"}, "open", False),
+        ({"by": "User"}, "open", False),
+        ({}, "closed", False),
+    ],
+)
+def test_a_run_that_left_a_goal_open_wakes_shepherd_with_the_same_request(ended, state, wakes):
+    github = GitHub(run(10, **ended), state=state)
+    assert Delegations(github).wake() == []
+    inputs = {"issue": "42", "request": "comment-7", "resume_run": "10", "resume_attempt": "1"}
+    dispatch = ("actions/workflows/shepherd.lock.yml/dispatches", {"ref": "main", "inputs": inputs})
+    assert github.sent == ([dispatch] if wakes else [])
+
+
+def test_no_wake_when_the_goals_are_met_or_a_person_cancelled_the_ended_run():
+    github = GitHub(run(10))
+    github.artifacts[10] = ["plan"]
+    Delegations(github).wake()
+    github.artifacts[10] = ["plan", "goals-open-1"]
+    github.say(1, "/shepherd cancel 10")
+    Delegations(github).wake()
+    assert github.sent == []
+
+
+def test_an_attempt_wakes_shepherd_once():
+    github = GitHub(run(10, conclusion="failure"), woken(30, "10-1"), woken(31, "10-1"))
+    Delegations(github).wake()
+    assert github.sent == []
+    Delegations(github).admit_wake("10", 30)
+    with pytest.raises(Refused, match="already woken"):
+        Delegations(github).admit_wake("10", 31)
+
+
+RUNNING = {"status": "in_progress"}
+STOPPED = {"conclusion": "cancelled"}
+
+
+@pytest.mark.parametrize(
+    "command, state, before, sent",
+    [
+        ("pause 10", RUNNING, None, "cancel"),
+        ("cancel 10", RUNNING, None, "cancel"),
+        ("resume 10", STOPPED, "pause", "rerun-failed-jobs"),
+        ("retry 10", {"conclusion": "failure"}, None, "rerun-failed-jobs"),
+        ("resume 10", STOPPED, "cancel", None),
+        ("retry 10", STOPPED, "cancel", None),
+        ("retry 10", STOPPED, "pause", None),
+        ("resume 10", {"conclusion": "failure"}, None, None),
+        ("retry 10", {}, None, None),
+        ("retry 10", RUNNING, None, None),
+        ("pause 10", {}, None, None),
+        ("pause 11", RUNNING, None, None),
+        ("pause", RUNNING, None, None),
+    ],
+)
+def test_a_control_applies_only_when_the_run_allows_it(command, state, before, sent):
+    github = GitHub(run(10, **state))
+    if before:
+        github.say(1, f"/shepherd {before} 10")
+    # A command that was not applied counts for nothing.
+    github.say(2, "/shepherd cancel 10", applied=False)
+    comment = github.say(3, f"/shepherd {command}", applied=False)
+    if sent:
+        Delegations(github).control(comment, 42)
+        assert [path for path, _ in github.sent] == [f"actions/runs/10/{sent}", "issues/comments/3/reactions"]
+    else:
+        with pytest.raises(Refused):
+            Delegations(github).control(comment, 42)
+        assert github.sent == []
+
+
+def test_a_control_reaches_only_the_latest_run_of_its_own_thread():
+    github = GitHub(run(10), run(11, **RUNNING))
+    with pytest.raises(Refused, match="not a Worker run of this thread"):
+        Delegations(github).control(github.say(1, "/shepherd cancel 11"), 43)
+    with pytest.raises(Refused, match="continued by run 11"):
+        Delegations(github).control(github.say(2, "/shepherd cancel 10"), 42)

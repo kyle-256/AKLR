@@ -78,6 +78,7 @@ def test_plan_splits_targets_in_order_into_eight_device_groups(monkeypatch, tmp_
     }
     assert json.loads((tmp_path / "plan.json").read_text()) == {
         "issue": "12",
+        "workflow": "kernel-campaign",
         "head": HEAD,
         "targets": [*group_0, *group_1],
     }

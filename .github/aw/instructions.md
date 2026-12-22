@@ -12,7 +12,8 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
-| 编排 | `workflows/shepherd.md` | gh-aw 工作流，受理命令和标签、路由、委派、控制运行，是动态请求唯一的主 Orchestrator |
+| 编排 | `workflows/shepherd.md` | gh-aw 工作流，负责路由、委派和续派决策，是动态请求唯一的主 Orchestrator |
+| 事件入口 | `workflows/shepherd-events.yml` | 转交请求、执行控制命令、Worker 结束时唤醒 Shepherd，不调用模型 |
 | 场景规则 | `playbooks/<playbook>.md` | 何时委派、验收、停止，以及 `targets` 的字段 |
 | 场景执行 | `workflows/<workflow>.yml`、`scripts/<场景>/` | Worker 工作流及场景专用脚本 |
 | 公共能力 | `scripts/common/`、`actions/` | 只放 gh-aw 和 Actions 无法覆盖的领域契约与内容，不得出现场景名称。清单见 `scripts/common/README.md` |
@@ -26,29 +27,32 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 
 | 需求 | 使用的能力 |
 | --- | --- |
-| 命令、标签、手动触发 | gh-aw `slash_command`、`label_command`、`workflow_dispatch` |
-| 触发者权限 | gh-aw `roles`、`bots` |
+| 命令、标签 | `shepherd-events.yml` 在 `main` 上派发 Shepherd。gh-aw 集中路由会在 PR 分支上执行，内联命令会让 Ledger 在无关评论上失败 |
+| 触发者权限 | gh-aw `roles`、`bots`，入口通过 `aw_context` 传入原触发者 |
+| 同一请求只委派一次 | `Delegations.admit`，模型启动前和占用 GPU 前各检查一次 |
 | 同一帖子的请求串行 | gh-aw `concurrency`，`queue: max` |
 | 委派及父子关系 | gh-aw `dispatch-workflow`，`aw_context` |
 | 澄清与答复 | gh-aw `add-comment`、`noop` |
-| 暂停、恢复、取消、重试 | gh-aw 自定义 Safe Output `control-run`，调用 Actions 原生的取消和重试 |
+| 决策记录 | gh-aw Ledger `shepherd-decisions` |
+| 暂停、恢复、取消、重试 | `Delegations.control`，不经过模型，调用 Actions 原生的取消和重试 |
 | 计划、结果和报告的保存 | Actions Artifact |
 | 目标契约、报告、进度展示 | `scripts/common/` |
 
-- **标题格式**：`<名称> #<issue 或 0> (<请求>)`。`control-run` 据此确认 Run 属于当前帖子。
+- **标题格式**：`<名称> #<issue 或 0> (<请求>)`。`delegations.py` 据此识别 Run 属于哪个帖子和请求。
 - **请求标识**：`comment-<id>` 或 `run-<id>`，说明请求写在哪里。派发前由程序核对，Agent 不能改写。
 - **执行成功不等于业务达标。** `outcome` 表示执行状态，`goal_met` 表示是否达标，由场景判断。指标、证据、停止原因写入 `details`。
-- **续派**：Worker 有目标未达标，且由 Shepherd 派发时，`actions/wake` 派发一次 Shepherd，带上原请求和 `round`。
-  最多 3 轮，之后由人决定。人直接派发、暂停或取消的 Run 不唤醒。
-- **Artifact**：`plan`、`result-<group>`、`report` 每个 Run 各一份，重试时覆盖。`progress-*` 只用于展示，保留 1 天。
+- **续派**：以事件驱动。Worker Run 结束时触发 `shepherd-events.yml`，有目标未达标就唤醒一次 Shepherd。每次事件都会核对
+  最近一周的 Run，补上漏掉的事件，每 6 小时的定时任务只作兜底。最多续派 3 次，之后由 Shepherd 请人决定。
+  人直接派发、暂停或取消的 Run 不唤醒。
+- **Artifact**：`plan`、`result-<group>`、`report` 每个 Run 各一份，重试时覆盖。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。`progress-*` 只用于展示，保留 1 天。
 
 ## 3. 接入新场景
 
 1. **写 Playbook**：说明适用范围、`targets` 字段、缺少条件时如何澄清、停止条件和交付条件。
 2. **声明场景** `scripts/<场景>/`：继承 `Target` 增加字段和检查，继承 `Scenario` 提供标题、工作流名、分组和报告列。
 3. **写 Worker 脚本**：用 `job_targets()` 读取目标，用 `finished()` 跳过已完成的，每个目标结束后立即 `record()`。
-4. **写 Worker 工作流**：参照 `workflows/kernel-campaign.yml`，包含 `plan`、`worker`、`dashboard`、`finish`、`wake` 五个 Job。
-5. **接入 Shepherd**：在 `shepherd.md` 的 `label_command.names`、`dispatch-workflow.workflows` 和路由表中各加一项。
+4. **写 Worker 工作流**：参照 `workflows/kernel-campaign.yml`，包含 `plan`、`worker`、`dashboard`、`finish` 四个 Job。
+5. **接入 Shepherd**：在 `shepherd.md` 的 `dispatch-workflow.workflows` 和路由表、`shepherd-events.yml` 的 `workflow_run.workflows` 中各加一项。
 6. **检查**：运行 `compile_workflows.sh` 和下列测试。`test_scenarios.py` 会指出漏掉的步骤。
 
 ```bash

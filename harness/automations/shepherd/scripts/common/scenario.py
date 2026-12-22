@@ -74,7 +74,7 @@ class Scenario:
         ids = [target.id for target in targets]
         require(len(set(ids)) == len(ids), f"target ids must be unique: {ids}")
         planned = [asdict(target) for target in targets]
-        plan = {**inputs, "head": os.environ["GITHUB_SHA"], "targets": planned}
+        plan = {**inputs, "workflow": self.workflow, "head": os.environ["GITHUB_SHA"], "targets": planned}
         PLAN.write_text(json.dumps(plan, indent=2) + "\n")
         groups = sorted({target.group for target in targets})
         jobs = [{"group": group, "targets": [t for t in planned if t["group"] == group]} for group in groups]

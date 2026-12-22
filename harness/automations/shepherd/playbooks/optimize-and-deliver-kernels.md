@@ -43,11 +43,11 @@ call `noop` with the same explanation.
 
 When the plan is complete, call `kernel_campaign` once, with no `ref` and with exactly these string
 inputs: `request` is the supplied request, unchanged, `issue` is the supplied issue number or an empty string,
-`continues` is the Worker run to resume or an empty string, `round` is the supplied round,
-`reason` is one sentence on why you delegate this plan, `targets` is the plan as
-compact JSON, `deliver` is `"false"`. Only a maintainer dispatching `kernel-campaign` directly may
+`continues` is the Worker run to resume or an empty string, `reason` is one sentence on why you
+delegate this plan, `targets` is the plan as compact JSON, `deliver` is `"false"`. Only a maintainer dispatching `kernel-campaign` directly may
 authorize delivery. Post no comment after a dispatch: the campaign reports its own progress and
-records its conclusion on the issue. A request has one campaign at a time.
+records its conclusion on the issue. A request has one campaign at a time: a second
+dispatch is refused unless it continues the latest one after it ended.
 
 ## Recovery and delivery
 
