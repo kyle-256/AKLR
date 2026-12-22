@@ -6,13 +6,12 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from common.contract import Outcome
-from common.progress import ProgressReporter
+from common.progress_reporter import ProgressReporter
+from common.result import Outcome, Result
 from kernel.kernel_scenario import NODE_DEVICES, KernelScenario, KernelTarget
 
 INTERRUPTED_EXIT = 75
@@ -40,34 +39,43 @@ def check_device_variables():
             raise ValueError(f"{name} would conflict with the HIP_VISIBLE_DEVICES each target is given")
 
 
+def start_targets(targets):
+    """Start every target on the node's next free devices. Returns each process with its target."""
+    processes = {}
+    next_device = 0
+    for target in targets:
+        devices = range(next_device, next_device + target.ranks)
+        next_device += target.ranks
+        process = subprocess.Popen(
+            [*TARGET_COMMAND, json.dumps(target.to_dict())],
+            env=dict(os.environ, HIP_VISIBLE_DEVICES=",".join(map(str, devices))),
+        )
+        processes[process] = target
+    return processes
+
+
 def run():
     scenario = KernelScenario()
     check_device_variables()
     pending = []
-    for target in scenario.job_targets():
-        if scenario.finished(target):
+    for target in scenario.assigned_targets():
+        if scenario.is_finished(target):
             print(f"{target.id}: finished in an earlier attempt", flush=True)
         else:
             pending.append(target)
 
-    processes = [
-        subprocess.Popen(
-            [*TARGET_COMMAND, json.dumps(asdict(target))],
-            env=dict(os.environ, HIP_VISIBLE_DEVICES=",".join(map(str, target.devices))),
-        )
-        for target in pending
-    ]
+    processes = start_targets(pending)
     outcomes = []
-    # Each result is recorded as soon as its target ends, whatever the others still do.
+    # Each result is saved as soon as its target ends, whatever the others still do.
     with ThreadPoolExecutor(NODE_DEVICES) as pool:
-        waiting = {pool.submit(process.wait): target for target, process in zip(pending, processes)}
+        waiting = {pool.submit(process.wait): target for process, target in processes.items()}
         for ended in as_completed(waiting):
             target = waiting[ended]
             outcome, goal_met = EXIT_RESULTS.get(ended.result(), (Outcome.FAILURE, None))
-            scenario.record(target, outcome, goal_met)
+            scenario.save_result(Result(target=target, outcome=outcome, goal_met=goal_met))
             print(f"{target.id}: {outcome.value}", flush=True)
             outcomes.append(outcome)
-    return 0 if all(outcome.finished for outcome in outcomes) else 1
+    return 0 if all(outcome.is_final for outcome in outcomes) else 1
 
 
 def probe_devices(ranks):
@@ -98,7 +106,7 @@ def worker_exit_code(outcome, attempt):
 
 
 def run_target(raw_target):
-    target = KernelTarget(**json.loads(raw_target))
+    target = KernelTarget.from_dict(json.loads(raw_target))
     progress = ProgressReporter()
     progress.stage(target.id, "preparing the GPUs")
     try:

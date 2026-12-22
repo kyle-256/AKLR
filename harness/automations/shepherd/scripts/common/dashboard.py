@@ -1,84 +1,120 @@
 """One comment per issue or pull request that shows its Worker runs.
 
-Every refresh draws the whole comment from what GitHub holds: the runs, and the progress their jobs published. A lost or
-repeated notification therefore does no harm, and no model runs. The comment is only a view: the conclusion of a run is a
-comment of its own.
+Every refresh draws the whole comment from GitHub's runs and their snapshots, without a model, so a lost or repeated
+notification does no harm.
 """
 
 import argparse
 import json
 import os
-import re
 import subprocess
 import tempfile
 from pathlib import Path
 
-from common.delegations import BOT, Delegations
-from common.github_api import GitHubApi
-from common.text import as_code
+from common.github_repository import GitHubRepository
+from common.report import as_code, table_lines
+from common.run_controls import BOT, RunControls
+from common.snapshots import Snapshots
+from common.worker_runs import WorkerRunHistory
 
 MARKER = "<!-- aklr-shepherd-dashboard -->"
-SHOWN_RUNS = 10
-PROGRESS = re.compile(r"progress-(\d+)-(\d+)-(\d+)")
+MAX_RUNS = 10
 
 
 class Dashboard:
-    def __init__(self, github, delegations):
-        self.github = github
-        self.delegations = delegations
+    def __init__(self, repository, history, controls, snapshots):
+        self.repository = repository
+        self.history = history
+        self.controls = controls
+        self.snapshots = snapshots
 
     def refresh(self, issue):
-        runs = [delegation for delegation in self.delegations.all if delegation.issue == issue][-SHOWN_RUNS:]
-        body = "\n\n".join([MARKER, "### Shepherd", *(self._section(run) for run in reversed(runs))])
-        comments = self.github.list(f"issues/{issue}/comments?per_page=100")
-        prior = [c for c in comments if c["user"]["login"] == BOT and c["body"].startswith(MARKER)]
-        if prior:
-            self.github.send("PATCH", f"issues/comments/{prior[0]['id']}", {"body": body})
+        runs = [run for run in self.history.runs if run.issue == issue][-MAX_RUNS:]
+        sections = [self._section(run) for run in reversed(runs)]
+        body = "\n\n".join([MARKER, "### Shepherd", *sections])
+        comment = self._find_comment(issue)
+        if comment:
+            self.repository.send("PATCH", f"issues/comments/{comment['id']}", {"body": body})
         else:
-            self.github.send("POST", f"issues/{issue}/comments", {"body": body})
+            self.repository.send("POST", f"issues/{issue}/comments", {"body": body})
+
+    def _find_comment(self, issue):
+        for comment in self.repository.list(f"issues/{issue}/comments?per_page=100"):
+            if comment["user"]["login"] == BOT and comment["body"].startswith(MARKER):
+                return comment
+        return None
 
     def _section(self, run):
-        url = f"https://github.com/{self.github.repository}/actions/runs/{run.id}"
-        lines = [f"**[Run {run.id}]({url})**, attempt {run.attempt}: {self.delegations.status(run)}"]
-        targets = self._progress(run)
-        if targets:
-            lines += ["", "| Target | Now | Resume from | Reported (UTC) |", "| --- | --- | --- | --- |"]
-            for name, facts in sorted(targets.items()):
-                cells = [as_code(facts.get(key)) for key in ("stage", "checkpoint", "at")]
-                lines.append(f"| {as_code(name)} | {' | '.join(cells)} |")
+        url = f"https://github.com/{self.repository.name}/actions/runs/{run.id}"
+        lines = [f"**[Run {run.id}]({url})**, attempt {run.attempt}: {self._status(run)}"]
+        rows = [
+            {
+                "Target": as_code(target),
+                "Now": as_code(facts.get("stage")),
+                "Resume from": as_code(facts.get("checkpoint")),
+                "Reported (UTC)": as_code(facts.get("at")),
+            }
+            for target, facts in sorted(self._progress(run).items())
+        ]
+        if rows:
+            lines += ["", *table_lines(rows)]
         return "\n".join(lines)
 
+    def _status(self, run):
+        if not run.is_finished:
+            return "running"
+        if self.history.was_refused(run):
+            return f"refused: {as_code(self.history.refusal_reason(run))}"
+        if self.history.met_goals(run):
+            return "every goal met"
+        last_action = self.controls.last_action(run)
+        if last_action == "pause":
+            return f"paused, can be resumed until {run.rerun_deadline:%Y-%m-%d}"
+        if last_action == "cancel":
+            return "cancelled"
+        if run.conclusion == "cancelled":
+            return "cancelled by a time limit or on GitHub"
+        return "goals open" if run.conclusion == "success" else "failed"
+
     def _progress(self, run):
-        """What each target last reported in the run's current attempt."""
-        latest = {}
-        for artifact in self.github.list(f"actions/runs/{run.id}/artifacts?per_page=100", "artifacts"):
-            name = PROGRESS.fullmatch(artifact["name"])
-            if name and not artifact["expired"] and int(name[1]) == run.attempt:
-                latest[name[2]] = max(latest.get(name[2], 0), int(name[3]))
+        """What each target last reported, by target."""
         targets = {}
-        for group, version in latest.items():
-            # A snapshot that is gone or damaged hides its own targets only.
-            try:
-                snapshot = self._download(run, f"progress-{run.attempt}-{group}-{version}")
-                events = [json.loads(line) for line in snapshot.splitlines()]
-                for event in events:
-                    targets.setdefault(event.pop("target"), {}).update(event)
-            except (subprocess.CalledProcessError, OSError, ValueError, KeyError, AttributeError) as error:
-                print(f"::warning::progress of run {run.id}, group {group}: {error}")
+        for name in self.snapshots.newest_names(run.id):
+            for event in self._read_events(run, name):
+                targets.setdefault(event["target"], {}).update(event)
         return targets
 
-    def _download(self, run, artifact):
+    def _read_events(self, run, snapshot):
+        """The snapshot's progress events. A missing or damaged part hides only itself."""
         with tempfile.TemporaryDirectory() as directory:
-            self.github.download(run.id, artifact, directory)
-            return (Path(directory) / artifact / "events.jsonl").read_text()
+            try:
+                self.snapshots.download(run.id, snapshot, directory)
+                lines = Path(directory, "progress.jsonl").read_text().splitlines()
+            except (subprocess.CalledProcessError, OSError) as error:
+                print(f"::warning::{snapshot} of run {run.id} cannot be read: {error}")
+                return []
+        events = [parse_event(line) for line in lines]
+        return [event for event in events if event]
+
+
+def parse_event(line):
+    """The event of a progress line, or None when any script wrote something else there."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    is_event = isinstance(event, dict) and isinstance(event.get("target"), str)
+    return event if is_event else None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--issue", required=True, type=int)
     arguments = parser.parse_args()
-    github = GitHubApi(os.environ["GITHUB_REPOSITORY"])
-    Dashboard(github, Delegations(github)).refresh(arguments.issue)
+    repository = GitHubRepository(os.environ["GITHUB_REPOSITORY"])
+    history = WorkerRunHistory(repository)
+    dashboard = Dashboard(repository, history, RunControls(repository, history), Snapshots(repository))
+    dashboard.refresh(arguments.issue)
 
 
 if __name__ == "__main__":

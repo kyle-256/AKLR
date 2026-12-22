@@ -9,23 +9,24 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
-contract = importlib.import_module("common.contract")
-scenario = importlib.import_module("common.scenario")
-Outcome = contract.Outcome
-ProgressReporter = importlib.import_module("common.progress").ProgressReporter
+Target = importlib.import_module("common.target").Target
+Scenario = importlib.import_module("common.scenario").Scenario
+result = importlib.import_module("common.result")
+Outcome, Result = result.Outcome, result.Result
+ProgressReporter = importlib.import_module("common.progress_reporter").ProgressReporter
 
 
 @dataclass(frozen=True, kw_only=True)
-class ExampleTarget(contract.Target):
+class ExampleTarget(Target):
     model: str
 
 
-class ExampleScenario(scenario.Scenario):
+class ExampleScenario(Scenario):
     title = "Example report"
-    workflow = "example-worker"
+    worker_workflow = "example-worker"
     target_type = ExampleTarget
 
-    def columns(self, target, result):
+    def report_columns(self, target, result):
         return {"Throughput": result.details.get("throughput", "-") if result else "-"}
 
 
@@ -36,8 +37,7 @@ def job(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_RUN_ID", "456")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
-    monkeypatch.setenv("SHEPHERD_PROGRESS", str(tmp_path / "events.jsonl"))
-    monkeypatch.setenv("SHEPHERD_CHECKPOINTS", str(tmp_path / "results/checkpoints"))
+    monkeypatch.setenv("SHEPHERD_RESULTS", str(tmp_path / "results"))
     return tmp_path
 
 
@@ -69,10 +69,12 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
     targets = []
     for entry in jobs:
         monkeypatch.setenv("GROUP_TARGETS", json.dumps(entry["targets"]))
-        targets += worker.job_targets()
+        targets += worker.assigned_targets()
     one, two = targets
 
-    worker.record(one, Outcome.SUCCESS, goal_met=True, details={"throughput": 1500})
+    worker.save_result(
+        Result(target=one, outcome=Outcome.SUCCESS, goal_met=True, details={"throughput": 1500})
+    )
     assert ProgressReporter().last_checkpoint("two") is None
     monkeypatch.setenv("SHEPHERD_EARLIER_CHECKPOINTS", str(job / "checkpoints"))
     (job / "checkpoints").mkdir()
@@ -80,8 +82,8 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
     assert ProgressReporter().last_checkpoint("two") == "round-1"
     ProgressReporter().checkpoint("two", "round-3")
     assert ProgressReporter().last_checkpoint("two") == "round-3"
-    worker.record(two, Outcome.INTERRUPTED)
-    assert [worker.finished(target) for target in targets] == [True, False]
+    worker.save_result(Result(target=two, outcome=Outcome.INTERRUPTED))
+    assert [worker.is_finished(target) for target in targets] == [True, False]
     achieved, text = report(job)
     assert not achieved
     assert "- Why: `two lines`\n" in text
@@ -90,15 +92,16 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
         in text
     )
     assert "| two | interrupted | - | `round-3` |\n" in text
+    assert "with `/shepherd retry 456`" in text
     assert 'gh workflow run example-worker.yml -f issue=7 -f targets=\'[{"id":"one","model":"m"}' in text
 
-    worker.record(two, Outcome.SUCCESS, goal_met=False)
+    worker.save_result(Result(target=two, outcome=Outcome.SUCCESS, goal_met=False))
     achieved, text = report(job)
     assert (achieved, "| two | unmet | - | `round-3` |\n" in text) == (False, True)
-    worker.record(two, Outcome.SUCCESS, goal_met=True)
+    worker.save_result(Result(target=two, outcome=Outcome.SUCCESS, goal_met=True))
     assert report(job)[0]
 
-    events = [json.loads(line) for line in (job / "events.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (job / "results/progress.jsonl").read_text().splitlines()]
     assert [(event["target"], event["stage"]) for event in events if "stage" in event][:3] == [
         ("one", "success"),
         ("two", "interrupted"),
@@ -108,8 +111,8 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
 
 def test_a_result_saved_for_another_plan_does_not_count(job, monkeypatch):
     dispatch(monkeypatch, [{"id": "one", "model": "new"}])
-    ExampleScenario().record(ExampleTarget(id="one", model="old"), Outcome.SUCCESS, goal_met=True)
-    assert not ExampleScenario().finished(ExampleTarget(id="one", model="new"))
+    Result(target=ExampleTarget(id="one", model="old"), outcome=Outcome.SUCCESS, goal_met=True).save()
+    assert not ExampleScenario().is_finished(ExampleTarget(id="one", model="new"))
     outputs(job)
     achieved, text = report(job)
     assert (achieved, "| one | missing | - | - |\n" in text) == (False, True)
@@ -121,14 +124,14 @@ def test_a_result_saved_for_another_plan_does_not_count(job, monkeypatch):
         ([], "1 to 64"),
         ({"id": "one"}, "1 to 64"),
         ([{"id": f"t{index}", "model": "m"} for index in range(65)], "1 to 64"),
-        (["one"], "must state"),
-        ([{"id": "one"}], "must state"),
-        ([{"id": "one", "model": "m", "group": 0}], "must state"),
+        (["one"], "invalid target"),
+        ([{"id": "one"}], "model"),
+        ([{"id": "one", "model": "m", "group": 0}], "group"),
         ([{"id": "../one", "model": "m"}], "slug"),
         ([{"id": "one", "model": "m"}] * 2, "unique"),
     ],
 )
-def test_a_plan_outside_the_contract_stops_before_any_resource(job, monkeypatch, targets, error):
+def test_an_invalid_plan_stops_before_any_resource(job, monkeypatch, targets, error):
     with pytest.raises(SystemExit, match=error):
         dispatch(monkeypatch, targets)
     assert not (job / "output").exists()
@@ -139,16 +142,14 @@ def test_a_plan_outside_the_contract_stops_before_any_resource(job, monkeypatch,
 @pytest.mark.parametrize(
     "outcome, goal_met", [(Outcome.SUCCESS, None), (Outcome.SUCCESS, "yes"), (Outcome.FAILURE, False)]
 )
-def test_exactly_a_success_says_whether_it_met_its_goal(job, outcome, goal_met):
-    with pytest.raises(contract.ContractError, match="goal_met"):
-        ExampleScenario().record(ExampleTarget(id="one", model="m"), outcome, goal_met)
-    assert not (job / "results").exists()
+def test_exactly_a_success_says_whether_it_met_its_goal(outcome, goal_met):
+    with pytest.raises(ValueError, match="goal_met"):
+        Result(target=ExampleTarget(id="one", model="m"), outcome=outcome, goal_met=goal_met)
 
 
 def test_reporting_progress_outside_a_worker_job_does_nothing(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("SHEPHERD_PROGRESS", raising=False)
-    monkeypatch.delenv("SHEPHERD_CHECKPOINTS", raising=False)
+    monkeypatch.delenv("SHEPHERD_RESULTS", raising=False)
     ProgressReporter().stage("one", "benchmarking")
     ProgressReporter().checkpoint("one", "round-3")
     assert ProgressReporter().last_checkpoint("one") is None

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SHEPHERD = ROOT / "harness/automations/shepherd"
 sys.path.insert(0, str(SHEPHERD / "scripts"))
 
-from common.delegations import worker_workflows
+from common.worker_runs import worker_workflows
 
 _, FRONTMATTER, BODY = (SHEPHERD / "workflows/shepherd.md").read_text().split("---\n", 2)
 FRONTMATTER = yaml.safe_load(FRONTMATTER)

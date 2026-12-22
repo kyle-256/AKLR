@@ -1,5 +1,5 @@
 name: kernel-campaign
-# common/delegations.py reads the issue and the request from this title.
+# common/worker_runs.py reads the issue and the request from this title.
 run-name: "Kernel campaign #${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})"
 
 on:

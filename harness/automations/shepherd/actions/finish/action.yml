@@ -20,11 +20,18 @@ runs:
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
         name: plan
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PYTHONPATH: harness/automations/shepherd/scripts
+      run: python3 -m common.snapshots results
+    # What Shepherd reads when it is woken.
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
-        pattern: result-*
-        path: results
-        merge-multiple: true
+        name: results
+        path: results/
+        if-no-files-found: ignore
+        overwrite: true
     - continue-on-error: true
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
@@ -34,7 +41,7 @@ runs:
       shell: bash
       env:
         SCENARIO: ${{ inputs.scenario }}
-        SHEPHERD_CHECKPOINTS: results/checkpoints
+        SHEPHERD_RESULTS: results
         SHEPHERD_EARLIER_CHECKPOINTS: checkpoints
       run: |
         python3 "$SCENARIO" report
@@ -44,7 +51,7 @@ runs:
         name: report
         path: report.md
         overwrite: true
-    # Its name tells common/delegations.py that this attempt, though it succeeded, left a goal open.
+    # Its name tells common/worker_runs.py that this attempt, though it succeeded, left a goal open.
     - if: steps.report.outputs.achieved != 'true'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:

@@ -1,7 +1,7 @@
 name: Shepherd run
 description: >-
-  Run a Worker's script on its group of targets: restore what earlier attempts finished, publish progress as the script
-  reports it and save results/. The script inherits the job's environment without this action's credentials. Needs a
+  Run a Worker's script on its group of targets: restore what earlier attempts finished, publish results/ as the script
+  reports progress and save it at the end. The script inherits the job's environment without this action's credentials. Needs a
   checkout and, to have the dashboard redrawn, actions write.
 inputs:
   run:
@@ -18,13 +18,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - if: github.run_attempt != '1'
-      continue-on-error: true
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-      with:
-        name: result-${{ inputs.group }}
-        path: results
-    # What earlier runs of the request left to resume from; actions/plan collected it.
+    # What earlier runs left to resume from; actions/plan collected it.
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
         name: checkpoints
@@ -46,17 +40,18 @@ runs:
         MINUTES: ${{ inputs.minutes }}
       with:
         script: |
-          const directory = `${process.env.RUNNER_TEMP}/shepherd-progress`;
-          const client = await import(`${directory}/node_modules/@actions/artifact/lib/artifact.js`)
-            .then(sdk => new sdk.DefaultArtifactClient())
+          const sdk = `${process.env.RUNNER_TEMP}/shepherd-progress/node_modules/@actions/artifact/lib/artifact.js`;
+          const artifacts = await import(sdk)
+            .then(({DefaultArtifactClient}) => new DefaultArtifactClient())
             .catch(error => { core.warning(`No progress is published: ${error.message}`); });
-          const {ProgressPublisher} = require('./harness/automations/shepherd/scripts/common/publish.cjs');
+          const {ProgressPublisher} = require('./harness/automations/shepherd/scripts/common/progress_publisher.cjs');
           const {GROUP: group, ISSUE: issue, MINUTES: minutes, RUN: command} = process.env;
-          await new ProgressPublisher({github, context, core}, {group, issue, directory, client, minutes}).run(command);
+          await new ProgressPublisher({github, context, core}, {artifacts, group, issue, minutes}).run(command);
+    # Also saves the results when the SDK could not be loaded.
     - if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
-        name: result-${{ inputs.group }}
+        name: snapshot-${{ inputs.group }}-${{ github.run_attempt }}-final
         path: results/
         if-no-files-found: warn
         overwrite: true

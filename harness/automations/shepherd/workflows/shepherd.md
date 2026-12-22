@@ -2,7 +2,7 @@
 name: shepherd
 description: Plan an authorized dynamic request by its playbook and delegate it to a Worker.
 
-# common/delegations.py reads the end of this title to see which Worker attempts Shepherd was already woken for.
+# common/worker_runs.py reads the end of this title to see which Worker attempts Shepherd was already woken for.
 run-name: "Shepherd #${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})${{ inputs.resume_run && format(' resumes {0}-{1}', inputs.resume_run, inputs.resume_attempt) || '' }}"
 
 # The compiled prompt cannot import this source at run time, because it lives under harness/.
@@ -99,7 +99,7 @@ steps:
       PYTHONPATH: harness/automations/shepherd/scripts
     run: |
       mkdir -p /tmp/gh-aw/agent
-      python3 -m common.delegations admit --by shepherd --issue "$ISSUE" --request "$REQUEST" \
+      python3 -m common.delegation admit --by shepherd --issue "$ISSUE" --request "$REQUEST" \
         --continues "$RESUME_RUN" > /tmp/gh-aw/agent/continuations_left
   - name: Fetch the evidence of the run to resume
     if: inputs.resume_run != ''
@@ -107,7 +107,7 @@ steps:
     with:
       run-id: ${{ inputs.resume_run }}
       github-token: ${{ github.token }}
-      pattern: '{plan,report,result-*}'
+      pattern: '{plan,report,results}'
       path: /tmp/gh-aw/agent/evidence
 
 tools:

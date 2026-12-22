@@ -14,11 +14,11 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from common.github_api import GitHubApi
-from common.schedule import RELEASE_SCHEDULE
+from common.github_repository import GitHubRepository
+from release_schedule import beijing_today, off_week_reason
 
 STACK_FILE = Path(__file__).resolve().parents[4] / "stack.json"
-AITER = GitHubApi("ROCm/aiter")
+AITER = GitHubRepository("ROCm/aiter")
 # The first aiter that supports kernel providers; the stack never goes below it.
 AITER_FLOOR = "a6c759b1fc700cbe856ebc57770c549ac010ea3b"
 UPGRADE_LABEL, UPGRADE_BRANCH_PREFIX = "upgrade-stack", "upgrade-stack/"
@@ -127,7 +127,7 @@ def candidate(stack_file):
 
 
 def plan(github, event, stack_file):
-    off_week = RELEASE_SCHEDULE.skip_reason(RELEASE_SCHEDULE.today())
+    off_week = off_week_reason(beijing_today())
     if off_week and event == "schedule":
         return {"action": "skip", "reason": off_week}
     found = candidate(stack_file)
@@ -138,7 +138,7 @@ def plan(github, event, stack_file):
         pull
         for pull in pulls
         # The repository is null when a fork was deleted.
-        if (pull["head"]["repo"] or {}).get("full_name") == github.repository
+        if (pull["head"]["repo"] or {}).get("full_name") == github.name
         and pull["head"]["ref"].startswith(UPGRADE_BRANCH_PREFIX)
         and UPGRADE_LABEL in {label["name"] for label in pull["labels"]}
     ]
@@ -178,7 +178,7 @@ def main(argv=None):
         if args.command == "candidate":
             print(json.dumps(candidate(args.stack_file), indent=2))
         else:
-            print(json.dumps(plan(GitHubApi(args.repository), args.event, args.stack_file)))
+            print(json.dumps(plan(GitHubRepository(args.repository), args.event, args.stack_file)))
     except StackError as error:
         print(f"stack_candidates.py {args.command}: {error}", file=sys.stderr)
         sys.exit(1)

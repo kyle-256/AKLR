@@ -16,8 +16,8 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path
 
-from common.github_api import GitHubApi
-from common.schedule import RELEASE_SCHEDULE
+from common.github_repository import GitHubRepository
+from release_schedule import beijing_today, off_week_reason
 
 CI_JOBS = ("code-lint", "aiter-test", "sglang-test", "vllm-test")
 VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
@@ -36,7 +36,7 @@ def is_full_ci(github, run):
     return (
         run["event"] == "workflow_dispatch"
         and run["head_branch"] == "main"
-        and run["head_repository"]["full_name"] == github.repository
+        and run["head_repository"]["full_name"] == github.name
     )
 
 
@@ -103,8 +103,8 @@ def check_on_main(github, sha, head):
 
 
 def plan(github, sha=None, now=False):
-    today = RELEASE_SCHEDULE.today()
-    off_week = RELEASE_SCHEDULE.skip_reason(today)
+    today = beijing_today()
+    off_week = off_week_reason(today)
     if off_week and not now:
         return {"action": "skip", "reason": off_week}
     head = main_head(github)
@@ -234,11 +234,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
-            print(json.dumps(plan(GitHubApi(args.repository), args.sha, args.now)))
+            print(json.dumps(plan(GitHubRepository(args.repository), args.sha, args.now)))
         elif args.command == "check-dist":
             check_dist(args.version, args.source, args.dist)
         else:
-            print(json.dumps(publish_check(GitHubApi(args.repository), args.sha, args.version, args.dist)))
+            print(
+                json.dumps(
+                    publish_check(GitHubRepository(args.repository), args.sha, args.version, args.dist)
+                )
+            )
     except ReleaseError as error:
         print(f"release_gate.py {args.command}: {error}", file=sys.stderr)
         sys.exit(1)
