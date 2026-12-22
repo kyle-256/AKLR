@@ -20,17 +20,13 @@ def is_fortnightly_week(day):
     return (day - ANCHOR_FRIDAY).days // 7 % 2 == 0
 
 
-def gh_api(*arguments):
+def github_api(*arguments):
     return json.loads(
         subprocess.run(["gh", "api", *arguments], capture_output=True, text=True, check=True).stdout
     )
 
 
-def github_api(path):
-    return gh_api(path)
-
-
 def github_list(path, key=None):
     """Every item of a paginated list; key names the list in an object page, like workflow_runs."""
-    pages = gh_api("--paginate", "--slurp", path)
+    pages = github_api("--paginate", "--slurp", path)
     return [item for page in pages for item in (page[key] if key else page)]

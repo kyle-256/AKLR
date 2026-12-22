@@ -17,7 +17,7 @@ function fixture(body, {permission = 'write', run = {}, history = [], repository
   const current = command(1000, body, {marks});
   const comments = [...history, current];
   const workflowRun = {id: 123, workflow_id: 7, event: 'workflow_dispatch', head_branch: 'main',
-    display_title: 'Kernel campaign #42', status: 'in_progress', conclusion: null, run_attempt: 1,
+    display_title: 'Kernel campaign #42 (comment-77)', status: 'in_progress', conclusion: null, run_attempt: 1,
     repository: {full_name: repository}, head_repository: {full_name: repository}, ...run};
   const actions = {
     getWorkflow: async () => ({data: {id: 7, path: '.github/workflows/kernel-campaign.yml'}}),
@@ -145,7 +145,7 @@ test('ignores people without write permission without acting or replying', async
 });
 
 test('rejects a campaign run linked to another issue by its run name', async () => {
-  const f = fixture('/kernel cancel 123', {run: {display_title: 'Kernel campaign #420'}});
+  const f = fixture('/kernel cancel 123', {run: {display_title: 'Kernel campaign #420 (comment-77)'}});
   await control(f.args);
   assert.equal(f.outputs.result, 'rejected');
   assert.ok(!f.calls.some(([kind]) => kind === 'cancel'));

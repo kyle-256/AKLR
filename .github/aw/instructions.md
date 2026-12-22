@@ -55,12 +55,27 @@ and 400 per detection run (`vars.GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS`). Leave
 
 ## Records
 
-The agent output artifact of the `agent` job is the run's plan record: it is uploaded before
-detection and before any safe output runs, and `gh aw audit` reads it. Do not add a second store
-for it.
+- **Request**: `comment-<id>` for a command comment, `run-<id>` for any other entry. The entry point fixes it;
+  every later run carries it unchanged in its inputs, title, plan, results and report. An agent copies it, and
+  a `safe-outputs.steps` check compares it with the trusted input.
+- **Assignment**: one dispatched run. Its run ID identifies it and `run_attempt` counts its retries. A dispatched
+  workflow declares an `aw_context` input, which gh-aw fills with the calling run.
+- **Result**: per-target JSON artifacts naming the request, run and attempt. The run's report joins them.
+- **Repeats**: one request gets one campaign. The Orchestrator checks before it calls the model, and the campaign
+  checks again before it asks for a GPU. A new objective or strategy is a new request.
+- **Plan**: the agent output artifact, uploaded before any safe output runs, is the plan of an agentic run.
+  `plan.json` is the campaign's. Do not add another store for either.
+- **Decisions**: the `kernel-decisions` ledger keeps why a request was delegated or sent back. gh-aw writes it
+  after the dispatch, so it is history for later runs, never the check that a dispatch happened.
+- **Conclusions**: artifacts expire. The campaign writes its report to the request's thread, one comment per run.
 
-`tools.ledger` (experimental in v1.2.2) does not fit a record that must exist before a dispatch:
-its `push_ledger_changes` job needs `safe_outputs`, so it persists after the dispatch, and
-`safe-outputs.needs` cannot name built-in jobs. It also adds a `contents: write` job, a
-`ledgers/<name>` branch, a shard per writing run and a compaction workflow. `repo-memory` has the
-same ordering through `push_repo_memory`. Use either only for history read by later runs.
+## Tools to reuse
+
+Under `harness/automations/shepherd/scripts/` unless a path is given.
+
+| Tool | Use it for | Input and output | Permissions |
+| --- | --- | --- | --- |
+| `.github/workflows/kernel-campaign.yml` | Running a fixed set of targets on GPU runners (test Worker) | `targets`, `issue`, `request`; plan, result and report artifacts | `actions: write` to dispatch |
+| `kernel-campaigns.cjs` | Reading a campaign's title, finding a request's campaigns | Run title or request; issue and request, or runs | `actions: read` |
+| `kernel-record.cjs` | Keeping a campaign's report on its thread | `evidence/report.md`, `ISSUE`; one comment per run | `issues: write`, `pull-requests: write` |
+| `fortnightly.py` | The two-week schedule, paginated GitHub reads | Date or API path; boolean or items | What the path needs |
