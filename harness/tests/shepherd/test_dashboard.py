@@ -43,7 +43,7 @@ class Repository:
 
     def list(self, path, key=None):
         if key == "workflow_runs":
-            return [] if "shepherd.lock.yml" in path else self.runs
+            return self.runs if "kernel-campaign.yml" in path else []
         if path.endswith("/reactions"):
             return [{"user": {"login": BOT}, "content": "+1"}]
         return self.comments

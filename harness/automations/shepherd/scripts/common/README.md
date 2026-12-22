@@ -39,4 +39,5 @@ Worker opts in to being one step of a larger request, which Shepherd continues a
 Steps with different targets run at once. Only 3 failed runs in a row stop the request, to ask a person. A goal left open
 is no failure. `/shepherd pause|resume|cancel <request>`, with the request as the dashboard shows it, acts on all its runs.
 
-Fixed processes (releases, stack upgrades) use only `github.py`. Kernel optimization uses everything. Inference E2E and kernel retirement are not implemented yet.
+Fixed processes (releases, stack upgrades) use only `github.py`. Kernel and inference optimization
+use everything. Kernel retirement is not implemented yet.

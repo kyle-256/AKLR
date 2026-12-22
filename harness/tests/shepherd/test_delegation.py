@@ -31,11 +31,7 @@ class Repository:
 
     def list(self, path, key=None):
         if key == "workflow_runs":
-            return [
-                run
-                for run in self.runs
-                if ("shepherd.lock.yml" in path) == ("shepherd.lock.yml" in run["path"])
-            ]
+            return [run for run in self.runs if path.split("/")[2] == Path(run["path"]).name]
         if key == "jobs":
             return [{"id": 1, "name": "plan"}, {"id": 2, "name": "finish"}]
         if path.endswith("/reactions"):
@@ -60,7 +56,7 @@ def run(
     id,
     request="comment-7",
     title=None,
-    workflow="example.yml",
+    workflow="kernel-campaign.yml",
     status="completed",
     conclusion="success",
     by="Bot",

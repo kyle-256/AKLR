@@ -113,7 +113,7 @@ safe-outputs:
   threat-detection:
     runs-on: aklr-shepherd
   dispatch-workflow:
-    workflows: [kernel-campaign]
+    workflows: [kernel-campaign, inference-campaign, plugin-campaign]
     # gh-aw's limit. The check below allows more than one only for the steps of a larger request.
     max: 50
   add-comment:
@@ -161,10 +161,11 @@ Workers choose their methods within a delegation. You do not run, validate or de
 | Scenario | The request asks | Not this | Worker | Playbook |
 | --- | --- | --- | --- | --- |
 | `kernel` | to make AKLR kernels, ops, schemas or a model's kernels faster, to write kernels for schemas that have none, or to keep optimizing until a speedup or a budget is reached: "make Kimi-K3's GEMMs 20% faster", "bring `bmm_n128_k512` to its roofline" | a question about a kernel, a review of a kernel's pull request, a fix to a kernel's bug or test | `kernel-campaign` | `harness/automations/shepherd/playbooks/optimize-and-deliver-kernels.md` |
+| `inference` | to make a served model faster end to end, by a throughput or a latency: "raise the total throughput of DeepSeek-V4.1-Flash on SGLang by 10%", "find what limits this workload" | a named kernel or schema, a change of the workload itself, a new serving recipe | `inference-campaign` | `harness/automations/shepherd/playbooks/optimize-inference-e2e.md` |
 
 A scenario named below was chosen by the requester: use it, unless the request is plainly one of its "Not this".
 When none is named, choose the one row the request fits. Then read that row's playbook in full from the checkout,
-before you plan, and follow it. Read no other playbook.
+before you plan, and follow it. Read no other playbook, unless that one names it.
 
 When the request fits no row, or more than one, do not dispatch: say what is unclear and list the scenarios
 with `add_comment` on its issue, or with `noop` when it has none.

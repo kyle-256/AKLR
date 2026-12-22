@@ -56,7 +56,7 @@ def test_a_worker_takes_the_common_inputs_and_uses_the_common_steps(name):
     assert {"plan", "worker", "finish"} <= set(worker["jobs"])
     # runs/command.py finds the job by its key, which is its name on GitHub unless it has another.
     assert "name" not in worker["jobs"]["finish"]
-    used = {step.get("uses") for job in worker["jobs"].values() for step in job["steps"]}
+    used = {step.get("uses") for job in worker["jobs"].values() for step in job.get("steps", [])}
     assert {
         f"./harness/automations/shepherd/actions/{action}" for action in ("plan", "run", "finish")
     } <= used
@@ -228,3 +228,28 @@ def test_only_steps_are_dispatched_together_and_they_share_the_given_targets(
     output.write_text(json.dumps({"items": items}))
     code, _ = bash(GUARD, tmp_path, GH_AW_AGENT_OUTPUT=str(output), **{**TRUSTED, "GIVEN_TARGETS": given})
     assert (code == 0) == allowed
+
+
+@pytest.mark.parametrize("name", ["inference-campaign", "plugin-campaign"])
+def test_code_that_an_agent_wrote_runs_without_secrets_and_with_a_token_that_only_reads(name):
+    text = (SHEPHERD / f"workflows/{name}.yml").read_text()
+    worker = yaml.safe_load(text)["jobs"]["worker"]
+    assert worker["permissions"] == {"contents": "read"} and "environment" not in worker
+    assert "secrets." not in text and "github.token" not in json.dumps(worker)
+
+
+@pytest.mark.parametrize(
+    "agent, worker, job, file",
+    [
+        ("diagnose-inference", "inference-campaign", "finish", "diagnosed/diagnosis/hotspots.json"),
+        ("add-aklr-plugin", "plugin-campaign", "worker", "plugin/plugin.patch"),
+    ],
+)
+def test_a_file_that_an_agent_uploads_is_downloaded_to_where_it_is_read(agent, worker, job, file):
+    source = (SHEPHERD / f"workflows/{agent}.md").read_text()
+    allowed = yaml.safe_load(source.split("---")[1])["safe-outputs"]["upload-artifact"]["allowed-paths"]
+    steps = yaml.safe_load((SHEPHERD / f"workflows/{worker}.yml").read_text())["jobs"][job]["steps"]
+    folder = allowed[0].removesuffix("/**")
+    (download,) = (step["with"] for step in steps if step.get("with", {}).get("name") == folder)
+    # The artifact keeps the path of the file in the agent's workspace.
+    assert Path(download.get("path", "."), folder, Path(file).name) == Path(file)

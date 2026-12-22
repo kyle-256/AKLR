@@ -125,7 +125,8 @@ class GitHub:
 
     def list(self, path, key=None):
         if key == "workflow_runs":
-            kind = "shepherd" if "shepherd.lock.yml" in path else "worker"
+            workflow = path.split("/")[2]
+            kind = {"shepherd.lock.yml": "shepherd", "kernel-campaign.yml": "worker"}.get(workflow)
             return [dict(run) for run in self.runs.values() if run["path"] == kind]
         if key == "jobs":
             return [{"id": int(path.split("/")[2]) * 100, "name": "finish"}]
