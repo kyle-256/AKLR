@@ -1,0 +1,95 @@
+name: shepherd-events
+
+# The one entry for people's commands and for the dashboard, shared by every scenario:
+#   /shepherd <scenario> ... or the label shepherd:<scenario>   starts a request
+#   /shepherd pause|resume|cancel|retry <run_id>               controls a Worker run
+# gh-aw v1.2.2 writes its ledger even after a skipped activation, so events are filtered here, before Shepherd runs.
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    # The Worker workflow of every scenario in scenarios.json.
+    workflows: [kernel-campaign]
+    types: [requested, in_progress, completed]
+    branches: [main]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  request:
+    if: >-
+      github.event.sender.type == 'User' &&
+      ((github.event.action == 'labeled' && startsWith(github.event.label.name, 'shepherd:')) ||
+       (github.event.action == 'opened' && startsWith(github.event.issue.body, '/shepherd ')) ||
+       (github.event.action == 'created' && startsWith(github.event.comment.body, '/shepherd ') &&
+        !startsWith(github.event.comment.body, '/shepherd pause ') &&
+        !startsWith(github.event.comment.body, '/shepherd resume ') &&
+        !startsWith(github.event.comment.body, '/shepherd cancel ') &&
+        !startsWith(github.event.comment.body, '/shepherd retry ')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: harness/automations/shepherd
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: await require('./harness/automations/shepherd/scripts/common/intake.cjs')({github, context})
+
+  control:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      (startsWith(github.event.comment.body, '/shepherd pause ') ||
+       startsWith(github.event.comment.body, '/shepherd resume ') ||
+       startsWith(github.event.comment.body, '/shepherd cancel ') ||
+       startsWith(github.event.comment.body, '/shepherd retry '))
+    concurrency:
+      group: shepherd-control-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: harness/automations/shepherd
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: await require('./harness/automations/shepherd/scripts/common/control.cjs')({github, context, core})
+
+  dashboard:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["workflow_run", "schedule", "workflow_dispatch"]'), github.event_name)
+    # Each refresh reads every recent run, including those whose events Actions coalesced.
+    concurrency: shepherd-dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: harness/automations/shepherd
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: await require('./harness/automations/shepherd/scripts/common/dashboard.cjs')({github, context, core})

@@ -1,0 +1,169 @@
+name: kernel-campaign
+# "<name> #<issue> (<request>)" is every Worker workflow's title: delegations.cjs reads the request from it.
+run-name: "Kernel campaign #${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue or PR for progress (empty for run summary only)
+        type: string
+      targets:
+        description: 'Test Worker, JSON array e.g. [{"id":"a","ranks":2},{"id":"b","outcome":"interrupted"}]'
+        type: string
+        required: true
+      deliver:
+        description: Authorize a draft PR containing the simulation report on full success
+        type: string
+        default: 'false'
+      request:
+        description: The request this campaign serves, comment-<id> or run-<id> (empty for a request of its own)
+        type: string
+      aw_context:
+        description: The calling run, filled in by gh-aw when the Orchestrator dispatches
+        type: string
+
+permissions: {}
+env:
+  SCRIPTS: harness/automations/shepherd/scripts/kernel
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    outputs:
+      request: ${{ steps.plan.outputs.request }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          ISSUE: ${{ inputs.issue }}
+          TARGETS: ${{ inputs.targets }}
+          DELIVER: ${{ inputs.deliver }}
+          REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
+          AW_CONTEXT: ${{ inputs.aw_context }}
+        run: |
+          python3 "$SCRIPTS/kernel_worker.py" plan
+          image=$(jq -er '.aiter_image | select(test("^[a-zA-Z0-9./_:-]+@sha256:[0-9a-f]{64}$"))' stack.json)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - uses: ./harness/automations/shepherd/actions/preflight
+
+  worker:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: aklr-gpu-mi355x
+    container:
+      image: ${{ needs.plan.outputs.image }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: github.run_attempt != '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          # download-artifact v8 flattens a single match. Include the saved plan so every
+          # result retains its source attempt and group in the enclosing directory.
+          pattern: '{plan-${{ github.run_id }}-*,result-${{ github.run_id }}-*-${{ matrix.group }}}'
+          path: artifacts
+      - name: Run the test Worker on disjoint devices
+        env:
+          GROUP_TARGETS: ${{ toJSON(matrix.targets) }}
+          REQUEST: ${{ needs.plan.outputs.request }}
+        run: python3 "$SCRIPTS/kernel_worker.py" run
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: result-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
+          path: results/*.json
+          if-no-files-found: warn
+
+  report:
+    needs: [plan, worker]
+    # A paused or cancelled run reports too: what finished before it stopped is kept.
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      issue: ${{ steps.summary.outputs.issue }}
+      deliver: ${{ steps.summary.outputs.deliver }}
+      artifact: report-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: '{plan,result}-${{ github.run_id }}-*'
+          path: artifacts
+      - id: summary
+        run: python3 "$SCRIPTS/kernel_report.py" --artifacts artifacts --report report.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report.md
+          if-no-files-found: error
+      - if: steps.summary.outputs.complete != 'true'
+        run: exit 1
+
+  # Artifacts expire and the dashboard shows a week; the thread keeps each run's conclusion.
+  record:
+    needs: report
+    if: always() && needs.report.outputs.issue != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./harness/automations/shepherd/actions/record
+        with:
+          artifact: ${{ needs.report.outputs.artifact }}
+          issue: ${{ needs.report.outputs.issue }}
+
+  deliver:
+    needs: [report, worker]
+    if: needs.report.outputs.deliver == 'true' && inputs.deliver == 'true'
+    concurrency: kernel-report-${{ github.run_id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ needs.report.outputs.artifact }}
+          path: evidence
+      - id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        with:
+          client-id: ${{ vars.SHEPHERD_APP_ID }}
+          private-key: ${{ secrets.SHEPHERD_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: await require('./harness/automations/shepherd/scripts/kernel/kernel-draft.cjs')({github, context, core})

@@ -1,0 +1,15 @@
+name: Shepherd preflight
+description: >-
+  Save plan.json as this attempt's plan artifact after checking that its issue is open, its delivery is authorized
+  and its request was not delegated before. Needs a checkout, actions read and issues read.
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+      with:
+        script: await require('./harness/automations/shepherd/scripts/common/preflight.cjs')({github, context, core})
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: plan-${{ github.run_id }}-${{ github.run_attempt }}
+        path: plan.json
+        if-no-files-found: error

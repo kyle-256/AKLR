@@ -16,5 +16,5 @@ This directory is reserved for tests of the AKLR skills, the scripts in
   and `node --test harness/tests/shepherd/*.test.cjs`.
 
 `.github/workflows/kernelforge-tests.yaml` runs `forge_task/` and `harness/kernelforge/tests` when either, or
-`harness/kernelforge/`, changes. `.github/workflows/shepherd-tests.yaml` runs `shepherd/` when it or the
+`harness/kernelforge/`, changes. `.github/workflows/shepherd-tests.yml` runs `shepherd/` when it or the
 automation changes. No CI workflow runs the others yet.

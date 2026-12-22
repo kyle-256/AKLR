@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts/kernel_worker.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts/kernel/kernel_worker.py"
 
 spec = importlib.util.spec_from_file_location("kernel_worker", SCRIPT)
 kernel_worker = importlib.util.module_from_spec(spec)
@@ -345,7 +345,7 @@ def test_a_rerun_skips_targets_an_earlier_attempt_finished_and_leaves_their_resu
         outcome = target["outcome"]
         write_artifact_result(
             tmp_path,
-            "kernel-456-1-0",
+            "result-456-1-0",
             dict(target, request="comment-77", run_id="456", attempt=1, outcome=outcome),
         )
 
@@ -384,11 +384,11 @@ def test_a_rerun_runs_again_targets_whose_earlier_results_do_not_match_this_run(
     ]
     started = run_env(monkeypatch, tmp_path, group_targets, attempt=2, expected_concurrent=5)
     finished = {"outcome": "success", "request": "comment-77", "run_id": "456", "attempt": 1}
-    write_artifact_result(tmp_path, "kernel-999-1-0", {**group_targets[0], **finished, "run_id": "999"})
-    write_artifact_result(tmp_path, "kernel-456-1-0", {**group_targets[1], **finished, "devices": [1, 3]})
-    write_artifact_result(tmp_path, "kernel-456-1-0", {**group_targets[2], **finished}, text="not json")
-    write_artifact_result(tmp_path, "kernel-456-2-0", {**group_targets[3], **finished})
-    write_artifact_result(tmp_path, "kernel-456-1-0", {**group_targets[4], **finished, "attempt": "1"})
+    write_artifact_result(tmp_path, "result-999-1-0", {**group_targets[0], **finished, "run_id": "999"})
+    write_artifact_result(tmp_path, "result-456-1-0", {**group_targets[1], **finished, "devices": [1, 3]})
+    write_artifact_result(tmp_path, "result-456-1-0", {**group_targets[2], **finished}, text="not json")
+    write_artifact_result(tmp_path, "result-456-2-0", {**group_targets[3], **finished})
+    write_artifact_result(tmp_path, "result-456-1-0", {**group_targets[4], **finished, "attempt": "1"})
 
     assert kernel_worker.main(["run"]) == 0
 

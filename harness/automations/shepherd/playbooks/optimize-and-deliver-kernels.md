@@ -32,8 +32,8 @@ count or an outcome.
 
 When the request does not name its targets, names more than 64, or states anything that does not
 fit the plan above, do not dispatch. With an issue, call `add_comment` on the supplied issue number,
-listing exactly what is missing or wrong and how to re-run (`/kernel-optimize` or the
-`kernel-optimize` label). Without an issue,
+listing exactly what is missing or wrong and how to re-run (`/shepherd kernel` or the
+`shepherd:kernel` label). Without an issue,
 call `noop` with the same explanation.
 
 ## Dispatch

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts/kernel_report.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts/kernel/kernel_report.py"
 RUN_ID = "1234"
 REQUEST = "comment-77"
 HEAD = "a" * 40
@@ -45,7 +45,7 @@ def write_result(artifacts, uploaded_attempt, planned, outcome="success", **chan
         **changes,
     }
     write_json(
-        artifacts / f"kernel-{RUN_ID}-{uploaded_attempt}-{planned['group']}/{planned['id']}.json", result
+        artifacts / f"result-{RUN_ID}-{uploaded_attempt}-{planned['group']}/{planned['id']}.json", result
     )
 
 
@@ -59,7 +59,7 @@ def summarize(tmp_path, attempt=1):
         "GITHUB_OUTPUT": str(outputs),
     }
     done = subprocess.run(
-        [sys.executable, str(SCRIPT), "summary", "--artifacts", "artifacts", "--report", "report.md"],
+        [sys.executable, str(SCRIPT), "--artifacts", "artifacts", "--report", "report.md"],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -97,10 +97,10 @@ def test_all_successful_authorized_plan_is_delivered(tmp_path):
         "- Complete: true\n"
         "- Deliver: true\n"
         "\n"
-        "| Target | Ranks | Outcome | Attempt | Group | Devices | Next step |\n"
+        "| Target | Outcome | Attempt | Group | Ranks | Devices | Next step |\n"
         "| --- | --- | --- | --- | --- | --- | --- |\n"
-        "| gemm-a | 2 | success | 1 | 0 | 0,1 | done |\n"
-        "| norm-b | 1 | success | 1 | 0 | 2 | done |\n"
+        "| gemm-a | success | 1 | 0 | 2 | 0,1 | done |\n"
+        "| norm-b | success | 1 | 0 | 1 | 2 | done |\n"
         "\n"
         "## Rerun\n"
         "\n"
@@ -128,9 +128,9 @@ def test_rerun_of_some_groups_keeps_earlier_finished_results(tmp_path):
 
     assert done.returncode == 0, done.stderr
     assert outputs == {"issue": "7", "deliver": "false", "complete": "true", "status": "stopped"}
-    assert "| gemm-a | 1 | success | 2 | 0 | 0 | done |\n" in report
-    assert "| norm-b | 1 | stopped | 1 | 0 | 1 | stopped on purpose, not retried |\n" in report
-    assert "| moe-c | 8 | success | 1 | 1 | 0,1,2,3,4,5,6,7 | done |\n" in report
+    assert "| gemm-a | success | 2 | 0 | 1 | 0 | done |\n" in report
+    assert "| norm-b | stopped | 1 | 0 | 1 | 1 | stopped on purpose, not retried |\n" in report
+    assert "| moe-c | success | 1 | 1 | 8 | 0,1,2,3,4,5,6,7 | done |\n" in report
 
 
 def test_unfinished_targets_are_reported_with_how_to_resume(tmp_path):
@@ -149,10 +149,10 @@ def test_unfinished_targets_are_reported_with_how_to_resume(tmp_path):
     assert done.returncode == 0, done.stderr
     assert outputs == {"issue": "", "deliver": "false", "complete": "false", "status": "failure"}
     assert "- Issue: none\n" in report
-    assert "| gemm-a | 1 | failure | 1 | 0 | 0 | failed, rerun with the command below |\n" in report
-    assert "| norm-b | 1 | interrupted | 1 | 0 | 1 | interrupted, rerun with the command below |\n" in report
+    assert "| gemm-a | failure | 1 | 0 | 1 | 0 | failed, rerun with the command below |\n" in report
+    assert "| norm-b | interrupted | 1 | 0 | 1 | 1 | interrupted, rerun with the command below |\n" in report
     assert (
-        "| moe-c | 1 | missing | - | 1 | 0 | no result uploaded, rerun with the command below |\n" in report
+        "| moe-c | missing | - | 1 | 1 | 0 | no result uploaded, rerun with the command below |\n" in report
     )
 
 
@@ -172,7 +172,7 @@ def test_a_plan_downloaded_alone_reports_every_target_missing(tmp_path):
     assert done.returncode == 0
     assert outputs["status"] == "missing"
     assert outputs["deliver"] == "false"
-    assert "| gemm-a | 2 | missing |" in report
+    assert "| gemm-a | missing |" in report
 
 
 def change_plan(artifacts, **changes):
@@ -192,16 +192,16 @@ def move(artifacts, source, destination):
 REJECTED = {
     "plan missing": lambda artifacts: move(artifacts, f"plan-{RUN_ID}-1", "elsewhere/plan"),
     "plan from another run": lambda artifacts: move(artifacts, f"plan-{RUN_ID}-1", "plan-999-1"),
-    "result from another run": lambda artifacts: move(artifacts, f"kernel-{RUN_ID}-1-1", "kernel-999-1-1"),
+    "result from another run": lambda artifacts: move(artifacts, f"result-{RUN_ID}-1-1", "result-999-1-1"),
     "unknown artifact": lambda artifacts: (artifacts / "notes").mkdir(),
     "artifact from a later attempt": lambda artifacts: move(
-        artifacts, f"kernel-{RUN_ID}-1-1", f"kernel-{RUN_ID}-3-1"
+        artifacts, f"result-{RUN_ID}-1-1", f"result-{RUN_ID}-3-1"
     ),
     "result replayed into a later attempt": lambda artifacts: move(
-        artifacts, f"kernel-{RUN_ID}-1-1", f"kernel-{RUN_ID}-2-1"
+        artifacts, f"result-{RUN_ID}-1-1", f"result-{RUN_ID}-2-1"
     ),
     "result in another group": lambda artifacts: move(
-        artifacts, f"kernel-{RUN_ID}-1-1/norm-b.json", f"kernel-{RUN_ID}-1-0/norm-b.json"
+        artifacts, f"result-{RUN_ID}-1-1/norm-b.json", f"result-{RUN_ID}-1-0/norm-b.json"
     ),
     "result for an unplanned target": lambda artifacts: write_result(artifacts, 1, target("extra", group=1)),
     "result from another run id": lambda artifacts: write_result(artifacts, 1, NORM, run_id="999"),
@@ -215,7 +215,7 @@ REJECTED = {
     "result named after another target": lambda artifacts: write_result(artifacts, 1, NORM, id="gemm-a"),
     "unknown outcome": lambda artifacts: write_result(artifacts, 1, NORM, outcome="passed"),
     "extra result field": lambda artifacts: write_result(artifacts, 1, NORM, note="trust me"),
-    "result that is not JSON": lambda artifacts: (artifacts / f"kernel-{RUN_ID}-1-1/norm-b.json").write_text(
+    "result that is not JSON": lambda artifacts: (artifacts / f"result-{RUN_ID}-1-1/norm-b.json").write_text(
         "{"
     ),
     "plan for another commit": lambda artifacts: change_plan(artifacts, head="b" * 40),

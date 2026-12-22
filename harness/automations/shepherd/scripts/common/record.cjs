@@ -1,9 +1,9 @@
 const fs = require('node:fs');
 
-// One comment per campaign run; a rerun updates it.
+// One comment per Worker run; a rerun updates it.
 module.exports = async ({github, context}) => {
   const {issues} = github.rest;
-  const marker = `<!-- aklr-kernel-campaign ${context.runId} -->`;
+  const marker = `<!-- aklr-shepherd-result ${context.runId} -->`;
   const body = `${marker}\n${fs.readFileSync('evidence/report.md', 'utf8')}`;
   const thread = {...context.repo, issue_number: Number(process.env.ISSUE)};
   const comments = await github.paginate(issues.listComments, {...thread, per_page: 100});

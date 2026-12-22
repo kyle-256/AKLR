@@ -13,11 +13,14 @@ on:
       request:
         description: The request, comment-<id> for a command comment (empty for a request of this run)
         type: string
+      scenario:
+        description: The scenario in scenarios.json the request names (empty when it names none)
+        type: string
       issue:
         description: Issue holding the request (empty to plan from targets alone)
         type: string
       targets:
-        description: 'Targets as a JSON array, e.g. [{"id":"gemm-a","ranks":1,"outcome":"success"}] (empty to read them from the issue)'
+        description: 'Targets as a JSON array whose fields the playbook defines (empty to read them from the issue)'
         type: string
   roles: [admin, maintainer, write]
   bots: ["github-actions[bot]"]
@@ -71,15 +74,15 @@ pre-steps:
     run: find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
 steps:
-  - name: Stop when the request already has a campaign
+  - name: Stop when the request was already delegated
     uses: actions/github-script@v9
     env:
       REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
     with:
       script: |
-        const {campaignsOf} = require('./harness/automations/shepherd/scripts/kernel-campaigns.cjs');
-        const [campaign] = await campaignsOf(process.env.REQUEST, {github, context});
-        if (campaign) core.setFailed(`Request ${process.env.REQUEST} already has campaign ${campaign.html_url}`);
+        const {delegationsOf} = require('./harness/automations/shepherd/scripts/common/delegations.cjs');
+        const [earlier] = await delegationsOf(process.env.REQUEST, {github, context});
+        if (earlier) core.setFailed(`Request ${process.env.REQUEST} was already delegated to ${earlier.run.html_url}`);
 
 tools:
   github:
@@ -111,9 +114,7 @@ safe-outputs:
       run: |
         jq -e --arg issue "$TRUSTED_ISSUE" --arg request "$TRUSTED_REQUEST" --arg given "$GIVEN_TARGETS" '
           [.items[] | select(.type == "dispatch_workflow")] | length <= 1 and all(.[];
-            .workflow_name == "kernel-campaign"
-            and .ref == null
-            and (.inputs | keys) == ["deliver", "issue", "request", "targets"]
+            .ref == null
             and .inputs.deliver == "false"
             and .inputs.issue == $issue
             and .inputs.request == $request
@@ -135,14 +136,21 @@ You are the main Orchestrator of AKLR's dynamic requests. You own the whole requ
 they are grouped and delegated, and whether it is ready to dispatch, needs clarification or must stop.
 Workers choose their methods within a delegation. You do not run, validate or deliver their work.
 
-Follow the playbook of the request's scenario. The only one so far is "Optimize and deliver kernels",
-which delegates to `kernel-campaign`. A request for another scenario is not dispatched: say so with
-`add_comment` on its issue, or with `noop` when it has none.
+Follow the playbook of the request's scenario:
+
+| Scenario | Playbook | Worker workflow |
+| --- | --- | --- |
+| `kernel` | Optimize and deliver kernels | `kernel-campaign` |
+
+When the scenario below is empty, take it from the request. If the request fits none of these or more than one, do
+not dispatch: say what is unclear and list these scenarios with `add_comment` on its issue, or with `noop` when
+it has none.
 
 ## The request
 
 - Repository: `${{ github.repository }}`
 - Planning run: `${{ github.run_id }}`
+- Scenario: `${{ inputs.scenario }}` (empty means the request did not name one)
 - Issue: `${{ inputs.issue }}` (empty means no issue)
 - Request: `${{ inputs.request }}` (empty means `run-${{ github.run_id }}`; `comment-<id>` names the comment that holds it)
 - Targets given at dispatch: `${{ inputs.targets }}` (empty means read them from the issue)
