@@ -38,7 +38,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 | 计划、结果和报告的保存 | Actions Artifact |
 | 目标、结果、报告、进度展示 | `scripts/common/` |
 
-- **标题格式**：`<名称> #<issue 或 0> (<请求>)`。`worker_runs.py` 据此识别 Run 属于哪个帖子和请求。
+- **标题格式**：`<名称> #<issue 或 0> (<请求>)`。`worker_run_history.py` 据此识别 Run 属于哪个帖子和请求。
 - **请求标识**：`comment-<id>` 或 `run-<id>`，说明请求写在哪里。派发前由程序核对，Agent 不能改写。
 - **执行成功不等于业务达标。** `outcome` 表示执行状态，`goal_met` 表示是否达标，由场景判断。指标、证据、停止原因写入 `details`。
 - **续派**：以事件驱动。Worker Run 结束时触发 `shepherd-events.yml`，有目标未达标就唤醒一次 Shepherd。每次 Run 结束都会
@@ -57,14 +57,14 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
   python3 harness/automations/shepherd/scripts/common/progress_reporter.py checkpoint <target> <恢复点>
   python3 harness/automations/shepherd/scripts/common/progress_reporter.py last-checkpoint <target>
   ```
-- **Artifact**：`plan`、`results`、`report` 每个 Run 各一份，重试时覆盖。`snapshot-<group>-<attempt>-<version>` 是运行中保存的结果、恢复点和进度，只增不改，读取时取每组最新的一份。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。
+- **Artifact**：`plan`、`report` 每个 Run 各一份，重试时覆盖。`checkpoints-<attempt>` 由 `finish` 汇总，供后续 Run 恢复。`snapshot-<group>-<attempt>-<version>` 是运行中保存的结果、恢复点和进度，只增不改，读取时取每组最新的一份。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。
 
 ## 3. 接入新场景
 
 1. **写 Playbook**：说明适用范围、`targets` 字段、缺少条件时如何澄清、停止条件和交付条件。
 2. **声明场景** `scripts/<场景>/`：继承 `Target` 增加字段和检查，继承 `Scenario` 提供标题、工作流名、分组和报告列。
 3. **写 Worker 脚本**：用 `assigned_targets()` 读取目标，用 `is_finished()` 跳过已完成的，每个目标结束后立即 `save_result()`。
-4. **写 Worker 工作流**：参照 `workflows/kernel-campaign.yml`，包含 `plan`、`worker`、`finish` 三个 Job，名称不能改，恢复已暂停的 Run 时会单独重跑 `finish`。
+4. **写 Worker 工作流**：参照 `workflows/kernel-campaign.yml`，包含 `plan`、`worker`、`finish` 三个 Job，不能改名，也不能设置 `name`，恢复已暂停的 Run 时会单独重跑 `finish`。
 5. **接入 Shepherd**：在 `shepherd.md` 的 `dispatch-workflow.workflows` 和路由表、`shepherd-events.yml` 的 `workflow_run.workflows` 中各加一项。
 6. **检查**：运行 `compile_workflows.sh` 和下列测试。`test_scenarios.py` 会指出漏掉的步骤。
 

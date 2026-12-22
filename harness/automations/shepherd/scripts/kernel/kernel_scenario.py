@@ -51,7 +51,8 @@ class KernelScenario(Scenario):
         return groups
 
     def report_columns(self, target, result):
-        return {"Ranks": target.ranks}
+        devices = result.details.get("devices", []) if result else []
+        return {"Ranks": target.ranks, "Devices": ",".join(map(str, devices)) or "-"}
 
 
 if __name__ == "__main__":

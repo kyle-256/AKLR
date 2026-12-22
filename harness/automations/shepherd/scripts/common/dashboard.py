@@ -7,15 +7,14 @@ notification does no harm.
 import argparse
 import json
 import os
-import subprocess
 import tempfile
 from pathlib import Path
 
 from common.github_repository import GitHubRepository
-from common.report import as_code, table_lines
+from common.markdown import as_code, table_lines
 from common.run_controls import BOT, RunControls
-from common.snapshots import Snapshots
-from common.worker_runs import WorkerRunHistory
+from common.snapshots import DOWNLOAD_ERRORS, Snapshots
+from common.worker_run_history import WorkerRunHistory
 
 MARKER = "<!-- aklr-shepherd-dashboard -->"
 MAX_RUNS = 10
@@ -79,8 +78,8 @@ class Dashboard:
     def _progress(self, run):
         """What each target last reported, by target."""
         targets = {}
-        for name in self.snapshots.newest_names(run.id):
-            for event in self._read_events(run, name):
+        for snapshot in self.snapshots.newest(run.id):
+            for event in self._read_events(run, snapshot):
                 targets.setdefault(event["target"], {}).update(event)
         return targets
 
@@ -88,10 +87,10 @@ class Dashboard:
         """The snapshot's progress events. A missing or damaged part hides only itself."""
         with tempfile.TemporaryDirectory() as directory:
             try:
-                self.snapshots.download(run.id, snapshot, directory)
-                lines = Path(directory, "progress.jsonl").read_text().splitlines()
-            except (subprocess.CalledProcessError, OSError) as error:
-                print(f"::warning::{snapshot} of run {run.id} cannot be read: {error}")
+                self.repository.download_artifact(snapshot, directory)
+                lines = Path(directory, "progress.jsonl").read_text(errors="replace").splitlines()
+            except DOWNLOAD_ERRORS as error:
+                print(f"::warning::{snapshot['name']} of run {run.id} cannot be read: {error}")
                 return []
         events = [parse_event(line) for line in lines]
         return [event for event in events if event]

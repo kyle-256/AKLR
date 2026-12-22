@@ -8,9 +8,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
-from common.delegation import DelegationPolicy
+from common.delegation_policy import DelegationPolicy
 from common.run_controls import BOT, RunControls
-from common.worker_runs import RefusedError, WorkerRunHistory
+from common.worker_run_history import RefusedError, WorkerRunHistory
 
 
 class Repository:
@@ -35,12 +35,13 @@ class Repository:
             ]
         if key == "jobs":
             return [{"id": 1, "name": "plan"}, {"id": 2, "name": "finish"}]
-        if path.startswith("actions/runs/"):
-            return [{"name": name} for name in self.artifacts[int(path.split("/")[2])]]
         if path.endswith("/reactions"):
             applied = next(c["applied"] for c in self.comments if c["id"] == int(path.split("/")[2]))
             return [{"user": {"login": BOT if applied else "ann"}, "content": "+1"}]
         return self.comments
+
+    def list_artifacts(self, run_id):
+        return [{"name": name} for name in self.artifacts[run_id]]
 
     def send(self, method, path, body):
         self.sent.append((path, body))
@@ -148,6 +149,16 @@ def test_an_attempt_wakes_shepherd_once():
     policy(repository).check_wake("10", 30)
     with pytest.raises(RefusedError, match="already woken"):
         policy(repository).check_wake("10", 31)
+
+
+def test_a_resumed_run_that_only_reported_again_wakes_shepherd_again():
+    second_attempt = {**run(10), "run_attempt": 2}
+    repository = Repository(second_attempt, woken(30, "10-1"))
+    repository.artifacts[10] = ["goals-open-1", "goals-open-2"]
+    repository.say(1, "/shepherd pause 10")
+    repository.say(2, "/shepherd resume 10")
+    policy(repository).wake_shepherd()
+    assert [body["inputs"]["resume_attempt"] for _, body in repository.sent] == ["2"]
 
 
 RUNNING = {"status": "in_progress"}

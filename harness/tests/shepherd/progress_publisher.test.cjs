@@ -92,6 +92,32 @@ test('a rerun continues from the newest snapshot of its group', async t => {
   await assert.rejects(run(t, 'true', {attempt: 2, sdk: null}), /cannot be restored/);
 });
 
+test('an interrupted restore leaves no results that would replace the complete ones', async t => {
+  let results;
+  const sdk = {
+    listArtifacts: async () => ({artifacts: [{name: 'snapshot-0-1-final', id: 1}]}),
+    downloadArtifact: async (id, options) => {
+      results = path.resolve('results');
+      fs.mkdirSync(options.path, {recursive: true});
+      fs.writeFileSync(path.join(options.path, 'a.json'), 'partial');
+      throw new Error('connection lost');
+    },
+  };
+  await assert.rejects(run(t, 'true', {attempt: 2, sdk}), /connection lost/);
+  assert.ok(!fs.existsSync(results));
+});
+
+test('a failed publication is tried again while the script runs', async t => {
+  let failures = 1;
+  const saved = [];
+  const sdk = {uploadArtifact: async name => {
+    if (failures-- > 0) throw new Error('offline');
+    saved.push([name, fs.existsSync('done')]);
+  }};
+  await run(t, `${report('one')}; sleep 0.5; touch done`, {sdk});
+  assert.deepEqual(saved, [['snapshot-0-1-2', false]]);
+});
+
 test('nothing is announced without an issue or before the progress is saved', async t => {
   assert.deepEqual((await run(t, report('one'), {issue: ''})).calls, ['snapshot-0-1-1']);
   const offline = {uploadArtifact: async () => { throw new Error('offline'); }};

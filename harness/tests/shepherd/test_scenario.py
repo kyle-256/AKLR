@@ -92,12 +92,13 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
         in text
     )
     assert "| two | interrupted | - | `round-3` |\n" in text
-    assert "with `/shepherd retry 456`" in text
+    assert "again with `/shepherd retry 456`, or `/shepherd resume 456` after a pause." in text
     assert 'gh workflow run example-worker.yml -f issue=7 -f targets=\'[{"id":"one","model":"m"}' in text
 
     worker.save_result(Result(target=two, outcome=Outcome.SUCCESS, goal_met=False))
     achieved, text = report(job)
     assert (achieved, "| two | unmet | - | `round-3` |\n" in text) == (False, True)
+    assert "/shepherd retry" not in text
     worker.save_result(Result(target=two, outcome=Outcome.SUCCESS, goal_met=True))
     assert report(job)[0]
 
@@ -107,6 +108,17 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
         ("two", "interrupted"),
         ("two", "unmet"),
     ]
+
+
+def test_a_plan_whose_targets_cannot_be_grouped_is_refused(job, monkeypatch):
+    def group_targets(self, targets):
+        raise ValueError("no node fits")
+
+    monkeypatch.setattr(ExampleScenario, "group_targets", group_targets)
+    with pytest.raises(SystemExit, match="no node fits"):
+        dispatch(monkeypatch, [{"id": "one", "model": "m"}])
+    assert not (job / "output").exists()
+    assert "`no node fits`" in report(job)[1]
 
 
 def test_a_result_saved_for_another_plan_does_not_count(job, monkeypatch):

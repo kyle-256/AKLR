@@ -1,11 +1,11 @@
 """How a target ended."""
 
 import json
-import os
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from common.progress_reporter import replace_file
 from common.target import Target
 
 RESULTS_DIRECTORY = Path("results")
@@ -59,12 +59,7 @@ class Result:
         return cls(**{**data, "target": target, "outcome": Outcome(data["outcome"])})
 
     def save(self):
-        path = self._path(self.target)
-        path.parent.mkdir(exist_ok=True)
-        # Replaced in one step, because a snapshot may be taken at any time.
-        unfinished = path.with_suffix(".tmp")
-        unfinished.write_text(json.dumps(asdict(self), indent=2) + "\n")
-        os.replace(unfinished, path)
+        replace_file(self._path(self.target), json.dumps(asdict(self), indent=2) + "\n")
 
     @staticmethod
     def _path(target):

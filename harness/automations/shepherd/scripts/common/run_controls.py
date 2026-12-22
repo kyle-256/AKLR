@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from common.github_repository import GitHubRepository
-from common.worker_runs import RefusedError, WorkerRunHistory
+from common.worker_run_history import RefusedError, WorkerRunHistory
 
 BOT = "github-actions[bot]"
 COMMAND = re.compile(r"/shepherd (?P<action>pause|resume|cancel|retry) (?P<run_id>[1-9]\d*)")
@@ -83,6 +83,7 @@ class RunControls:
     def _rerun_finish_job(self, run):
         """Report the open goals again, which wakes Shepherd, without running a target or taking a GPU."""
         jobs = self.repository.list(f"actions/runs/{run.id}/jobs?filter=latest&per_page=100", "jobs")
+        # test_scenarios.py checks that every Worker workflow has this job.
         finish = next(job for job in jobs if job["name"] == "finish")
         self.repository.send("POST", f"actions/jobs/{finish['id']}/rerun", {})
 

@@ -27,7 +27,10 @@ class Scenario:
     notice = ""
 
     def group_targets(self, targets):
-        """Split the targets into groups. A group shares one job; by default every target has its own."""
+        """Split the targets into groups. A group shares one job; by default every target has its own.
+
+        Raise ValueError to refuse the plan.
+        """
         return [[target] for target in targets]
 
     def report_columns(self, target, result):
@@ -66,13 +69,14 @@ class Scenario:
         plan = {**inputs, "workflow": self.worker_workflow, "head": os.environ["GITHUB_SHA"]}
         try:
             targets = self._parse_targets(inputs["targets"])
+            groups = self.group_targets(targets)
         except ValueError as error:
             write_json(PLAN_FILE, {**plan, "refused": str(error)})
             sys.exit(f"The plan was refused: {error}")
         write_json(PLAN_FILE, {**plan, "targets": [target.to_dict() for target in targets]})
         jobs = [
             {"group": index, "targets": [target.to_dict() for target in group]}
-            for index, group in enumerate(self.group_targets(targets))
+            for index, group in enumerate(groups)
         ]
         set_output("matrix", {"include": jobs})
 

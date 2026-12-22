@@ -41,8 +41,8 @@ def target(target_id, ranks=1, outcome="success"):
     return {"id": target_id, "ranks": ranks, "outcome": outcome}
 
 
-def result(planned, outcome, goal_met=None):
-    return {"target": planned, "outcome": outcome, "goal_met": goal_met, "details": {}}
+def result(planned, outcome, devices, goal_met=None):
+    return {"target": planned, "outcome": outcome, "goal_met": goal_met, "details": {"devices": devices}}
 
 
 def run_env(monkeypatch, tmp_path, group_targets, expected_concurrent):
@@ -121,10 +121,10 @@ def test_run_starts_every_target_at_once_on_its_devices_and_fails_after_all_fini
     }
     gemm_a, gemm_b, moe, norm = group_targets
     assert read_results(tmp_path) == {
-        "gemm-a.json": result(gemm_a, "success", goal_met=True),
-        "gemm-b.json": result(gemm_b, "failure"),
-        "moe.json": result(moe, "interrupted"),
-        "norm.json": result(norm, "stopped"),
+        "gemm-a.json": result(gemm_a, "success", [0, 1], goal_met=True),
+        "gemm-b.json": result(gemm_b, "failure", [2]),
+        "moe.json": result(moe, "interrupted", [3]),
+        "norm.json": result(norm, "stopped", [4]),
     }
 
 
@@ -146,7 +146,7 @@ def test_run_records_a_finished_target_that_missed_its_goal(monkeypatch, tmp_pat
 
     assert kernel_worker.main(["run"]) == 0
 
-    assert read_results(tmp_path)["gemm.json"] == result(group_targets[0], "success", goal_met=False)
+    assert read_results(tmp_path)["gemm.json"] == result(group_targets[0], "success", [0], goal_met=False)
 
 
 def test_run_selects_target_devices_among_the_eight_the_runner_exposes_through_rocr(monkeypatch, tmp_path):
@@ -249,10 +249,10 @@ def test_a_rerun_skips_finished_targets_and_keeps_their_results(monkeypatch, tmp
     started = run_env(monkeypatch, tmp_path, group_targets, expected_concurrent=3)
     gemm_a, gemm_b, moe, norm, rope = group_targets
     restored = {
-        "gemm-a.json": result(gemm_a, "success", goal_met=True),
-        "gemm-b.json": result(gemm_b, "failure"),
-        "norm.json": result(norm, "stopped"),
-        "rope.json": result({**rope, "ranks": 2}, "success", goal_met=True),
+        "gemm-a.json": result(gemm_a, "success", [0, 1], goal_met=True),
+        "gemm-b.json": result(gemm_b, "failure", [2]),
+        "norm.json": result(norm, "stopped", [4]),
+        "rope.json": result({**rope, "ranks": 2}, "success", [5, 6], goal_met=True),
     }
     (tmp_path / "results").mkdir()
     for name, saved in restored.items():
@@ -263,6 +263,7 @@ def test_a_rerun_skips_finished_targets_and_keeps_their_results(monkeypatch, tmp
     assert sorted(path.name for path in started.iterdir()) == ["gemm-b", "moe", "rope"]
     assert read_results(tmp_path) == {
         **restored,
-        "moe.json": result(moe, "interrupted"),
-        "rope.json": result(rope, "success", goal_met=True),
+        "gemm-b.json": result(gemm_b, "failure", [0]),
+        "moe.json": result(moe, "interrupted", [1]),
+        "rope.json": result(rope, "success", [2], goal_met=True),
     }

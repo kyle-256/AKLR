@@ -3,6 +3,7 @@
 import re
 import subprocess
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,7 +37,7 @@ class WorkerRun:
     conclusion: str | None
     dispatched_by_shepherd: bool
     created_at: datetime
-    # A rerun changes only this time.
+    # When the latest attempt started.
     started_at: datetime
 
     @property
@@ -48,14 +49,29 @@ class WorkerRun:
         return self.created_at + RERUN_PERIOD
 
 
+@dataclass(frozen=True)
+class RequestRun:
+    """A run as GitHub describes it, with what its title says about the request."""
+
+    run: dict
+    issue: int
+    request: str
+    # The Worker attempt that Shepherd was woken for, or None.
+    resumes: str | None
+
+
 class WorkerRunHistory:
     """The recent Worker runs on main, oldest first, as they were when this object was created."""
 
     def __init__(self, repository):
         self.repository = repository
-        found = [entry for name in worker_workflows() for entry in dispatched_runs(repository, name)]
-        self.runs = sorted((self._worker_run(title, run) for title, run in found), key=lambda run: run.id)
-        self._artifact_names = {}
+        runs = [
+            self._worker_run(entry)
+            for workflow in worker_workflows()
+            for entry in list_request_runs(repository, workflow)
+        ]
+        self.runs = sorted(runs, key=lambda run: run.id)
+        self._artifacts_of_runs = {}
 
     def find(self, run_id):
         for run in self.runs:
@@ -67,37 +83,48 @@ class WorkerRunHistory:
         """The runs that serve the request, without those that were refused before they started."""
         return [run for run in self.runs if run.request == request and not self.was_refused(run)]
 
+    def runs_before(self, run_id, request, issue):
+        """The runs before `run_id` on the same issue, or of the same request when it has none."""
+        return [
+            run
+            for run in self.runs
+            if run.id < run_id and (run.issue == issue if issue else run.request == request)
+        ]
+
     def met_goals(self, run):
         # actions/finish leaves the artifact when an attempt succeeded with a goal open.
-        has_open_goals = f"goals-open-{run.attempt}" in self.artifact_names(run)
+        has_open_goals = f"goals-open-{run.attempt}" in self._artifacts(run)
         return run.conclusion == "success" and not has_open_goals
 
     def was_refused(self, run):
         """Whether actions/plan refused every attempt of the run."""
-        refusals = [name for name in self.artifact_names(run) if name.startswith("refused-")]
+        refusals = [name for name in self._artifacts(run) if name.startswith("refused-")]
         return run.is_finished and len(refusals) == run.attempt
 
     def refusal_reason(self, run):
+        artifact = self._artifacts(run)[f"refused-{run.attempt}"]
         with tempfile.TemporaryDirectory() as directory:
             try:
-                self.repository.download_artifact(run.id, f"refused-{run.attempt}", directory)
+                self.repository.download_artifact(artifact, directory)
                 return Path(directory, "refused.txt").read_text()
-            except (subprocess.CalledProcessError, OSError):
+            except (subprocess.CalledProcessError, OSError, zipfile.BadZipFile):
                 return "see the run's summary"
 
-    def artifact_names(self, run):
-        if run.id not in self._artifact_names:
-            artifacts = self.repository.list(f"actions/runs/{run.id}/artifacts?per_page=100", "artifacts")
-            self._artifact_names[run.id] = {artifact["name"] for artifact in artifacts}
-        return self._artifact_names[run.id]
+    def _artifacts(self, run):
+        """The run's artifacts by name."""
+        if run.id not in self._artifacts_of_runs:
+            artifacts = self.repository.list_artifacts(run.id)
+            self._artifacts_of_runs[run.id] = {artifact["name"]: artifact for artifact in artifacts}
+        return self._artifacts_of_runs[run.id]
 
     @staticmethod
-    def _worker_run(title, run):
+    def _worker_run(entry):
+        run = entry.run
         return WorkerRun(
             id=run["id"],
             attempt=run["run_attempt"],
-            issue=int(title["issue"]),
-            request=title["request"],
+            issue=entry.issue,
+            request=entry.request,
             is_finished=run["status"] == "completed",
             conclusion=run["conclusion"],
             dispatched_by_shepherd=run["actor"]["type"] == "Bot",
@@ -112,13 +139,17 @@ def worker_workflows():
     return [f"{name.strip()}.yml" for name in names.split(",")]
 
 
-def dispatched_runs(repository, workflow):
-    """The workflow's recent runs on main that serve a request, each with its parsed title."""
+def list_request_runs(repository, workflow):
+    """The workflow's recent runs on main whose title names a request."""
     since = (datetime.now(timezone.utc) - HISTORY_PERIOD).strftime("%Y-%m-%d")
     query = f"event=workflow_dispatch&branch=main&per_page=100&created=%3E%3D{since}"
-    runs = repository.list(f"actions/workflows/{workflow}/runs?{query}", "workflow_runs")
-    titled = [(RUN_TITLE.fullmatch(run["display_title"]), run) for run in runs]
-    return [(title, run) for title, run in titled if title]
+    request_runs = []
+    for run in repository.list(f"actions/workflows/{workflow}/runs?{query}", "workflow_runs"):
+        title = RUN_TITLE.fullmatch(run["display_title"])
+        if title:
+            issue = int(title["issue"])
+            request_runs.append(RequestRun(run, issue, title["request"], title["resumes"]))
+    return request_runs
 
 
 def parse_time(text):

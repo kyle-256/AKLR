@@ -40,17 +40,17 @@ def check_device_variables():
 
 
 def start_targets(targets):
-    """Start every target on the node's next free devices. Returns each process with its target."""
+    """Start every target on the node's next free devices. Returns each process with its target and devices."""
     processes = {}
     next_device = 0
     for target in targets:
-        devices = range(next_device, next_device + target.ranks)
+        devices = list(range(next_device, next_device + target.ranks))
         next_device += target.ranks
         process = subprocess.Popen(
             [*TARGET_COMMAND, json.dumps(target.to_dict())],
             env=dict(os.environ, HIP_VISIBLE_DEVICES=",".join(map(str, devices))),
         )
-        processes[process] = target
+        processes[process] = target, devices
     return processes
 
 
@@ -68,11 +68,12 @@ def run():
     outcomes = []
     # Each result is saved as soon as its target ends, whatever the others still do.
     with ThreadPoolExecutor(NODE_DEVICES) as pool:
-        waiting = {pool.submit(process.wait): target for process, target in processes.items()}
+        waiting = {pool.submit(process.wait): started for process, started in processes.items()}
         for ended in as_completed(waiting):
-            target = waiting[ended]
+            target, devices = waiting[ended]
             outcome, goal_met = EXIT_RESULTS.get(ended.result(), (Outcome.FAILURE, None))
-            scenario.save_result(Result(target=target, outcome=outcome, goal_met=goal_met))
+            details = {"devices": devices}
+            scenario.save_result(Result(target=target, outcome=outcome, goal_met=goal_met, details=details))
             print(f"{target.id}: {outcome.value}", flush=True)
             outcomes.append(outcome)
     return 0 if all(outcome.is_final for outcome in outcomes) else 1
@@ -94,7 +95,7 @@ def probe_devices(ranks):
             raise RuntimeError(f"GPU {index} summed 64 ones to {total}")
 
 
-def worker_exit_code(outcome, attempt):
+def simulated_exit_code(outcome, attempt):
     if outcome == "success" or (outcome == "interrupted" and attempt >= 2):
         return 0
     return {
@@ -115,7 +116,7 @@ def run_target(raw_target):
         print(f"{target.id}: device probe failed: {error}", flush=True)
         return 1
     progress.stage(target.id, "GPUs ready")
-    return worker_exit_code(target.outcome, int(os.environ["GITHUB_RUN_ATTEMPT"]))
+    return simulated_exit_code(target.outcome, int(os.environ["GITHUB_RUN_ATTEMPT"]))
 
 
 def main(argv=None):

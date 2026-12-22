@@ -14,15 +14,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-def directory_from(variable):
+def replace_file(path, text):
+    """Write the file in one step, because a snapshot may be taken at any time."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    unfinished = path.with_suffix(".tmp")
+    unfinished.write_text(text)
+    os.replace(unfinished, path)
+
+
+def directory_from_environment(variable):
     path = os.environ.get(variable)
     return Path(path) if path else None
 
 
 class ProgressReporter:
     def __init__(self):
-        self.results = directory_from("SHEPHERD_RESULTS")
-        self.earlier_checkpoints = directory_from("SHEPHERD_EARLIER_CHECKPOINTS")
+        self.results = directory_from_environment("SHEPHERD_RESULTS")
+        self.earlier_checkpoints = directory_from_environment("SHEPHERD_EARLIER_CHECKPOINTS")
 
     def stage(self, target_id, name):
         """The target entered a stage, named by a short phrase such as `benchmarking`."""
@@ -31,9 +39,7 @@ class ProgressReporter:
     def checkpoint(self, target_id, reference):
         """The target can be resumed from `reference`: an artifact, a branch or a commit."""
         if self.results:
-            path = self.results / "checkpoints" / target_id
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(reference)
+            replace_file(self.results / "checkpoints" / target_id, reference)
         self._report(target_id, checkpoint=reference)
 
     def last_checkpoint(self, target_id):

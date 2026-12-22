@@ -14,7 +14,7 @@ from pathlib import Path
 
 from common.github_repository import GitHubRepository
 from common.run_controls import RunControls
-from common.worker_runs import RefusedError, WorkerRunHistory, dispatched_runs
+from common.worker_run_history import RefusedError, WorkerRunHistory, list_request_runs
 
 SHEPHERD_WORKFLOW = "shepherd.lock.yml"
 MAX_CONTINUATIONS = 3
@@ -28,9 +28,9 @@ class DelegationPolicy:
         self.controls = controls
         # The Shepherd runs that were woken for each Worker attempt.
         self.wakes = defaultdict(list)
-        for title, run in dispatched_runs(repository, SHEPHERD_WORKFLOW):
-            if title["resumes"]:
-                self.wakes[title["resumes"]].append(run["id"])
+        for entry in list_request_runs(repository, SHEPHERD_WORKFLOW):
+            if entry.resumes:
+                self.wakes[entry.resumes].append(entry.run["id"])
 
     def admit(self, request, issue, continues, run_id):
         """Check that the run `run_id` may delegate the request. `continues` is the run it continues, or empty.
@@ -117,7 +117,7 @@ class DelegationPolicy:
         self.repository.send("POST", path, {"ref": "main", "inputs": inputs})
 
 
-def admit(policy, arguments):
+def run_admission(policy, arguments):
     """Print how many delegations are left, or save the reason of a refusal in refused.txt."""
     run_id = int(os.environ["GITHUB_RUN_ID"])
     try:
@@ -154,7 +154,7 @@ def main():
     history = WorkerRunHistory(repository)
     policy = DelegationPolicy(repository, history, RunControls(repository, history))
     if arguments.command == "admit":
-        admit(policy, arguments)
+        run_admission(policy, arguments)
     else:
         sys.exit("\n".join(policy.wake_shepherd()) or None)
 

@@ -1,8 +1,8 @@
 name: Shepherd run
 description: >-
   Run a Worker's script on its group of targets: restore what earlier attempts finished, publish results/ as the script
-  reports progress and save it at the end. The script inherits the job's environment without this action's credentials. Needs a
-  checkout and, to have the dashboard redrawn, actions write.
+  reports progress and save it at the end. The script inherits the job's environment without this action's credentials.
+  Needs a checkout and, to have the dashboard redrawn, actions write.
 inputs:
   run:
     description: The shell command
@@ -29,6 +29,7 @@ runs:
       with:
         node-version: '24'
         package-manager-cache: false
+    # Without it a first attempt still runs, unpublished. A rerun fails, because it could not restore what is finished.
     - shell: bash
       continue-on-error: true
       run: npm install --no-audit --no-fund --ignore-scripts --prefix "$RUNNER_TEMP/shepherd-progress" @actions/artifact@6.3.1

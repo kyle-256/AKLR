@@ -1,6 +1,7 @@
 """What people see and what later runs read of a Worker's snapshots, on a repository kept in memory."""
 
 import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,8 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shephe
 
 from common.dashboard import MARKER, Dashboard
 from common.run_controls import BOT, RunControls
-from common.snapshots import Snapshots, collect_checkpoints, earlier_runs
-from common.worker_runs import WorkerRunHistory
+from common.snapshots import Snapshots
+from common.worker_run_history import WorkerRunHistory
 
 
 class Repository:
@@ -42,9 +43,6 @@ class Repository:
     def list(self, path, key=None):
         if key == "workflow_runs":
             return [] if "shepherd.lock.yml" in path else self.runs
-        if key == "artifacts":
-            names = self.artifacts[int(path.split("/")[2])]
-            return [{"name": name, "expired": files is None} for name, files in names.items()]
         if path.endswith("/reactions"):
             return [{"user": {"login": BOT}, "content": "+1"}]
         return self.comments
@@ -56,8 +54,17 @@ class Repository:
             assert path == "issues/comments/2"
             self.comments[1].update(body)
 
-    def download_artifact(self, run_id, name, directory):
-        for file, text in self.artifacts[run_id][name].items():
+    def list_artifacts(self, run_id):
+        """An artifact without files is expired."""
+        return [
+            {"name": name, "expired": files is None, "files": files}
+            for name, files in self.artifacts[int(run_id)].items()
+        ]
+
+    def download_artifact(self, artifact, directory):
+        if artifact["files"] == "unreadable":
+            raise subprocess.CalledProcessError(1, "gh")
+        for file, text in artifact["files"].items():
             path = Path(directory, file)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
@@ -135,6 +142,12 @@ def test_a_paused_run_is_shown_as_paused_however_it_ended(conclusion):
     assert "attempt 1: paused, can be resumed until 2026-12-31" in repository.draw()
 
 
+def read_files(directory):
+    return {
+        str(path.relative_to(directory)): path.read_text() for path in directory.rglob("*") if path.is_file()
+    }
+
+
 def test_a_new_request_finds_the_newest_checkpoints_of_its_thread(tmp_path):
     repository = Repository()
     first = {
@@ -142,18 +155,33 @@ def test_a_new_request_finds_the_newest_checkpoints_of_its_thread(tmp_path):
         "snapshot-1-1-1": {"checkpoints/b": "b-7", "b.json": "{}"},
     }
     repository.add_run(7, conclusion="failure", artifacts=first)
-    repository.add_run(8, conclusion="failure", artifacts={"snapshot-0-1-final": {"checkpoints/a": "a-8"}})
-    repository.add_run(9, conclusion="failure")
+    # One unreadable snapshot does not hide the others.
+    second = {"snapshot-0-1-1": "unreadable", "snapshot-1-1-final": {"checkpoints/b": "b-8"}}
+    repository.add_run(8, conclusion="failure", artifacts=second)
+    # The snapshots of a run that finish merged are not downloaded.
+    merged = {"checkpoints-1": {"c": "c-9"}, "snapshot-0-1-1": {"checkpoints/c": "unused"}}
+    repository.add_run(9, conclusion="failure", artifacts=merged)
     repository.add_run(10, issue=43, artifacts={"snapshot-0-1-1": {"checkpoints/a": "other"}})
-    runs = earlier_runs(WorkerRunHistory(repository), "comment-11", 42, 11)
+    runs = WorkerRunHistory(repository).runs_before(11, "comment-11", 42)
     assert [run.id for run in runs] == [7, 8, 9]
-    collect_checkpoints(Snapshots(repository), runs, tmp_path / "checkpoints")
-    found = {path.name: path.read_text() for path in (tmp_path / "checkpoints").iterdir()}
-    assert found == {"a": "a-8", "b": "b-7"}
+    Snapshots(repository).collect_checkpoints(runs, tmp_path / "checkpoints")
+    assert read_files(tmp_path / "checkpoints") == {"a": "a-7", "b": "b-8", "c": "c-9"}
 
 
 def test_a_request_without_an_issue_uses_only_its_own_runs():
     repository = Repository()
     repository.add_run(7, issue=0)
     repository.add_run(8, issue=0)
-    assert [run.id for run in earlier_runs(WorkerRunHistory(repository), "comment-8", 0, 11)] == [8]
+    assert [run.id for run in WorkerRunHistory(repository).runs_before(11, "comment-8", 0)] == [8]
+
+
+def test_the_results_of_a_run_come_from_the_newest_snapshot_of_every_group(tmp_path):
+    repository = Repository()
+    artifacts = {
+        "snapshot-0-1-final": {"a.json": "old"},
+        "snapshot-0-2-1": {"a.json": "new", **progress("a", stage="x")},
+        "snapshot-1-1-final": {"b.json": "b", "checkpoints/b": "round-1"},
+    }
+    repository.add_run(7, attempt=2, artifacts=artifacts)
+    Snapshots(repository).restore_results("7", tmp_path / "results")
+    assert read_files(tmp_path / "results") == {"a.json": "new", "b.json": "b", "checkpoints/b": "round-1"}

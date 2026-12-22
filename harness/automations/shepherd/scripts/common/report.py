@@ -3,25 +3,9 @@
 import json
 import os
 
+from common.markdown import as_code, table_lines
 from common.progress_reporter import ProgressReporter
 from common.result import Result
-
-MAX_CODE_LENGTH = 300
-
-
-def as_code(text):
-    """Text of an agent or a script as one line of code, in which no mention, link or markup takes effect."""
-    if not text:
-        return "-"
-    line = " ".join(str(text).split()).replace("`", "'").replace("|", "/")
-    return f"`{line[:MAX_CODE_LENGTH]}`"
-
-
-def table_lines(rows):
-    """A Markdown table of rows that have the same headings."""
-    headings = list(rows[0])
-    lines = [headings, ["---"] * len(headings), *(row.values() for row in rows)]
-    return [f"| {' | '.join(map(str, cells))} |" for cells in lines]
 
 
 class RunReport:
@@ -63,7 +47,7 @@ class RunReport:
             "",
             *table_lines([self._row(target) for target in self.targets]),
             "",
-            self._retry_hint(),
+            self._next_steps(),
         ]
 
     def _row(self, target):
@@ -75,12 +59,19 @@ class RunReport:
             "Resume from": as_code(ProgressReporter().last_checkpoint(target.id)),
         }
 
-    def _retry_hint(self):
+    def _next_steps(self):
         issue = self.plan.get("issue", "")
         targets = json.dumps([target.to_dict() for target in self.targets], separators=(",", ":"))
-        # On a thread only the command is named, because a rerun from outside ignores a pause.
-        retry = f"/shepherd retry {self.run_id}" if issue else f"gh run rerun {self.run_id} --failed"
-        return (
-            f"Retry interrupted and failed targets with `{retry}`, or start over with "
-            f"`gh workflow run {self.scenario.worker_workflow}.yml -f issue={issue} -f targets='{targets}'`."
+        start_over = (
+            f"Start over with `gh workflow run {self.scenario.worker_workflow}.yml -f issue={issue} "
+            f"-f targets='{targets}'`."
         )
+        if all(result and result.outcome.is_final for result in self.results.values()):
+            return start_over
+        # On a thread only the commands are named, because a rerun from outside ignores a pause.
+        retry = (
+            f"`/shepherd retry {self.run_id}`, or `/shepherd resume {self.run_id}` after a pause"
+            if issue
+            else f"`gh run rerun {self.run_id} --failed`"
+        )
+        return f"Run the unfinished targets again with {retry}. {start_over}"

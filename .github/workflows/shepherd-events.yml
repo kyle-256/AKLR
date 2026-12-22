@@ -103,7 +103,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: harness/automations/shepherd
-      - run: python3 -m common.delegation wake
+      - run: python3 -m common.delegation_policy wake
 
   dashboard:
     if: github.event_name == 'workflow_run'

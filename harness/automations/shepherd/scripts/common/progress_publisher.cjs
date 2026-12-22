@@ -10,6 +10,8 @@ const DASHBOARD_WORKFLOW = 'shepherd-dashboard.yml';
 const MIN_INTERVAL_MS = 30_000;
 // GitHub allows 500 artifacts per job.
 const MAX_SNAPSHOTS = 400;
+// As long as a run can still be rerun and end: HISTORY_PERIOD in worker_run_history.py.
+const RETENTION_DAYS = 65;
 const TIMEOUT_EXIT_CODE = 124;
 
 class ProgressPublisher {
@@ -23,6 +25,7 @@ class ProgressPublisher {
     this.publishedSize = 0;
     this.lastStart = -Infinity;
     this.timer = null;
+    this.isRunning = false;
     this.queue = Promise.resolve();
   }
 
@@ -32,12 +35,14 @@ class ProgressPublisher {
     fs.mkdirSync(this.results, {recursive: true});
     fs.appendFileSync(this.log, '');
     this.publishedSize = fs.statSync(this.log).size;
+    this.isRunning = true;
     const watcher = fs.watch(this.log, () => this.#schedulePublication());
     try {
       const exit = await this.#execute(command);
       if (exit === TIMEOUT_EXIT_CODE) this.core.setFailed(`The Worker's script exceeded ${this.minutes} minutes`);
       else if (exit !== 0) this.core.setFailed(`The Worker's script ended with ${exit}`);
     } finally {
+      this.isRunning = false;
       watcher.close();
       clearTimeout(this.timer);
       await this.#publish();
@@ -51,7 +56,11 @@ class ProgressPublisher {
     const {artifacts} = await this.artifacts.listArtifacts();
     const newest = artifacts.filter(({name}) => name.startsWith(`snapshot-${this.group}-`))
       .sort((a, b) => a.name.localeCompare(b.name, 'en', {numeric: true})).at(-1);
-    if (newest) await this.artifacts.downloadArtifact(newest.id, {path: this.results});
+    if (!newest) return;
+    // Moved into place when it is complete: actions/run saves the results directory even when this fails.
+    const incomplete = `${this.results}.incomplete`;
+    await this.artifacts.downloadArtifact(newest.id, {path: incomplete});
+    fs.renameSync(incomplete, this.results);
   }
 
   // Resolves to the script's exit code or signal. The script has a time limit of its own, because GitHub reports a job
@@ -87,7 +96,10 @@ class ProgressPublisher {
   #publish() {
     this.lastStart = Date.now();
     this.queue = this.queue.then(() => this.#publishChange())
-      .catch(error => this.core.warning(`Progress was not published: ${error.message}`));
+      .catch(error => {
+        this.core.warning(`Progress was not published: ${error.message}`);
+        if (this.isRunning) this.#schedulePublication();
+      });
     return this.queue;
   }
 
@@ -100,15 +112,15 @@ class ProgressPublisher {
   }
 
   async #uploadSnapshot() {
-    // A copy, because the script keeps writing.
+    // A copy, because the script keeps writing. progress_reporter.py renames its .tmp files when they are complete.
     const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-snapshot-'));
     try {
-      fs.cpSync(this.results, snapshot, {recursive: true});
+      fs.cpSync(this.results, snapshot, {recursive: true, filter: file => !file.endsWith('.tmp')});
       const files = fs.readdirSync(snapshot, {recursive: true}).map(name => path.join(snapshot, name))
         .filter(file => fs.statSync(file).isFile());
       this.version += 1;
       const name = `snapshot-${this.group}-${this.context.runAttempt}-${this.version}`;
-      await this.artifacts.uploadArtifact(name, files, snapshot);
+      await this.artifacts.uploadArtifact(name, files, snapshot, {retentionDays: RETENTION_DAYS});
     } finally {
       fs.rmSync(snapshot, {recursive: true});
     }

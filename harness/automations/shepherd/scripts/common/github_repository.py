@@ -1,7 +1,9 @@
 """One GitHub repository, through the `gh` command every hosted runner has."""
 
+import io
 import json
 import subprocess
+import zipfile
 
 
 class GitHubRepository:
@@ -21,10 +23,16 @@ class GitHubRepository:
     def send(self, method, path, body):
         return self._call("--method", method, "--input", "-", path, body=body)
 
-    def download_artifact(self, run_id, name, directory):
-        """Extract the artifact into the directory, which must not hold files of the same names."""
-        command = ["gh", "run", "download", str(run_id), "--repo", self.name, "--name", name]
-        subprocess.run([*command, "--dir", str(directory)], capture_output=True, text=True, check=True)
+    def list_artifacts(self, run_id):
+        """The artifacts of every attempt of the run."""
+        return self.list(f"actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
+
+    def download_artifact(self, artifact, directory):
+        """Extract an artifact that `list_artifacts` returned into the directory."""
+        command = ["gh", "api", f"repos/{self.name}/actions/artifacts/{artifact['id']}/zip"]
+        done = subprocess.run(command, capture_output=True, check=True)
+        with zipfile.ZipFile(io.BytesIO(done.stdout)) as archive:
+            archive.extractall(directory)
 
     def _call(self, *arguments, body=None):
         *options, path = arguments
