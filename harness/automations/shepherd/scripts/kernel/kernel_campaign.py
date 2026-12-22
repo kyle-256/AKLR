@@ -267,6 +267,7 @@ class KernelCampaign:
             )
             is_valid = validator.run(validate, hours=2, log=log)[0] == 0
             report = validator.read(report_directory / "report.json")
+            measured = validator.read(report_directory / "schemas" / path)
         finally:
             validator.stop_everything()
         if not report:
@@ -275,9 +276,14 @@ class KernelCampaign:
         is_accurate = bool(points) and all(point["accuracy"] == "passed" for point in points)
         if not (is_exported and is_valid and is_accurate):
             return self._result(Outcome.SUCCESS, f"{ending}, but AKLR rejected the kernel", False, points)
-        saved = RESULTS_DIRECTORY / "kernels" / path
-        saved.parent.mkdir(parents=True, exist_ok=True)
-        saved.write_text(text)
+        if not measured:
+            raise CampaignError("aklr validate wrote no measured schema")
+        # A PR delivers the kernel without its measurements, which only CI may write. Dispatch serves no kernel
+        # without them, so a run of the model reads the measured schemas through AKLR_MEASURED_DIR.
+        for directory, content in (("kernels", text), ("measured", measured)):
+            saved = RESULTS_DIRECTORY / directory / path
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            saved.write_text(content)
         return self._result(Outcome.SUCCESS, ending, self._meets_goal(points, ending), points)
 
     def _meets_goal(self, points, ending):

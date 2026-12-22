@@ -67,6 +67,10 @@ elif "validate" in arguments:
     points = {{"p": {{"axes": {{"m": 1}}, "accuracy": (fake / "accuracy").read_text(), "speedup": 1.2}}}}
     report = {{"validators": [{{"name": "bench", "evaluations": {{arguments[-1]: points}}}}]}}
     (out / "report.json").write_text(json.dumps(report))
+    if (fake / "is_measured").exists():
+        measured = out / "schemas" / arguments[-1]
+        measured.parent.mkdir(parents=True)
+        measured.write_text("measured")
 elif any(name in arguments for name in (fake / "failing").read_text().split()):
     sys.exit(1)
 """
@@ -123,7 +127,12 @@ def campaign(monkeypatch, tmp_path):
     monkeypatch.setattr(kernel_campaign, "POLL_SECONDS", 0.01)
     monkeypatch.setattr(kernel_campaign, "find_schema", lambda name: schema)
 
-    def build(*sessions, accuracy="passed", failing="", path=None, published=KERNEL, **fields):
+    def build(
+        *sessions, accuracy="passed", failing="", path=None, published=KERNEL, is_measured=True, **fields
+    ):
+        (fake / "is_measured").unlink(missing_ok=True)
+        if is_measured:
+            (fake / "is_measured").touch()
         (fake / "sessions").write_text(json.dumps(sessions))
         (fake / "accuracy").write_text(accuracy)
         (fake / "failing").write_text(failing)
@@ -143,6 +152,9 @@ def test_a_loop_without_directions_left_delivers_the_validated_kernel(campaign, 
     assert (
         tmp_path / "results/kernels/aklr/plugins/aiter/gemm/impls/flydsl/gemm/1b.json"
     ).read_text() == KERNEL
+    # Dispatch serves no kernel without its measurements.
+    measured = tmp_path / "results/measured/aklr/plugins/aiter/gemm/impls/flydsl/gemm/1b.json"
+    assert measured.read_text() == "measured"
     assert (tmp_path / "results/logs/a/finalize.md").read_text() == "reviewed"
     commands = campaign.commands()
     steps = [
@@ -180,6 +192,12 @@ def test_no_faster_kernel_stops_without_a_review(campaign):
 def test_a_rejected_kernel_is_not_delivered(campaign, tmp_path):
     result = campaign({"rounds": [1.3], "ends": "directions_exhausted"}, accuracy="failed").run()
     assert result.status == "unmet" and "rejected" in result.details["reason"]
+    assert not (tmp_path / "results/kernels").exists() and not (tmp_path / "results/measured").exists()
+
+
+def test_a_kernel_without_its_measurements_is_not_delivered(campaign, tmp_path):
+    with pytest.raises(CampaignError, match="measured"):
+        campaign({"rounds": [1.3], "ends": "directions_exhausted"}, is_measured=False).run()
     assert not (tmp_path / "results/kernels").exists()
 
 
