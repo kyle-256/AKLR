@@ -33,11 +33,12 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 | 续派 | 同一请求的后一次委派。`continues` 必须是该请求最近一次、且已结束的委派，首次委派为空 |
 | 计划 | `plan.json`，包含 `request`、`planned_by`、`continues`、`issue`、`deliver`、`head` 和 `targets`。先保存，再占用资源 |
 | 目标 | `targets` 中的一项，1 至 64 个，必有唯一的 `id`，保存计划时补上分组 `group`，其余字段由场景定义 |
-| 结果 | 每个目标一个 JSON，包含计划中的目标字段、`outcome`、`request`、`run_id`、`attempt`，可选 `details` |
+| 结果 | 每个目标一个 JSON，包含计划中的目标字段、`outcome`、`request`、`run_id`、`attempt`，可选 `details`。`success` 必须带 `goal_met` |
 | 状态 | `success` 完成，`stopped` 主动停止，`failure` 失败，`interrupted` 中断。前两种在重试时不再执行 |
 
-- **执行成功不等于业务达标。** `outcome` 只表示执行状态，指标、证据和是否达标写入 `details`。
+- **执行成功不等于业务达标。** `outcome` 只表示执行状态，`goal_met` 表示目标是否达成，由场景判断。指标和证据写入 `details`。
 - **Artifact 命名**：`plan-<run_id>-<attempt>`、`result-<run_id>-<attempt>-<group>`、`report-<run_id>-<attempt>`。
+  有目标执行成功但未达标，或主动停止时，报告名加后缀 `-unmet`，唤醒程序据此判断，无需下载内容。
 - **标题格式**：`<名称> #<issue 或 0> (<请求>)`，公共代码据此查找请求对应的 Run。
 - **重复通知不重复委派。** Shepherd 在调用模型前检查，预检在占用资源前再检查。
   被预检拒绝的 Run 没有保存计划，不算委派。
@@ -59,15 +60,14 @@ Shepherd 派发后即退出，不等待 Worker。Worker 结束后由程序核对
 
 | Worker 的结局 | 处理 |
 | --- | --- |
-| `success` | 不唤醒 |
+| `success`，目标全部达成 | 不唤醒 |
 | `cancelled`，或有人执行过 `/shepherd pause`、`cancel` | 不唤醒，等人决定 |
-| 失败，由 Shepherd 派发，且是该请求最近一次委派 | 唤醒一次，由 Shepherd 决定续派或向用户说明 |
-| 失败，由人直接派发 | 不唤醒，结论已写入原帖 |
+| 失败、主动停止或有目标未达标，由 Shepherd 派发，且是该请求最近一次委派 | 唤醒一次，由 Shepherd 决定续派或向用户说明 |
+| 失败、主动停止或有目标未达标，由人直接派发 | 不唤醒，结论已写入原帖 |
 
 - 通知以 `<run_id>-<attempt>` 标识，写在 Shepherd 的 Run 标题末尾，据此去重。
 - 每次事件和每 30 分钟的定时任务都核对最近 7 天的全部 Run，补上漏掉的通知。
 - 模型启动前会再次核对。通知已过期、重复或已被人处理时，Run 直接失败退出。
-- Worker 成功但指标未达标时目前不会唤醒。接入真实场景时，须先在契约中定义达标状态。
 
 ## 3. 接入新场景
 
@@ -76,9 +76,9 @@ Shepherd 派发后即退出，不等待 Worker。Worker 结束后由程序核对
 3. **写 Worker 工作流** `workflows/<workflow>.yml`：
    - 只用 `workflow_dispatch` 触发，声明 `request`、`issue`、`targets`、`deliver`、`continues`、`aw_context` 六个输入。
    - `plan`：调用 `contract.save_plan()`，再使用 `actions/preflight`。
-   - `worker`：用 `contract.finished_before()` 跳过已完成的目标，用 `contract.save_result()` 保存结果。
+   - `worker`：用 `contract.finished_before()` 跳过已完成的目标，用 `contract.save_result()` 保存结果和 `goal_met`。
    - `report`：调用 `contract.report_main()`，只提供场景自己的字段检查和报告列。
-     计划未完成时该 Job 必须失败，唤醒依据的就是 Run 的结论。
+     报告的 Artifact 名使用输出 `artifact`。计划未完成时该 Job 必须失败，唤醒依据 Run 的结论和报告名。
    - `record`：使用 `actions/record` 把结论写回原帖。
 4. **接入 Shepherd**：在 `shepherd.md` 的 `dispatch-workflow.workflows` 中加上工作流名，并在路由表中加一行，
    写明适用的请求（附例句）、不属于该场景的请求和 Playbook 路径。Playbook 在选中后才读取，不编译进提示词。

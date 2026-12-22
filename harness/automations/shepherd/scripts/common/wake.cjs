@@ -1,4 +1,4 @@
-const {listDelegations, delegationsOf} = require('./delegations.cjs');
+const {listDelegations, delegationsOf, missedGoal} = require('./delegations.cjs');
 const {commandedState} = require('./commands.cjs');
 
 const SHEPHERD = 'shepherd.lock.yml';
@@ -19,9 +19,9 @@ const listWakes = async ({github, context}, filter = {}) => {
 const settledBecause = async ({request, issue, run}, tools) => {
   const {github, context} = tools;
   if (run.status !== 'completed') return 'it has not finished';
-  if (run.conclusion === 'success') return 'it succeeded';
   if (run.conclusion === 'cancelled') return 'it was paused or cancelled';
   if (run.actor?.type !== 'Bot') return 'a person dispatched it and decides what follows';
+  if (run.conclusion === 'success' && !(await missedGoal(run, tools))) return 'it met its goals';
   const last = (await delegationsOf(request, tools)).at(-1);
   if (last?.run.id !== run.id) return last ? `run ${last.run.id} is the latest delegation` : 'it was refused';
   if (issue) {

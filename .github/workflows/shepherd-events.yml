@@ -4,7 +4,7 @@ name: shepherd-events
 # The one entry for people's commands, Worker results and the dashboard, shared by every scenario:
 #   /shepherd <scenario> ... or the label shepherd:<scenario>   starts a request
 #   /shepherd pause|resume|cancel|retry <run_id>               controls a Worker run
-# A Worker run that failed wakes Shepherd, which decides whether and how to continue the request.
+# A Worker run that failed, stopped or missed a goal wakes Shepherd, which decides whether and how to continue the request.
 # gh-aw v1.2.2 writes its ledger even after a skipped activation, so events are filtered here, before Shepherd runs.
 on:
   issues:

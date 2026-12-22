@@ -2,8 +2,11 @@
 
 A plan is `plan.json`: the request header and the targets. A result is one JSON file per target: the planned
 target, its outcome, the request, run and attempt it belongs to, and optionally `details`, an object only the
-scenario reads. Artifacts are `plan-<run_id>-<attempt>` and `result-<run_id>-<attempt>-<group>`. A scenario adds
-its own target fields and checks them; it does not repeat what is checked here.
+scenario reads. The outcome says how the execution ended; a successful result also says in `goal_met` whether the
+target reached its goal, which the scenario judges. Artifacts are `plan-<run_id>-<attempt>`,
+`result-<run_id>-<attempt>-<group>` and `report-<run_id>-<attempt>`, the last with the suffix `-unmet` when a
+finished target missed its goal or stopped short of it. A scenario adds its own target fields and checks them; it does not repeat what is
+checked here.
 """
 
 import argparse
@@ -25,7 +28,8 @@ PLAN_ARTIFACT = re.compile(r"plan-([1-9][0-9]*)-([1-9][0-9]*)")
 RESULT_ARTIFACT = re.compile(r"result-([1-9][0-9]*)-([1-9][0-9]*)-(0|[1-9][0-9]*)")
 NEXT_STEP = {
     "success": "done",
-    "stopped": "stopped on purpose, not retried",
+    "unmet": "finished without meeting its goal, needs a decision",
+    "stopped": "stopped on purpose, not retried, needs a decision",
     "failure": "failed, rerun with the command below",
     "interrupted": "interrupted, rerun with the command below",
     "missing": "no result uploaded, rerun with the command below",
@@ -122,8 +126,13 @@ def current_attempt():
     return {"request": checked_request(os.environ["REQUEST"]), "run_id": run_id, "attempt": int(attempt)}
 
 
-def save_result(target, outcome, attempt, details=None):
+def save_result(target, outcome, attempt, goal_met=None, details=None):
+    """Write a target's result. `goal_met` is a boolean for a success and is left out for every other outcome."""
+    if (type(goal_met) is bool) != (outcome == "success"):
+        raise ValueError(f"goal_met must be a boolean exactly for a success: {outcome}, {goal_met!r}")
     result = {**target, "outcome": outcome, **attempt}
+    if goal_met is not None:
+        result["goal_met"] = goal_met
     if details is not None:
         result["details"] = details
     results = Path("results")
@@ -139,6 +148,10 @@ def matches(result, target, attempt):
         return False
     found = {key: value for key, value in result.items() if key != "details"}
     expected = {**target, "outcome": result["outcome"], **attempt}
+    if result["outcome"] == "success":
+        if type(result.get("goal_met")) is not bool:
+            return False
+        expected["goal_met"] = result["goal_met"]
     return json.dumps(found, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
@@ -239,16 +252,20 @@ def latest_results(artifacts, plan, run_id):
     return results
 
 
-def overall_status(outcomes):
-    return next(
-        status for status in ("failure", "interrupted", "missing", "stopped", "success") if status in outcomes
-    )
+def target_status(result):
+    """The outcome, except that a success which missed its goal is `unmet`."""
+    return "unmet" if result.get("goal_met") is False else result["outcome"]
+
+
+def overall_status(statuses):
+    order = ("failure", "interrupted", "missing", "unmet", "stopped", "success")
+    return next(status for status in order if status in statuses)
 
 
 def render(plan, results, run_id, run_attempt, summary, scenario):
     issue = f"#{plan['issue']}" if plan["issue"] else "none"
     inputs = [{key: target[key] for key in scenario["target_inputs"]} for target in plan["targets"]]
-    headings = ["Target", "Outcome", "Attempt", "Group", *scenario["columns"], "Next step"]
+    headings = ["Target", "Status", "Attempt", "Group", *scenario["columns"], "Next step"]
     lines = [
         f"# {scenario['title']}",
         "",
@@ -269,9 +286,9 @@ def render(plan, results, run_id, run_attempt, summary, scenario):
     ]
     for target in plan["targets"]:
         result = results.get(target["id"], MISSING)
-        cells = [target["id"], result["outcome"], result["attempt"], target["group"]]
+        cells = [target["id"], target_status(result), result["attempt"], target["group"]]
         cells += [column(target, result) for column in scenario["columns"].values()]
-        cells.append(NEXT_STEP[result["outcome"]])
+        cells.append(NEXT_STEP[target_status(result)])
         lines.append(f"| {' | '.join(map(str, cells))} |")
     lines += [
         "",
@@ -291,19 +308,22 @@ def summarize(artifacts, run_id, run_attempt, head, scenario):
     plan, result_artifacts = read_artifacts(artifacts, run_id, run_attempt)
     check_plan(plan, head, scenario["check_targets"])
     results = latest_results(result_artifacts, plan, run_id)
-    outcomes = [results.get(target["id"], MISSING)["outcome"] for target in plan["targets"]]
-    status = overall_status(outcomes)
+    planned_results = [results.get(target["id"], MISSING) for target in plan["targets"]]
+    statuses = [target_status(result) for result in planned_results]
+    status = overall_status(statuses)
+    unmet = "-unmet" if {"unmet", "stopped"} & set(statuses) else ""
     summary = {
         "issue": plan["issue"],
         "deliver": plan["deliver"] and status == "success",
-        "complete": all(outcome in FINISHED_OUTCOMES for outcome in outcomes),
+        "complete": all(result["outcome"] in FINISHED_OUTCOMES for result in planned_results),
         "status": status,
+        "artifact": f"report-{run_id}-{run_attempt}{unmet}",
     }
     return render(plan, results, run_id, run_attempt, summary, scenario), summary
 
 
 def report_main(scenario):
-    """Write report.md, the step summary and the outputs issue, deliver, complete and status.
+    """Write report.md, the step summary and the outputs issue, deliver, complete, status and artifact.
 
     `scenario` gives `title`, `notice`, `workflow`, `target_inputs` (the target fields a person dispatches),
     `check_targets(targets)`, which raises ValueError, and `columns`, a dict of heading to `f(target, result)`.
@@ -322,7 +342,7 @@ def report_main(scenario):
     except Rejected as rejection:
         print(f"rejected: {rejection}", file=sys.stderr)
         report = f"# {scenario['title']}\n\nRejected: {rejection}\n"
-        outputs = {"issue": "", "deliver": False, "complete": False, "status": "rejected"}
+        outputs = {"issue": "", "deliver": False, "complete": False, "status": "rejected", "artifact": ""}
         exit_code = 1
     Path(args.report).write_text(report)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as step_summary:

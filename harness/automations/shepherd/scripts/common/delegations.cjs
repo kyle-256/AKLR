@@ -31,13 +31,19 @@ const listDelegations = async ({github, context}, filter = {}) => {
   return delegations;
 };
 
-// A run that preflight refused saved no plan and took no resources, so it delegated nothing.
-const refused = async (run, {github, context}) => {
-  if (run.status !== 'completed') return false;
+const artifactNames = async (run, {github, context}) => {
   const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts,
     {...context.repo, run_id: run.id, per_page: 100});
-  return !artifacts.some(({name}) => name.startsWith(`plan-${run.id}-`));
+  return artifacts.map(({name}) => name);
 };
+
+// A run that preflight refused saved no plan and took no resources, so it delegated nothing.
+const refused = async (run, tools) => run.status === 'completed' &&
+  !(await artifactNames(run, tools)).some(name => name.startsWith(`plan-${run.id}-`));
+
+// contract.py marks the report of an attempt in which a target finished or stopped without its goal.
+const missedGoal = async (run, tools) =>
+  (await artifactNames(run, tools)).includes(`report-${run.id}-${run.run_attempt}-unmet`);
 
 // The delegations of one request, oldest first. Each one after the first continues the one before it.
 const delegationsOf = async (request, tools) => {
@@ -48,4 +54,4 @@ const delegationsOf = async (request, tools) => {
   return delegations.sort((a, b) => a.run.id - b.run.id);
 };
 
-module.exports = {MAX_CONTINUATIONS, scenarios, parseTitle, scenarioOf, listDelegations, delegationsOf};
+module.exports = {MAX_CONTINUATIONS, scenarios, parseTitle, scenarioOf, listDelegations, delegationsOf, missedGoal};

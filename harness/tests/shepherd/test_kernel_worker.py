@@ -27,7 +27,7 @@ while len(list(started.iterdir())) < {expected_concurrent} and time.monotonic() 
     time.sleep(0.01)
 if len(list(started.iterdir())) < {expected_concurrent}:
     sys.exit(1)
-sys.exit({{"success": 0, "failure": 1, "interrupted": 75, "stopped": 76}}[target["outcome"]])
+sys.exit({{"success": 0, "failure": 1, "interrupted": 75, "stopped": 76, "unmet": 77}}[target["outcome"]])
 """
 
 
@@ -198,6 +198,7 @@ def test_run_starts_every_target_at_once_on_its_devices_and_fails_after_all_fini
             "id": "gemm-a",
             "ranks": 2,
             "outcome": "success",
+            "goal_met": True,
             "request": "comment-77",
             "run_id": "456",
             "attempt": 1,
@@ -243,6 +244,16 @@ def test_run_succeeds_when_every_target_succeeds_or_stops(monkeypatch, tmp_path)
     assert kernel_worker.main(["run"]) == 0
 
     assert {result["outcome"] for result in read_results(tmp_path).values()} == {"success", "stopped"}
+
+
+def test_run_records_a_finished_target_that_missed_its_goal(monkeypatch, tmp_path):
+    group_targets = [{"id": "gemm", "ranks": 1, "outcome": "unmet", "devices": [0]}]
+    run_env(monkeypatch, tmp_path, group_targets, attempt=1, expected_concurrent=1)
+
+    assert kernel_worker.main(["run"]) == 0
+
+    result = read_results(tmp_path)["gemm.json"]
+    assert (result["outcome"], result["goal_met"]) == ("success", False)
 
 
 def test_run_selects_target_devices_among_the_eight_the_runner_exposes_through_rocr(monkeypatch, tmp_path):
@@ -308,6 +319,7 @@ def run_target(monkeypatch, outcome, attempt, ranks=1):
         ("interrupted", 2, 0),
         ("stopped", 1, 76),
         ("stopped", 2, 76),
+        ("unmet", 1, 77),
     ],
 )
 def test_the_test_worker_reports_the_outcome_of_its_attempt(monkeypatch, outcome, attempt, exit_code):
@@ -344,11 +356,11 @@ def test_a_rerun_skips_targets_an_earlier_attempt_finished_and_leaves_their_resu
     ]
     started = run_env(monkeypatch, tmp_path, group_targets, attempt=3, expected_concurrent=2)
     for target in group_targets:
-        outcome = target["outcome"]
+        goal = {"goal_met": True} if target["outcome"] == "success" else {}
         write_artifact_result(
             tmp_path,
             "result-456-1-0",
-            dict(target, request="comment-77", run_id="456", attempt=1, outcome=outcome),
+            dict(target, request="comment-77", run_id="456", attempt=1, **goal),
         )
 
     assert kernel_worker.main(["run"]) == 1
@@ -385,7 +397,13 @@ def test_a_rerun_runs_again_targets_whose_earlier_results_do_not_match_this_run(
         {"id": "topk", "ranks": 1, "outcome": "success", "devices": [5]},
     ]
     started = run_env(monkeypatch, tmp_path, group_targets, attempt=2, expected_concurrent=5)
-    finished = {"outcome": "success", "request": "comment-77", "run_id": "456", "attempt": 1}
+    finished = {
+        "outcome": "success",
+        "goal_met": True,
+        "request": "comment-77",
+        "run_id": "456",
+        "attempt": 1,
+    }
     write_artifact_result(tmp_path, "result-999-1-0", {**group_targets[0], **finished, "run_id": "999"})
     write_artifact_result(tmp_path, "result-456-1-0", {**group_targets[1], **finished, "devices": [1, 3]})
     write_artifact_result(tmp_path, "result-456-1-0", {**group_targets[2], **finished}, text="not json")

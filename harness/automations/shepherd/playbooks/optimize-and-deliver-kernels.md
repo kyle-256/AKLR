@@ -10,7 +10,9 @@ run if they ask for actual tuning. Never infer a speedup or accuracy claim from 
 For real optimization, pin the comparator, baseline SHA, input Points, image and hardware.
 Maximize by default, keeping the best eligible candidate until directions run out. Use Reach
 only with an explicit threshold and statistic. Apply it per Point unless the request specifies
-an aggregate. Escalate conflicting tradeoffs and changes to the authorized scope.
+an aggregate. A target meets its goal when it
+reaches its threshold or, under Maximize, when no direction is left. Escalate conflicting tradeoffs
+and changes to the authorized scope.
 
 ## The plan
 
@@ -23,6 +25,7 @@ an aggregate. Escalate conflicting tradeoffs and changes to the authorized scope
   - `failure`: fails on every attempt.
   - `interrupted`: is interrupted on attempt 1 and finishes when the run is re-run.
   - `stopped`: stops on purpose and is never retried.
+  - `unmet`: finishes without meeting its goal, in every run.
 
 When targets were given at dispatch, use exactly those. Otherwise take the targets the request
 names explicitly and fill in only the defaults it does not state. Never invent a target, a rank
@@ -54,10 +57,15 @@ dispatch is refused unless it continues the latest one after it ended.
 ## Recovery and delivery
 
 Check the saved plan and the result artifact for each target before deciding what to repeat.
-Leave successful and deliberately stopped targets alone. Continue with the `interrupted` targets and those
-without a result, unchanged. Continue a `failure` only when the evidence shows what to change, or that the failure was not the
-target's own. The test Worker's `failure` fails on every attempt, so ask instead. A person can still
-rerun the failed jobs with `/shepherd retry <run_id>`. A revised objective or wider scope warrants a
+Leave targets that met their goal alone. Continue the others by how they ended:
+
+- `interrupted` or without a result: continue unchanged.
+- `failure`: continue only when the evidence shows what to change, or that the failure was not the target's own.
+- `stopped`, or finished without meeting its goal: continue only with new information, a changed goal or a strategy the
+  evidence has not ruled out. Otherwise ask whether to accept the best result.
+
+The test Worker ends a `failure`, `stopped` or `unmet` target the same way every time, so ask instead. A person can
+still rerun the failed jobs with `/shepherd retry <run_id>`. A revised objective or wider scope warrants a
 separate request. A completed assignment alone cannot close a request with outstanding targets.
 
 Only a fully successful, explicitly authorized simulation may deliver its report as a draft.

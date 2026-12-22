@@ -43,6 +43,7 @@ def write_result(artifacts, uploaded_attempt, planned, outcome="success", **chan
         "run_id": RUN_ID,
         "attempt": uploaded_attempt,
         "devices": planned["devices"],
+        **({"goal_met": True} if outcome == "success" else {}),
         **changes,
     }
     write_json(
@@ -82,7 +83,13 @@ def test_all_successful_authorized_plan_is_delivered(tmp_path):
     done, report, outputs = summarize(tmp_path)
 
     assert done.returncode == 0, done.stderr
-    assert outputs == {"issue": "7", "deliver": "true", "complete": "true", "status": "success"}
+    assert outputs == {
+        "issue": "7",
+        "deliver": "true",
+        "complete": "true",
+        "status": "success",
+        "artifact": "report-1234-1",
+    }
     assert report == (
         "# Kernel campaign report (simulation)\n"
         "\n"
@@ -99,7 +106,7 @@ def test_all_successful_authorized_plan_is_delivered(tmp_path):
         "- Complete: true\n"
         "- Deliver: true\n"
         "\n"
-        "| Target | Outcome | Attempt | Group | Ranks | Devices | Next step |\n"
+        "| Target | Status | Attempt | Group | Ranks | Devices | Next step |\n"
         "| --- | --- | --- | --- | --- | --- | --- |\n"
         "| gemm-a | success | 1 | 0 | 2 | 0,1 | done |\n"
         "| norm-b | success | 1 | 0 | 1 | 2 | done |\n"
@@ -113,6 +120,18 @@ def test_all_successful_authorized_plan_is_delivered(tmp_path):
         """-f targets='[{"id":"gemm-a","ranks":2,"outcome":"success"},"""
         """{"id":"norm-b","ranks":1,"outcome":"success"}]' -f deliver=true`\n"""
     )
+
+
+def test_a_target_that_missed_its_goal_is_complete_but_not_delivered(tmp_path):
+    artifacts = tmp_path / "artifacts"
+    write_plan(artifacts, [target("gemm-a", outcome="unmet")], deliver=True)
+    write_result(artifacts, 1, target("gemm-a", outcome="unmet"), goal_met=False)
+
+    done, _, outputs = summarize(tmp_path)
+
+    assert done.returncode == 0, done.stderr
+    assert (outputs["complete"], outputs["deliver"], outputs["status"]) == ("true", "false", "unmet")
+    assert outputs["artifact"] == "report-1234-1-unmet"
 
 
 def test_rerun_of_some_groups_keeps_earlier_finished_results(tmp_path):
@@ -129,9 +148,17 @@ def test_rerun_of_some_groups_keeps_earlier_finished_results(tmp_path):
     done, report, outputs = summarize(tmp_path, attempt=2)
 
     assert done.returncode == 0, done.stderr
-    assert outputs == {"issue": "7", "deliver": "false", "complete": "true", "status": "stopped"}
+    assert outputs == {
+        "issue": "7",
+        "deliver": "false",
+        "complete": "true",
+        "status": "stopped",
+        "artifact": "report-1234-2-unmet",
+    }
     assert "| gemm-a | success | 2 | 0 | 1 | 0 | done |\n" in report
-    assert "| norm-b | stopped | 1 | 0 | 1 | 1 | stopped on purpose, not retried |\n" in report
+    assert (
+        "| norm-b | stopped | 1 | 0 | 1 | 1 | stopped on purpose, not retried, needs a decision |\n" in report
+    )
     assert "| moe-c | success | 1 | 1 | 8 | 0,1,2,3,4,5,6,7 | done |\n" in report
 
 
@@ -149,7 +176,13 @@ def test_unfinished_targets_are_reported_with_how_to_resume(tmp_path):
     done, report, outputs = summarize(tmp_path)
 
     assert done.returncode == 0, done.stderr
-    assert outputs == {"issue": "", "deliver": "false", "complete": "false", "status": "failure"}
+    assert outputs == {
+        "issue": "",
+        "deliver": "false",
+        "complete": "false",
+        "status": "failure",
+        "artifact": "report-1234-1",
+    }
     assert "- Issue: none\n" in report
     assert "| gemm-a | failure | 1 | 0 | 1 | 0 | failed, rerun with the command below |\n" in report
     assert "| norm-b | interrupted | 1 | 0 | 1 | 1 | interrupted, rerun with the command below |\n" in report
@@ -217,6 +250,7 @@ REJECTED = {
     "result with other ranks": lambda artifacts: write_result(artifacts, 1, NORM, ranks=2),
     "result named after another target": lambda artifacts: write_result(artifacts, 1, NORM, id="gemm-a"),
     "unknown outcome": lambda artifacts: write_result(artifacts, 1, NORM, outcome="passed"),
+    "success without its goal": lambda artifacts: write_result(artifacts, 1, NORM, goal_met=None),
     "extra result field": lambda artifacts: write_result(artifacts, 1, NORM, note="trust me"),
     "result that is not JSON": lambda artifacts: (artifacts / f"result-{RUN_ID}-1-1/norm-b.json").write_text(
         "{"
@@ -253,7 +287,13 @@ def test_evidence_that_does_not_belong_to_this_attempt_is_rejected(tmp_path, for
     done, report, outputs = summarize(tmp_path, attempt=2)
 
     assert done.returncode == 1
-    assert outputs == {"issue": "", "deliver": "false", "complete": "false", "status": "rejected"}
+    assert outputs == {
+        "issue": "",
+        "deliver": "false",
+        "complete": "false",
+        "status": "rejected",
+        "artifact": "",
+    }
     assert report.startswith("# Kernel campaign report (simulation)\n\nRejected: ")
 
 

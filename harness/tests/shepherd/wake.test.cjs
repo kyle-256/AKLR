@@ -16,7 +16,7 @@ const worker = (id, changes = {}) => ({id, display_title: 'Kernel campaign #42 (
   conclusion: 'failure', actor: {type: 'Bot'}, ...changes});
 
 // GitHub with these Worker runs. `refused` runs saved no plan; `commands` are accepted comments on #42.
-function fixture(workers, {refused = [], commands = [], issueState = 'open', shepherds = []} = {}) {
+function fixture(workers, {refused = [], unmet = [], commands = [], issueState = 'open', shepherds = []} = {}) {
   const failed = [];
   const actions = {
     listWorkflowRuns: () => {},
@@ -33,7 +33,8 @@ function fixture(workers, {refused = [], commands = [], issueState = 'open', she
   const reactions = {listForIssueComment: () => {}};
   const answer = new Map([
     [actions.listWorkflowRuns, ({workflow_id}) => workflow_id === 'shepherd.lock.yml' ? shepherds : workers],
-    [actions.listWorkflowRunArtifacts, ({run_id}) => refused.includes(run_id) ? [] : [{name: `plan-${run_id}-1`}]],
+    [actions.listWorkflowRunArtifacts, ({run_id}) => refused.includes(run_id) ? [] :
+      [{name: `plan-${run_id}-1`}, {name: `report-${run_id}-1${unmet.includes(run_id) ? '-unmet' : ''}`}]],
     [issues.listComments, () => commands.map((body, id) => ({id, body, user: USER, created_at: 1, updated_at: 1}))],
     [reactions.listForIssueComment, () => [{content: '+1', user: BOT}]],
   ]);
@@ -72,6 +73,13 @@ test('a delegation that leaves nothing to decide wakes nobody', async () => {
     await wake(f.args);
     assert.deepEqual(f.shepherds, [], name);
   }
+});
+
+test('a successful delegation wakes Shepherd only when a target missed its goal', async () => {
+  const f = fixture([worker(10, {conclusion: 'success'})], {unmet: [10]});
+  await wake(f.args);
+  await wake(f.args);
+  assert.deepEqual(f.shepherds.map(s => s.inputs.resume_run), ['10']);
 });
 
 test('a refused repeat does not hide the delegation it repeated', async () => {

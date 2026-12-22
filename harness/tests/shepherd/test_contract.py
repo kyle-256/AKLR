@@ -61,21 +61,27 @@ def test_a_scenario_plans_runs_resumes_and_reports_through_the_contract(job, mon
     upload(job, "plan-456-1", "plan")
 
     first = contract.current_attempt()
-    contract.save_result(targets[0], "success", first, details={"throughput": 1500})
+    contract.save_result(targets[0], "success", first, goal_met=False, details={"throughput": 1500})
     contract.save_result(targets[1], "interrupted", first)
     upload(job, "result-456-1-0", "results")
 
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     second = contract.current_attempt()
     assert [contract.finished_before(target, second) for target in targets] == [True, False]
-    contract.save_result(targets[1], "success", second)
+    contract.save_result(targets[1], "success", second, goal_met=True)
     upload(job, "result-456-2-0", "results")
 
     report, summary = contract.summarize(job / "artifacts", "456", 2, HEAD, SCENARIO)
 
-    assert summary == {"issue": "7", "deliver": False, "complete": True, "status": "success"}
-    assert "| Target | Outcome | Attempt | Group | Throughput | Next step |\n" in report
-    assert "| one | success | 1 | 0 | 1500 | done |\n" in report
+    assert summary == {
+        "issue": "7",
+        "deliver": False,
+        "complete": True,
+        "status": "unmet",
+        "artifact": "report-456-2-unmet",
+    }
+    assert "| Target | Status | Attempt | Group | Throughput | Next step |\n" in report
+    assert "| one | unmet | 1 | 0 | 1500 | finished without meeting its goal, needs a decision |\n" in report
     assert "| two | success | 2 | 0 | - | done |\n" in report
     assert "gh workflow run example-worker.yml -f issue=7" in report
 
@@ -83,7 +89,7 @@ def test_a_scenario_plans_runs_resumes_and_reports_through_the_contract(job, mon
 def test_details_must_be_an_object(job):
     target = {"id": "one", "model": "m"}
     attempt = contract.current_attempt()
-    result = {**target, "outcome": "success", **attempt}
+    result = {**target, "outcome": "success", "goal_met": True, **attempt}
     assert contract.matches({**result, "details": {}}, target, attempt)
     assert not contract.matches({**result, "details": "fast"}, target, attempt)
 
@@ -104,3 +110,14 @@ def test_a_planned_target_needs_a_group(job):
 def test_the_plan_is_plain_json(job):
     contract.save_plan([{"id": "one", "model": "m", "group": 0}])
     assert set(json.loads((job / "plan.json").read_text())) == contract.PLAN_FIELDS
+
+
+@pytest.mark.parametrize("outcome, goal_met", [("success", None), ("success", "yes"), ("failure", False)])
+def test_exactly_a_success_says_whether_it_met_its_goal(job, outcome, goal_met):
+    target, attempt = {"id": "one", "model": "m"}, contract.current_attempt()
+    with pytest.raises(ValueError, match="goal_met"):
+        contract.save_result(target, outcome, attempt, goal_met)
+    result = {**target, "outcome": outcome, **attempt}
+    if goal_met is not None:
+        result["goal_met"] = goal_met
+    assert not contract.matches(result, target, attempt)

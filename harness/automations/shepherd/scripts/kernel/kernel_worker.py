@@ -15,7 +15,15 @@ PLAN_TARGET_DEFAULTS = {"ranks": 1, "outcome": "success"}
 GROUP_TARGET_KEYS = {"id", "ranks", "outcome", "devices"}
 INTERRUPTED_EXIT = 75
 STOPPED_EXIT = 76
-EXIT_OUTCOMES = {0: "success", INTERRUPTED_EXIT: "interrupted", STOPPED_EXIT: "stopped"}
+UNMET_EXIT = 77
+# How each exit code ends a target: its outcome and, for a success, whether it met its goal.
+EXIT_RESULTS = {
+    0: ("success", True),
+    INTERRUPTED_EXIT: ("interrupted", None),
+    STOPPED_EXIT: ("stopped", None),
+    UNMET_EXIT: ("success", False),
+}
+PLANNED_OUTCOMES = (*contract.OUTCOMES, "unmet")
 DEVICE_ARCHITECTURE = "gfx950"
 TARGET_COMMAND = [sys.executable, str(Path(__file__).resolve()), "target"]
 
@@ -28,9 +36,9 @@ def checked_targets(targets, keys, defaults):
             raise ValueError(
                 f"target {target['id']} ranks must be an integer from 1 to {NODE_DEVICES}: {ranks!r}"
             )
-        if target["outcome"] not in contract.OUTCOMES:
+        if target["outcome"] not in PLANNED_OUTCOMES:
             raise ValueError(
-                f"target {target['id']} outcome must be one of {contract.OUTCOMES}: {target['outcome']!r}"
+                f"target {target['id']} outcome must be one of {PLANNED_OUTCOMES}: {target['outcome']!r}"
             )
     return checked
 
@@ -106,8 +114,8 @@ def run():
     ]
     outcomes = []
     for target, process in zip(targets, processes):
-        outcome = EXIT_OUTCOMES.get(process.wait(), "failure")
-        contract.save_result(target, outcome, attempt)
+        outcome, goal_met = EXIT_RESULTS.get(process.wait(), ("failure", None))
+        contract.save_result(target, outcome, attempt, goal_met)
         print(f"{target['id']}: {outcome}", flush=True)
         outcomes.append(outcome)
     return 0 if set(outcomes) <= set(contract.FINISHED_OUTCOMES) else 1
@@ -132,7 +140,12 @@ def probe_devices(ranks):
 def worker_exit_code(outcome, attempt):
     if outcome == "success" or (outcome == "interrupted" and attempt >= 2):
         return 0
-    return {"failure": 1, "interrupted": INTERRUPTED_EXIT, "stopped": STOPPED_EXIT}[outcome]
+    return {
+        "failure": 1,
+        "interrupted": INTERRUPTED_EXIT,
+        "stopped": STOPPED_EXIT,
+        "unmet": UNMET_EXIT,
+    }[outcome]
 
 
 def target(raw_target):
