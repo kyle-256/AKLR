@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
 from common.github import BOT, GitHubError
+from common.progress import snapshots
 from common.progress.dashboard import MARKER, refresh_dashboard
 from common.progress.snapshots import download_checkpoints, download_results
 from common.runs.worker_run import WorkerRuns
@@ -166,11 +167,18 @@ def test_a_new_request_finds_the_newest_checkpoints_of_its_thread(tmp_path):
     assert read_files(tmp_path / "checkpoints") == {"a": "a-7", "b": "b-8", "c": "c-9"}
 
 
-def test_a_request_without_an_issue_uses_only_its_own_runs():
+@pytest.mark.parametrize("issue", ["", "0"])
+def test_a_request_without_an_issue_uses_only_its_own_runs(monkeypatch, tmp_path, issue):
     repository = Repository()
-    repository.add_run(7, issue=0)
-    repository.add_run(8, issue=0)
-    assert [run.id for run in WorkerRuns(repository).before(11, "comment-8", 0)] == [8]
+    repository.add_run(7, issue=0, artifacts={"snapshot-0-1-1": {"checkpoints/a": "other"}})
+    repository.add_run(8, issue=0, artifacts={"snapshot-0-1-1": {"checkpoints/b": "own"}})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GITHUB_RUN_ID", "11")
+    monkeypatch.setattr(snapshots, "Repository", lambda name: repository)
+    monkeypatch.setattr(sys, "argv", ["snapshots", "checkpoints", "--request", "comment-8", "--issue", issue])
+    snapshots.main()
+    assert read_files(tmp_path / "checkpoints") == {"b": "own"}
 
 
 def test_the_results_of_a_run_come_from_the_newest_snapshot_of_every_group(tmp_path):
