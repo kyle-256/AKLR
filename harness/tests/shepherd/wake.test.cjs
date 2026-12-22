@@ -4,10 +4,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const common = '../../automations/shepherd/scripts/common';
-const {wake} = require(`${common}/wake.cjs`);
-const admit = require(`${common}/admit.cjs`);
-const preflight = require(`${common}/preflight.cjs`);
+const {Shepherd} = require('../../automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+
+const wake = tools => new Shepherd(tools).wake();
 
 const USER = {login: 'writer', type: 'User'};
 const BOT = {login: 'github-actions[bot]', type: 'Bot'};
@@ -92,7 +91,7 @@ async function admitted(t, f, resumeRun = '', resumeAttempt = '') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-'));
   t.after(() => fs.rmSync(directory, {recursive: true}));
   const file = path.join(directory, 'delegations.json');
-  await admit(f.args, {request: 'comment-7', resumeRun, resumeAttempt, file});
+  await new Shepherd(f.args).admitPlanning({request: 'comment-7', resumeRun, resumeAttempt, file});
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : null;
 }
 
@@ -122,11 +121,7 @@ test('Shepherd stops before the model for a repeated request and an outdated or 
   assert.deepEqual(fresh.failed, []);
 });
 
-test('preflight accepts only a bounded continuation of the latest finished delegation', async t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-'));
-  const before = process.cwd();
-  process.chdir(directory);
-  t.after(() => { process.chdir(before); fs.rmSync(directory, {recursive: true}); });
+test('preflight accepts only a bounded continuation of the latest finished delegation', async () => {
   const cases = [
     [[worker(10)], '10', null],
     [[worker(10), worker(11)], '10', /already delegated to https:\/\/run\/11/],
@@ -137,8 +132,7 @@ test('preflight accepts only a bounded continuation of the latest finished deleg
   ];
   for (const [workers, continues, reason] of cases) {
     const f = fixture(workers);
-    fs.writeFileSync('plan.json', JSON.stringify({request: 'comment-7', issue: '42', deliver: false, continues}));
-    await preflight(f.args);
+    await new Shepherd(f.args).checkPlan({request: 'comment-7', issue: '42', deliver: false, continues});
     if (reason) assert.match(f.failed[0], reason);
     else assert.deepEqual(f.failed, []);
   }

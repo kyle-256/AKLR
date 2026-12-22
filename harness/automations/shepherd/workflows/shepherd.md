@@ -5,7 +5,7 @@ description: Plan an authorized dynamic request by its playbook and delegate it 
 # The compiled prompt cannot import this source at run time, because it lives under harness/.
 inlined-imports: true
 
-# wake.cjs reads the end of this title to find the Worker attempts Shepherd was already woken for.
+# waker.cjs reads the end of this title to find the Worker attempts Shepherd was already woken for.
 run-name: "Shepherd #${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})${{ inputs.resume_run && format(' resumes {0}-{1}', inputs.resume_run, inputs.resume_attempt) || '' }}"
 
 on:
@@ -93,7 +93,8 @@ steps:
       RESUME_ATTEMPT: ${{ inputs.resume_attempt }}
     with:
       script: |
-        await require('./harness/automations/shepherd/scripts/common/admit.cjs')({github, context, core}, {
+        const {Shepherd} = require('./harness/automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+        await new Shepherd({github, context, core}).admitPlanning({
           request: process.env.REQUEST,
           resumeRun: process.env.RESUME_RUN,
           resumeAttempt: process.env.RESUME_ATTEMPT,

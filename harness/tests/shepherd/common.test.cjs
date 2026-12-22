@@ -1,20 +1,17 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 
-const common = '../../automations/shepherd/scripts/common';
-const {scenarios, parseTitle, scenarioOf, delegationsOf} = require(`${common}/delegations.cjs`);
-const record = require(`${common}/record.cjs`);
-const {refresh: dashboard} = require(`${common}/dashboard.cjs`);
-const intake = require(`${common}/intake.cjs`);
-const preflight = require(`${common}/preflight.cjs`);
+const common = '../../automations/shepherd/scripts/common/orchestration';
+const {Shepherd, ScenarioRegistry} = require(`${common}/shepherd.cjs`);
+const {Delegation, Delegations} = require(`${common}/delegations.cjs`);
+const {Repository} = require(`${common}/repository.cjs`);
 
 const repo = {owner: 'o', repo: 'r'};
 
 // The shared code must serve a scenario it has never heard of.
-scenarios.example = {title: 'Example', workflow: 'example-worker'};
+const registry = new ScenarioRegistry({...require('../../automations/shepherd/scenarios.json'),
+  example: {title: 'Example', workflow: 'example-worker'}});
+const shepherd = tools => new Shepherd(tools, registry);
 
 const workerRun = (id, workflow, title) => ({id, display_title: title, path: `.github/workflows/${workflow}.yml`,
   run_attempt: 1, html_url: `https://run/${id}`, head_sha: 'a'.repeat(40), status: 'completed', conclusion: 'success'});
@@ -50,38 +47,34 @@ function fakeGithub({comments = [], permission = 'write', issueState = 'open'} =
   return {github, comments, dispatched};
 }
 
-function inTemporaryDirectory(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-'));
-  const before = process.cwd();
-  process.chdir(directory);
-  t.after(() => { process.chdir(before); fs.rmSync(directory, {recursive: true}); });
-}
-
 test('a title names one issue and one whole request', () => {
-  assert.deepEqual(parseTitle('Kernel campaign #42 (comment-77)'), {issue: 42, request: 'comment-77'});
-  assert.deepEqual(parseTitle('Example #0 (run-5)'), {issue: 0, request: 'run-5'});
+  const parse = title => Delegation.from(registry.named('example'), {display_title: title});
+  for (const [title, issue, request] of [['Kernel campaign #42 (comment-77)', 42, 'comment-77'],
+    ['Example #0 (run-5)', 0, 'run-5']]) {
+    assert.deepEqual([parse(title).issue, parse(title).request], [issue, request]);
+  }
   for (const title of ['Kernel campaign #42', 'Kernel campaign #42 (77)', 'Kernel campaign #42 (run-5) x']) {
-    assert.equal(parseTitle(title), null);
+    assert.equal(parse(title), null);
   }
 });
 
 test('a run belongs to the scenario of its workflow file', () => {
-  assert.equal(scenarioOf(RUNS['example-worker.yml'][0]), 'example');
-  assert.equal(scenarioOf({path: '.github/workflows/kernel-campaign.yml@refs/heads/main'}), 'kernel');
-  assert.equal(scenarioOf({path: '.github/workflows/ci.yaml'}), undefined);
+  assert.equal(registry.ofRun(RUNS['example-worker.yml'][0]).name, 'example');
+  assert.equal(registry.ofRun({path: '.github/workflows/kernel-campaign.yml@refs/heads/main'}).name, 'kernel');
+  assert.equal(registry.ofRun({path: '.github/workflows/ci.yaml'}), undefined);
 });
 
 test('finds the delegations of exactly the given request in every scenario', async () => {
   const {github} = fakeGithub();
-  const found = await delegationsOf('comment-77', {github, context: {repo}});
-  assert.deepEqual(found.map(({scenario, run}) => [scenario, run.id]), [['example', 3]]);
+  const found = await new Delegations(new Repository({github, context: {repo}}), registry).ofRequest('comment-77');
+  assert.deepEqual(found.map(({scenario, run}) => [scenario.name, run.id]), [['example', 3]]);
 });
 
 test('the dashboard draws one comment per thread across scenarios', async () => {
   const {github, comments} = fakeGithub();
   const tools = {github, context: {repo}, core: {setFailed: assert.fail}};
-  await dashboard(tools);
-  await dashboard(tools);
+  await shepherd(tools).followDashboard();
+  await shepherd(tools).followDashboard();
   assert.equal(comments.length, 1);
   assert.equal(comments[0].issue_number, 42);
   assert.match(comments[0].body, /\| \[1\]\(https:\/\/run\/1\) \| Kernel optimization \| comment-7 \|/);
@@ -89,15 +82,10 @@ test('the dashboard draws one comment per thread across scenarios', async () => 
   assert.doesNotMatch(comments[0].body, /run-5/);
 });
 
-test('a rerun updates its own conclusion and leaves the others alone', async t => {
-  inTemporaryDirectory(t);
-  process.env.ISSUE = '42';
-  t.after(() => { delete process.env.ISSUE; });
-  fs.mkdirSync('evidence');
+test('a rerun updates its own conclusion and leaves the others alone', async () => {
   const {github, comments} = fakeGithub();
   for (const [runId, report] of [[12, 'first'], [123, 'other'], [12, 'second']]) {
-    fs.writeFileSync('evidence/report.md', report);
-    await record({github, context: {repo, runId}});
+    await shepherd({github, context: {repo, runId}}).recordConclusion({issue: 42, report});
   }
   assert.deepEqual(comments.map(c => c.body.split('\n')[1]), ['second', 'other']);
 });
@@ -109,7 +97,7 @@ test('a command starts a request in the scenario it names, or in none for Shephe
   for (const [body, scenario] of [['/shepherd example go', 'example'], ['/shepherd make it faster', ''],
     ['/shepherd constructor', '']]) {
     const {github, dispatched} = fakeGithub();
-    await intake({github, context: {repo, runId: 5, payload: command(body)}});
+    await shepherd({github, context: {repo, runId: 5, payload: command(body)}}).acceptRequest();
     assert.deepEqual(dispatched.map(d => [d.workflow_id, d.inputs]),
       [['shepherd.lock.yml', {scenario, issue: '42', request: 'comment-9'}]]);
   }
@@ -119,7 +107,7 @@ test('a scenario label starts a request and other labels do not', async () => {
   for (const [name, count] of [['shepherd:example', 1], ['shepherd:running', 0]]) {
     const {github, dispatched} = fakeGithub();
     const payload = {action: 'labeled', label: {name}, issue: {number: 42, body: ''}, sender: {login: 'writer'}};
-    await intake({github, context: {repo, runId: 5, payload}});
+    await shepherd({github, context: {repo, runId: 5, payload}}).acceptRequest();
     assert.equal(dispatched.length, count);
     if (count) assert.equal(dispatched[0].inputs.request, 'run-5');
   }
@@ -127,23 +115,22 @@ test('a scenario label starts a request and other labels do not', async () => {
 
 test('people without write permission start nothing', async () => {
   const {github, dispatched} = fakeGithub({permission: 'read'});
-  await intake({github, context: {repo, runId: 5, payload: command('/shepherd example')}});
+  await shepherd({github, context: {repo, runId: 5, payload: command('/shepherd example')}}).acceptRequest();
   assert.deepEqual(dispatched, []);
 });
 
-async function failures(t, plan, {runId = 100, actor = 'writer', ...options} = {}) {
-  fs.writeFileSync('plan.json', JSON.stringify({request: 'comment-1', issue: '42', deliver: false, continues: '', ...plan}));
+async function failures(plan, {runId = 100, actor = 'writer', ...options} = {}) {
   const failed = [];
   const {github} = fakeGithub(options);
-  await preflight({github, context: {repo, runId, actor}, core: {setFailed: reason => failed.push(reason)}});
+  await shepherd({github, context: {repo, runId, actor}, core: {setFailed: reason => failed.push(reason)}})
+    .checkPlan({request: 'comment-1', issue: '42', deliver: false, continues: '', ...plan});
   return failed;
 }
 
-test('preflight passes a new request and refuses a repeated, closed or unauthorized one', async t => {
-  inTemporaryDirectory(t);
-  assert.deepEqual(await failures(t, {}), []);
-  assert.match((await failures(t, {request: 'comment-77'}))[0], /already delegated to https:\/\/run\/3/);
-  assert.deepEqual(await failures(t, {request: 'comment-77'}, {runId: 3}), [], 'a rerun is not a repeat');
-  assert.match((await failures(t, {}, {issueState: 'closed'}))[0], /closed/);
-  assert.match((await failures(t, {deliver: true}, {actor: 'aklr-shepherd[bot]'}))[0], /maintainer/);
+test('preflight passes a new request and refuses a repeated, closed or unauthorized one', async () => {
+  assert.deepEqual(await failures({}), []);
+  assert.match((await failures({request: 'comment-77'}))[0], /already delegated to https:\/\/run\/3/);
+  assert.deepEqual(await failures({request: 'comment-77'}, {runId: 3}), [], 'a rerun is not a repeat');
+  assert.match((await failures({}, {issueState: 'closed'}))[0], /closed/);
+  assert.match((await failures({deliver: true}, {actor: 'aklr-shepherd[bot]'}))[0], /maintainer/);
 });

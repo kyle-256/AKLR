@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts/kernel/kernel_report.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts/kernel/kernel_scenario.py"
 RUN_ID = "1234"
 REQUEST = "comment-77"
 HEAD = "a" * 40
@@ -35,17 +35,17 @@ def write_plan(artifacts, targets, issue="7", deliver=False, attempt=1, head=HEA
 
 
 def write_result(artifacts, uploaded_attempt, planned, outcome="success", **changes):
+    """`changes` replace fields of the result, or of its target or producer when one of those has the field."""
     result = {
-        "id": planned["id"],
-        "ranks": planned["ranks"],
+        "target": dict(planned),
+        "produced_by": {"request": REQUEST, "run_id": RUN_ID, "attempt": uploaded_attempt},
         "outcome": outcome,
-        "request": REQUEST,
-        "run_id": RUN_ID,
-        "attempt": uploaded_attempt,
-        "devices": planned["devices"],
-        **({"goal_met": True} if outcome == "success" else {}),
-        **changes,
+        "goal_met": True if outcome == "success" else None,
+        "details": {},
     }
+    for name, value in changes.items():
+        holder = next((part for part in (result["target"], result["produced_by"]) if name in part), result)
+        holder[name] = value
     write_json(
         artifacts / f"result-{RUN_ID}-{uploaded_attempt}-{planned['group']}/{planned['id']}.json", result
     )
@@ -61,7 +61,7 @@ def summarize(tmp_path, attempt=1):
         "GITHUB_OUTPUT": str(outputs),
     }
     done = subprocess.run(
-        [sys.executable, str(SCRIPT), "--artifacts", "artifacts", "--report", "report.md"],
+        [sys.executable, str(SCRIPT), "report", "--artifacts", "artifacts", "--report", "report.md"],
         cwd=tmp_path,
         env=env,
         capture_output=True,

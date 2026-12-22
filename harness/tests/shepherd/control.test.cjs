@@ -1,6 +1,8 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const control = require('../../automations/shepherd/scripts/common/control.cjs');
+const {Shepherd} = require('../../automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+
+const control = tools => new Shepherd(tools).controlRun();
 
 const BOT = {login: 'github-actions[bot]', type: 'Bot'};
 

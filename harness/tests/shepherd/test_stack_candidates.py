@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
-fortnightly = importlib.import_module("fortnightly")
+github_api = importlib.import_module("common.github_api")
+schedule = importlib.import_module("common.schedule")
 stack_candidates = importlib.import_module("stack_candidates")
 
 REPOSITORY = "AMD-AGI/AKLR"
@@ -58,9 +59,11 @@ def upstream(monkeypatch, tmp_path):
         return routes[key]
 
     monkeypatch.setattr(stack_candidates, "http_get", lambda url: read(pages, url))
-    monkeypatch.setattr(fortnightly, "github_api", lambda path: read(github, path))
-    monkeypatch.setattr(fortnightly, "github_list", lambda path, key=None: read(github, path))
-    monkeypatch.setattr(fortnightly, "beijing_today", lambda: date(2026, 12, 27))
+    monkeypatch.setattr(
+        github_api.GitHubApi, "_call", lambda self, *args: read(github, f"repos/{self.repository}/{args[-1]}")
+    )
+    monkeypatch.setattr(github_api.GitHubApi, "list", lambda self, path, key=None: self.get(path))
+    monkeypatch.setattr(schedule.FortnightlySchedule, "today", staticmethod(lambda: date(2026, 12, 27)))
     stack_file = tmp_path / "stack.json"
     stack_file.write_text(
         json.dumps({**CANDIDATE, "vllm_image": "vllm/vllm-openai-rocm:v0.35.0-rocm101@" + DIGEST})
@@ -119,7 +122,7 @@ def test_a_branch_of_the_newest_stack_without_an_open_pull_request_is_left_to_pe
 
 
 def test_a_schedule_in_an_off_week_checks_nothing(upstream, monkeypatch, capsys):
-    monkeypatch.setattr(fortnightly, "beijing_today", lambda: date(2026, 12, 20))
+    monkeypatch.setattr(schedule.FortnightlySchedule, "today", staticmethod(lambda: date(2026, 12, 20)))
 
     assert plan(capsys, upstream, event="schedule")["action"] == "skip"
 

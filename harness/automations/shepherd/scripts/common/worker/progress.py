@@ -1,8 +1,7 @@
 """Progress of a running Worker, one JSON line per event.
 
-The lines go to the file named by SHEPHERD_PROGRESS, which actions/run sets and publish.cjs turns into snapshots.
-Without it, as in a local run, reporting does nothing. The file only feeds the dashboard: results are kept by
-contract.save_result().
+The lines go to the file named by SHEPHERD_PROGRESS, which actions/run sets and turns into snapshots. Without it, as
+in a local run, reporting does nothing. The file only feeds the dashboard: results are kept by ResultRecorder.
 """
 
 import json
@@ -18,7 +17,7 @@ class ProgressReporter:
         self._append({"target": target_id, "stage": name})
 
     def report(self, target_id, status):
-        """The target ended with this status."""
+        """The target ended with this status. ResultRecorder calls it."""
         self._append({"target": target_id, "status": status})
 
     def checkpoint(self, target_id, reference):

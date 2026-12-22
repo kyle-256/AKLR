@@ -14,10 +14,11 @@ import sys
 import urllib.request
 from pathlib import Path
 
-import fortnightly
+from common.github_api import GitHubApi
+from common.schedule import RELEASE_SCHEDULE
 
 STACK_FILE = Path(__file__).resolve().parents[4] / "stack.json"
-AITER_REPOSITORY = "ROCm/aiter"
+AITER = GitHubApi("ROCm/aiter")
 # The first aiter that supports kernel providers; the stack never goes below it.
 AITER_FLOOR = "a6c759b1fc700cbe856ebc57770c549ac010ea3b"
 UPGRADE_LABEL, UPGRADE_BRANCH_PREFIX = "upgrade-stack", "upgrade-stack/"
@@ -86,16 +87,16 @@ def pinned_aiter(source, release):
     (pin,) = pins
     if re.fullmatch(r"[0-9a-f]{40}", pin):
         return pin
-    ref = fortnightly.github_api(f"repos/{AITER_REPOSITORY}/git/ref/tags/{pin}")["object"]
+    ref = AITER.get(f"git/ref/tags/{pin}")["object"]
     if ref["type"] == "tag":
-        ref = fortnightly.github_api(f"repos/{AITER_REPOSITORY}/git/tags/{ref['sha']}")["object"]
+        ref = AITER.get(f"git/tags/{ref['sha']}")["object"]
     return ref["sha"]
 
 
 def aiter_status(base, head):
     if base == head:
         return "identical"
-    return fortnightly.github_api(f"repos/{AITER_REPOSITORY}/compare/{base}...{head}")["status"]
+    return AITER.get(f"compare/{base}...{head}")["status"]
 
 
 def candidate(stack_file):
@@ -125,18 +126,18 @@ def candidate(stack_file):
     }
 
 
-def plan(repository, event, stack_file):
-    today = fortnightly.beijing_today()
-    if event == "schedule" and not fortnightly.is_fortnightly_week(today):
-        return {"action": "skip", "reason": f"{today} is in an off week of the fortnightly schedule"}
+def plan(github, event, stack_file):
+    off_week = RELEASE_SCHEDULE.skip_reason(RELEASE_SCHEDULE.today())
+    if off_week and event == "schedule":
+        return {"action": "skip", "reason": off_week}
     found = candidate(stack_file)
     if not any(found["changed"].values()):
         return {**found, "action": "none", "reason": "stack.json is upstream's newest stack"}
-    pulls = fortnightly.github_list(f"repos/{repository}/pulls?state=open")
+    pulls = github.list("pulls?state=open")
     upgrades = [
         pull
         for pull in pulls
-        if pull["head"]["repo"]["full_name"] == repository
+        if pull["head"]["repo"]["full_name"] == github.repository
         and pull["head"]["ref"].startswith(UPGRADE_BRANCH_PREFIX)
         and UPGRADE_LABEL in {label["name"] for label in pull["labels"]}
     ]
@@ -152,7 +153,7 @@ def plan(repository, event, stack_file):
             "pr": reused[0],
             "reason": f"#{reused[0]} upgrades to this stack",
         }
-    branch = fortnightly.github_list(f"repos/{repository}/git/matching-refs/heads/{found['branch']}")
+    branch = github.list(f"git/matching-refs/heads/{found['branch']}")
     if any(ref["ref"] == f"refs/heads/{found['branch']}" for ref in branch):
         return {
             **decided,
@@ -176,7 +177,7 @@ def main(argv=None):
         if args.command == "candidate":
             print(json.dumps(candidate(args.stack_file), indent=2))
         else:
-            print(json.dumps(plan(args.repository, args.event, args.stack_file)))
+            print(json.dumps(plan(GitHubApi(args.repository), args.event, args.stack_file)))
     except StackError as error:
         print(f"stack_candidates.py {args.command}: {error}", file=sys.stderr)
         sys.exit(1)

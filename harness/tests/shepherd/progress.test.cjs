@@ -5,10 +5,10 @@ const os = require('node:os');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 
-const common = '../../automations/shepherd/scripts/common';
-const {collect, readProgress} = require(`${common}/snapshots.cjs`);
-const {refresh, follow} = require(`${common}/dashboard.cjs`);
-const publish = require(`${common}/publish.cjs`);
+const common = '../../automations/shepherd/scripts/common/orchestration';
+const {Shepherd} = require(`${common}/shepherd.cjs`);
+const {ProgressSnapshot, ProgressReader} = require(`${common}/progress.cjs`);
+const {Repository} = require(`${common}/repository.cjs`);
 
 const AT = '2026-12-22T01:02:03Z';
 const line = event => `${JSON.stringify({at: AT, ...event})}\n`;
@@ -23,17 +23,17 @@ test('a snapshot keeps the latest valid facts of the planned targets', () => {
   const lines = line({target: 'a', stage: 'preparing'}) + line({target: 'a', checkpoint: 'round-3'}) +
     line({target: 'a', stage: 'benchmarking'}) + line({target: 'other', stage: 'x'}) +
     line({target: 'a', stage: 'x` | [link](https://evil)'}) + '{"target": "a", "sta';
-  assert.deepEqual(collect(lines, ['a', 'b']),
-    {targets: {a: {stage: 'benchmarking', checkpoint: 'round-3', at: AT}}});
+  assert.deepEqual(ProgressSnapshot.fromEvents(lines, ['a', 'b']).targets,
+    {a: {stage: 'benchmarking', checkpoint: 'round-3', at: AT}});
 });
 
 async function publishing(t, command, {client, ...options} = {}) {
   const uploads = [];
   const messages = [];
   const store = {uploadArtifact: async (name, [file]) => { uploads.push([name, JSON.parse(fs.readFileSync(file))]); }};
-  await publish({context: {runId: 7, runAttempt: 2},
-    core: {warning: m => messages.push(['warning', m]), setFailed: m => messages.push(['failed', m])}},
-  {command, group: '0', targetIds: ['a'], directory: temporaryDirectory(t), interval: 20,
+  const tools = {context: {repo: {}, runId: 7, runAttempt: 2},
+    core: {warning: m => messages.push(['warning', m]), setFailed: m => messages.push(['failed', m])}};
+  await new Shepherd(tools).runScript({command, group: '0', targetIds: ['a'], directory: temporaryDirectory(t), interval: 20,
     client: client === undefined ? store : client, ...options});
   return {uploads, messages};
 }
@@ -91,7 +91,7 @@ function fixture(t, run, snapshots) {
   return {comments, tools: {github, context: {repo: {owner: 'o', repo: 'r'}}, core: {setFailed: assert.fail}}};
 }
 
-const activeRun = () => ({id: 7, run_attempt: 2, display_title: 'Kernel campaign #42 (comment-7)', status: 'in_progress',
+const activeRun = () => ({id: 7, path: '.github/workflows/kernel-campaign.yml', run_attempt: 2, display_title: 'Kernel campaign #42 (comment-7)', status: 'in_progress',
   conclusion: null, html_url: 'https://run/7', head_sha: 'a'.repeat(40)});
 const facts = (id, stage) => ({targets: {[id]: {stage, at: AT}}});
 
@@ -101,7 +101,7 @@ test('progress is read from the latest version of each group in the current atte
     'progress-7-2-0-10': facts('a', 'new'), 'progress-7-2-0-9': facts('a', 'old'), 'progress-7-2-1-1': facts('b', 'first'),
     'progress-7-1-0-99': facts('a', 'last attempt'), 'plan-7-2': {}, 'progress-8-2-0-99': facts('a', 'other run'),
   });
-  assert.deepEqual(await readProgress(run, tools),
+  assert.deepEqual(await new ProgressReader(new Repository(tools)).read(run),
     [{id: 'a', stage: 'new', at: AT}, {id: 'b', stage: 'first', at: AT}]);
 });
 
@@ -109,12 +109,12 @@ test('the dashboard shows progress while a run is active and drops it afterwards
   const run = activeRun();
   const {tools, comments} = fixture(t, run, {'progress-7-2-0-1': {targets: {
     a: {stage: 'benchmarking', at: AT}, b: {stage: 'x` | y', at: AT}, '<b>': {stage: 'x', at: AT}}}});
-  assert.equal(await refresh(tools), true);
+  assert.equal(await new Shepherd(tools).dashboard.refresh(), true);
   assert.match(comments[0].body, /\| a \| `benchmarking` \| - \| 2026-12-22T01:02:03Z \|/);
   assert.match(comments[0].body, /\| b \| - \| - \|/);
   assert.doesNotMatch(comments[0].body, /<b>|x` \| y/);
 
   setTimeout(() => Object.assign(run, {status: 'completed', conclusion: 'success'}), 30);
-  await follow(tools, {limit: 5000, interval: 10});
+  await new Shepherd(tools).followDashboard({limit: 5000, interval: 10});
   assert.doesNotMatch(comments[0].body, /benchmarking/);
 });

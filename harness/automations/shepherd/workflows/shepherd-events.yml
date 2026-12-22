@@ -45,7 +45,9 @@ jobs:
           sparse-checkout: harness/automations/shepherd
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
-          script: await require('./harness/automations/shepherd/scripts/common/intake.cjs')({github, context})
+          script: |
+            const {Shepherd} = require('./harness/automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+            await new Shepherd({github, context, core}).acceptRequest();
 
   control:
     if: >-
@@ -71,7 +73,9 @@ jobs:
           sparse-checkout: harness/automations/shepherd
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
-          script: await require('./harness/automations/shepherd/scripts/common/control.cjs')({github, context, core})
+          script: |
+            const {Shepherd} = require('./harness/automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+            await new Shepherd({github, context, core}).controlRun();
 
   wake:
     if: >-
@@ -92,7 +96,9 @@ jobs:
           sparse-checkout: harness/automations/shepherd
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
-          script: await require('./harness/automations/shepherd/scripts/common/wake.cjs').wake({github, context, core})
+          script: |
+            const {Shepherd} = require('./harness/automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+            await new Shepherd({github, context, core}).wake();
 
   dashboard:
     if: >-
@@ -115,4 +121,6 @@ jobs:
           sparse-checkout: harness/automations/shepherd
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
-          script: await require('./harness/automations/shepherd/scripts/common/dashboard.cjs').follow({github, context, core})
+          script: |
+            const {Shepherd} = require('./harness/automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+            await new Shepherd({github, context, core}).followDashboard();

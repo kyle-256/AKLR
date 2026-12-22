@@ -71,8 +71,13 @@ def test_the_dashboard_follows_every_worker():
 
 
 def test_the_common_code_names_no_scenario():
-    common = [*(SHEPHERD / "scripts/common").iterdir(), *(SHEPHERD / "actions").rglob("action.yml")]
+    common = [
+        path
+        for directory in ("scripts/common", "actions")
+        for path in (SHEPHERD / directory).rglob("*")
+        if path.suffix in {".py", ".cjs", ".yml"}
+    ]
+    assert common
     for path in common:
-        if path.is_file():
-            for name in SCENARIOS:
-                assert name not in path.read_text().lower(), f"{path} names the scenario {name}"
+        for name in SCENARIOS:
+            assert name not in path.read_text().lower(), f"{path} names the scenario {name}"

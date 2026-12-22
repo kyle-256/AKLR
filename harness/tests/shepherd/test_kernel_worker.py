@@ -1,4 +1,4 @@
-import importlib.util
+import importlib
 import json
 import sys
 import types
@@ -6,11 +6,9 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts/kernel/kernel_worker.py"
-
-spec = importlib.util.spec_from_file_location("kernel_worker", SCRIPT)
-kernel_worker = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(kernel_worker)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
+kernel_scenario = importlib.import_module("kernel.kernel_scenario")
+kernel_worker = importlib.import_module("kernel.kernel_worker")
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 
@@ -43,6 +41,20 @@ def plan_env(monkeypatch, tmp_path, targets, issue="12", deliver="false", reques
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
 
 
+def group_target(target_id, devices, outcome="success", group=0):
+    return {"id": target_id, "group": group, "ranks": len(devices), "outcome": outcome, "devices": devices}
+
+
+def result(target, outcome, attempt, goal_met=None):
+    return {
+        "target": target,
+        "produced_by": {"request": "comment-77", "run_id": "456", "attempt": attempt},
+        "outcome": outcome,
+        "goal_met": goal_met,
+        "details": {},
+    }
+
+
 def run_env(monkeypatch, tmp_path, group_targets, attempt, expected_concurrent):
     worker_dir = tmp_path / "worker"
     worker_dir.mkdir()
@@ -63,10 +75,10 @@ def read_results(tmp_path):
     return {path.name: json.loads(path.read_text()) for path in (tmp_path / "results").iterdir()}
 
 
-def write_artifact_result(tmp_path, artifact, result, text=None):
+def write_artifact_result(tmp_path, artifact, saved, text=None):
     directory = tmp_path / "artifacts" / artifact
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{result['id']}.json").write_text(text or json.dumps(result))
+    (directory / f"{saved['target']['id']}.json").write_text(text or json.dumps(saved))
 
 
 def test_plan_splits_targets_in_order_into_eight_device_groups(monkeypatch, tmp_path):
@@ -78,15 +90,15 @@ def test_plan_splits_targets_in_order_into_eight_device_groups(monkeypatch, tmp_
     ]
     plan_env(monkeypatch, tmp_path, targets, deliver="true", context='{"run_id": "455", "repo": "o/r"}')
 
-    assert kernel_worker.main(["plan"]) == 0
+    assert kernel_scenario.KernelScenario().main(["plan"]) == 0
 
     group_0 = [
-        {"id": "gemm-a", "ranks": 4, "outcome": "success", "devices": [0, 1, 2, 3]},
-        {"id": "gemm-b", "ranks": 2, "outcome": "failure", "devices": [4, 5]},
+        group_target("gemm-a", [0, 1, 2, 3]),
+        group_target("gemm-b", [4, 5], "failure"),
     ]
     group_1 = [
-        {"id": "moe", "ranks": 4, "outcome": "stopped", "devices": [0, 1, 2, 3]},
-        {"id": "norm", "ranks": 1, "outcome": "success", "devices": [4]},
+        group_target("moe", [0, 1, 2, 3], "stopped", group=1),
+        group_target("norm", [4], group=1),
     ]
     output = (tmp_path / "output").read_text()
     assert output.startswith("request=comment-77\nmatrix=") and output.endswith("\n")
@@ -98,8 +110,7 @@ def test_plan_splits_targets_in_order_into_eight_device_groups(monkeypatch, tmp_
         "planned_by": "455",
         "continues": "",
         "issue": "12",
-        "targets": [dict(target, group=0) for target in group_0]
-        + [dict(target, group=1) for target in group_1],
+        "targets": [*group_0, *group_1],
         "deliver": True,
         "head": HEAD,
     }
@@ -124,8 +135,8 @@ def test_plan_splits_targets_in_order_into_eight_device_groups(monkeypatch, tmp_
         ([{"id": "gemm", "ranks": True}], "", "false", "ranks"),
         ([{"id": "gemm", "outcome": "skip"}], "", "false", "outcome"),
         ([{"id": "gemm", "devices": [0]}], "", "false", "devices"),
-        ([{"id": "gemm"}], "0", "false", "ISSUE"),
-        ([{"id": "gemm"}], "#12", "false", "ISSUE"),
+        ([{"id": "gemm"}], "0", "false", "plan issue"),
+        ([{"id": "gemm"}], "#12", "false", "plan issue"),
         ([{"id": "gemm"}], "", "yes", "DELIVER"),
         ([{"id": "gemm"}], "", "", "DELIVER"),
     ],
@@ -134,7 +145,7 @@ def test_plan_rejects_inputs_outside_the_interface(monkeypatch, tmp_path, target
     plan_env(monkeypatch, tmp_path, targets, issue=issue, deliver=deliver)
 
     with pytest.raises(ValueError, match=error):
-        kernel_worker.main(["plan"])
+        kernel_scenario.KernelScenario().main(["plan"])
 
     assert not (tmp_path / "plan.json").exists()
     assert not (tmp_path / "output").exists()
@@ -143,9 +154,9 @@ def test_plan_rejects_inputs_outside_the_interface(monkeypatch, tmp_path, target
 @pytest.mark.parametrize(
     "changes, error",
     [
-        ({"request": ""}, "REQUEST"),
-        ({"request": "77"}, "REQUEST"),
-        ({"request": "comment-77\nmatrix={}"}, "REQUEST"),
+        ({"request": ""}, "plan request"),
+        ({"request": "77"}, "plan request"),
+        ({"request": "comment-77\nmatrix={}"}, "plan request"),
         ({"context": "not json"}, "AW_CONTEXT"),
         ({"context": "[]"}, "AW_CONTEXT"),
         ({"context": '{"repo": "o/r"}'}, "AW_CONTEXT"),
@@ -155,7 +166,7 @@ def test_plan_rejects_a_request_or_caller_it_cannot_identify(monkeypatch, tmp_pa
     plan_env(monkeypatch, tmp_path, [{"id": "gemm"}], **changes)
 
     with pytest.raises(ValueError, match=error):
-        kernel_worker.main(["plan"])
+        kernel_scenario.KernelScenario().main(["plan"])
 
     assert not (tmp_path / "output").exists()
 
@@ -164,24 +175,24 @@ def test_plan_rejects_a_head_that_is_not_a_commit_sha(monkeypatch, tmp_path):
     plan_env(monkeypatch, tmp_path, [{"id": "gemm"}])
     monkeypatch.setenv("GITHUB_SHA", "main")
 
-    with pytest.raises(ValueError, match="GITHUB_SHA"):
-        kernel_worker.main(["plan"])
+    with pytest.raises(ValueError, match="plan head"):
+        kernel_scenario.KernelScenario().main(["plan"])
 
 
 def test_plan_without_an_issue_keeps_it_empty(monkeypatch, tmp_path):
     plan_env(monkeypatch, tmp_path, [{"id": "gemm"}], issue="")
 
-    assert kernel_worker.main(["plan"]) == 0
+    assert kernel_scenario.KernelScenario().main(["plan"]) == 0
 
     assert json.loads((tmp_path / "plan.json").read_text())["issue"] == ""
 
 
 def test_run_starts_every_target_at_once_on_its_devices_and_fails_after_all_finish(monkeypatch, tmp_path):
     group_targets = [
-        {"id": "gemm-a", "ranks": 2, "outcome": "success", "devices": [0, 1]},
-        {"id": "gemm-b", "ranks": 1, "outcome": "failure", "devices": [2]},
-        {"id": "moe", "ranks": 1, "outcome": "interrupted", "devices": [3]},
-        {"id": "norm", "ranks": 1, "outcome": "stopped", "devices": [4]},
+        group_target("gemm-a", [0, 1]),
+        group_target("gemm-b", [2], "failure"),
+        group_target("moe", [3], "interrupted"),
+        group_target("norm", [4], "stopped"),
     ]
     started = run_env(monkeypatch, tmp_path, group_targets, attempt=1, expected_concurrent=4)
 
@@ -193,51 +204,19 @@ def test_run_starts_every_target_at_once_on_its_devices_and_fails_after_all_fini
         "moe": "3|",
         "norm": "4|",
     }
+    gemm_a, gemm_b, moe, norm = group_targets
     assert read_results(tmp_path) == {
-        "gemm-a.json": {
-            "id": "gemm-a",
-            "ranks": 2,
-            "outcome": "success",
-            "goal_met": True,
-            "request": "comment-77",
-            "run_id": "456",
-            "attempt": 1,
-            "devices": [0, 1],
-        },
-        "gemm-b.json": {
-            "id": "gemm-b",
-            "ranks": 1,
-            "outcome": "failure",
-            "request": "comment-77",
-            "run_id": "456",
-            "attempt": 1,
-            "devices": [2],
-        },
-        "moe.json": {
-            "id": "moe",
-            "ranks": 1,
-            "outcome": "interrupted",
-            "request": "comment-77",
-            "run_id": "456",
-            "attempt": 1,
-            "devices": [3],
-        },
-        "norm.json": {
-            "id": "norm",
-            "ranks": 1,
-            "outcome": "stopped",
-            "request": "comment-77",
-            "run_id": "456",
-            "attempt": 1,
-            "devices": [4],
-        },
+        "gemm-a.json": result(gemm_a, "success", 1, goal_met=True),
+        "gemm-b.json": result(gemm_b, "failure", 1),
+        "moe.json": result(moe, "interrupted", 1),
+        "norm.json": result(norm, "stopped", 1),
     }
 
 
 def test_run_succeeds_when_every_target_succeeds_or_stops(monkeypatch, tmp_path):
     group_targets = [
-        {"id": "gemm", "ranks": 1, "outcome": "success", "devices": [0]},
-        {"id": "moe", "ranks": 1, "outcome": "stopped", "devices": [1]},
+        group_target("gemm", [0]),
+        group_target("moe", [1], "stopped"),
     ]
     run_env(monkeypatch, tmp_path, group_targets, attempt=1, expected_concurrent=2)
 
@@ -247,17 +226,16 @@ def test_run_succeeds_when_every_target_succeeds_or_stops(monkeypatch, tmp_path)
 
 
 def test_run_records_a_finished_target_that_missed_its_goal(monkeypatch, tmp_path):
-    group_targets = [{"id": "gemm", "ranks": 1, "outcome": "unmet", "devices": [0]}]
+    group_targets = [group_target("gemm", [0], "unmet")]
     run_env(monkeypatch, tmp_path, group_targets, attempt=1, expected_concurrent=1)
 
     assert kernel_worker.main(["run"]) == 0
 
-    result = read_results(tmp_path)["gemm.json"]
-    assert (result["outcome"], result["goal_met"]) == ("success", False)
+    assert read_results(tmp_path)["gemm.json"] == result(group_targets[0], "success", 1, goal_met=False)
 
 
 def test_run_selects_target_devices_among_the_eight_the_runner_exposes_through_rocr(monkeypatch, tmp_path):
-    group_targets = [{"id": "gemm", "ranks": 2, "outcome": "success", "devices": [6, 7]}]
+    group_targets = [group_target("gemm", [6, 7])]
     started = run_env(monkeypatch, tmp_path, group_targets, attempt=1, expected_concurrent=1)
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "8,9,10,11,12,13,14,15")
 
@@ -271,7 +249,7 @@ def test_run_selects_target_devices_among_the_eight_the_runner_exposes_through_r
     [("ROCR_VISIBLE_DEVICES", "0,1,2,3"), ("CUDA_VISIBLE_DEVICES", "0"), ("GPU_DEVICE_ORDINAL", "0")],
 )
 def test_run_refuses_device_selection_that_conflicts_with_its_own(monkeypatch, tmp_path, name, value):
-    group_targets = [{"id": "gemm", "ranks": 1, "outcome": "success", "devices": [0]}]
+    group_targets = [group_target("gemm", [0])]
     started = run_env(monkeypatch, tmp_path, group_targets, attempt=1, expected_concurrent=1)
     monkeypatch.setenv(name, value)
 
@@ -305,7 +283,7 @@ def fake_torch(monkeypatch, architectures, ones_sum=None):
 
 def run_target(monkeypatch, outcome, attempt, ranks=1):
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(attempt))
-    target = {"id": "gemm", "ranks": ranks, "outcome": outcome, "devices": list(range(ranks))}
+    target = group_target("gemm", list(range(ranks)), outcome)
     return kernel_worker.main(["target", json.dumps(target)])
 
 
@@ -349,66 +327,44 @@ def test_a_rerun_skips_targets_an_earlier_attempt_finished_and_leaves_their_resu
     monkeypatch, tmp_path
 ):
     group_targets = [
-        {"id": "gemm-a", "ranks": 2, "outcome": "success", "devices": [0, 1]},
-        {"id": "gemm-b", "ranks": 1, "outcome": "failure", "devices": [2]},
-        {"id": "moe", "ranks": 1, "outcome": "interrupted", "devices": [3]},
-        {"id": "norm", "ranks": 1, "outcome": "stopped", "devices": [4]},
+        group_target("gemm-a", [0, 1]),
+        group_target("gemm-b", [2], "failure"),
+        group_target("moe", [3], "interrupted"),
+        group_target("norm", [4], "stopped"),
     ]
     started = run_env(monkeypatch, tmp_path, group_targets, attempt=3, expected_concurrent=2)
     for target in group_targets:
-        goal = {"goal_met": True} if target["outcome"] == "success" else {}
-        write_artifact_result(
-            tmp_path,
-            "result-456-1-0",
-            dict(target, request="comment-77", run_id="456", attempt=1, **goal),
-        )
+        goal_met = True if target["outcome"] == "success" else None
+        write_artifact_result(tmp_path, "result-456-1-0", result(target, target["outcome"], 1, goal_met))
 
     assert kernel_worker.main(["run"]) == 1
 
     assert sorted(path.name for path in started.iterdir()) == ["gemm-b", "moe"]
+    _, gemm_b, moe, _ = group_targets
     assert read_results(tmp_path) == {
-        "gemm-b.json": {
-            "id": "gemm-b",
-            "ranks": 1,
-            "outcome": "failure",
-            "request": "comment-77",
-            "run_id": "456",
-            "attempt": 3,
-            "devices": [2],
-        },
-        "moe.json": {
-            "id": "moe",
-            "ranks": 1,
-            "outcome": "interrupted",
-            "request": "comment-77",
-            "run_id": "456",
-            "attempt": 3,
-            "devices": [3],
-        },
+        "gemm-b.json": result(gemm_b, "failure", 3),
+        "moe.json": result(moe, "interrupted", 3),
     }
 
 
 def test_a_rerun_runs_again_targets_whose_earlier_results_do_not_match_this_run(monkeypatch, tmp_path):
     group_targets = [
-        {"id": "gemm", "ranks": 1, "outcome": "success", "devices": [0]},
-        {"id": "moe", "ranks": 2, "outcome": "success", "devices": [1, 2]},
-        {"id": "norm", "ranks": 1, "outcome": "success", "devices": [3]},
-        {"id": "rope", "ranks": 1, "outcome": "success", "devices": [4]},
-        {"id": "topk", "ranks": 1, "outcome": "success", "devices": [5]},
+        group_target("gemm", [0]),
+        group_target("moe", [1, 2]),
+        group_target("norm", [3]),
+        group_target("rope", [4]),
+        group_target("topk", [5]),
     ]
     started = run_env(monkeypatch, tmp_path, group_targets, attempt=2, expected_concurrent=5)
-    finished = {
-        "outcome": "success",
-        "goal_met": True,
-        "request": "comment-77",
-        "run_id": "456",
-        "attempt": 1,
-    }
-    write_artifact_result(tmp_path, "result-999-1-0", {**group_targets[0], **finished, "run_id": "999"})
-    write_artifact_result(tmp_path, "result-456-1-0", {**group_targets[1], **finished, "devices": [1, 3]})
-    write_artifact_result(tmp_path, "result-456-1-0", {**group_targets[2], **finished}, text="not json")
-    write_artifact_result(tmp_path, "result-456-2-0", {**group_targets[3], **finished})
-    write_artifact_result(tmp_path, "result-456-1-0", {**group_targets[4], **finished, "attempt": "1"})
+    gemm, moe, norm, rope, topk = (result(target, "success", 1, goal_met=True) for target in group_targets)
+    gemm["produced_by"]["run_id"] = "999"
+    moe["target"] = {**moe["target"], "devices": [1, 3]}
+    topk["produced_by"]["attempt"] = "1"
+    write_artifact_result(tmp_path, "result-999-1-0", gemm)
+    write_artifact_result(tmp_path, "result-456-1-0", moe)
+    write_artifact_result(tmp_path, "result-456-1-0", norm, text="not json")
+    write_artifact_result(tmp_path, "result-456-2-0", rope)
+    write_artifact_result(tmp_path, "result-456-1-0", topk)
 
     assert kernel_worker.main(["run"]) == 0
 

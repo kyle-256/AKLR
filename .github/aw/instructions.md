@@ -16,7 +16,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 | 编排 | `workflows/shepherd.md` | 动态请求唯一的主 Orchestrator，用路由表描述各场景，选中后读取 Playbook 并委派 |
 | 场景规则 | `playbooks/<playbook>.md` | 何时委派、验收、停止，以及 `targets` 的字段 |
 | 场景执行 | `workflows/<workflow>.yml`、`scripts/<场景>/` | Worker 工作流及场景专用脚本 |
-| 公共能力 | `scripts/common/`、`actions/` | 契约、去重、预检、控制、唤醒、留档，不得出现任何场景名称 |
+| 公共能力 | `scripts/common/`、`actions/` | 契约、去重、预检、控制、唤醒、留档，代码中不得出现任何场景名称。能力清单见 `scripts/common/README.md` |
 | 场景登记 | `scenarios.json` | 供程序使用的场景名、标题和 Worker 工作流。语义描述只写在 `shepherd.md` 的路由表中 |
 
 **源文件只放在 `workflows/`。** GitHub 只执行 `.github/workflows/` 顶层的文件，所以由 `compile_workflows.sh` 编译或复制过去。
@@ -33,7 +33,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 | 续派 | 同一请求的后一次委派。`continues` 必须是该请求最近一次、且已结束的委派，首次委派为空 |
 | 计划 | `plan.json`，包含 `request`、`planned_by`、`continues`、`issue`、`deliver`、`head` 和 `targets`。先保存，再占用资源 |
 | 目标 | `targets` 中的一项，1 至 64 个，必有唯一的 `id`，保存计划时补上分组 `group`，其余字段由场景定义 |
-| 结果 | 每个目标一个 JSON，包含计划中的目标字段、`outcome`、`request`、`run_id`、`attempt`，可选 `details`。`success` 必须带 `goal_met` |
+| 结果 | 每个目标一个 JSON，字段固定为 `target`（计划中的目标，原样）、`produced_by`（`request`、`run_id`、`attempt`）、`outcome`、`goal_met`、`details`。`goal_met` 在 `success` 时为布尔值，其余为 `null` |
 | 状态 | `success` 完成，`stopped` 主动停止，`failure` 失败，`interrupted` 中断。前两种在重试时不再执行 |
 
 - **执行成功不等于业务达标。** `outcome` 只表示执行状态，`goal_met` 表示目标是否达成，由场景判断。指标和证据写入 `details`。
@@ -42,7 +42,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 - **标题格式**：`<名称> #<issue 或 0> (<请求>)`，公共代码据此查找请求对应的 Run。
 - **重复通知不重复委派。** Shepherd 在调用模型前检查，预检在占用资源前再检查。
   被预检拒绝的 Run 没有保存计划，不算委派。
-- **同一请求同时只有一次委派。** 自动续派最多 3 次（`delegations.cjs` 的 `MAX_CONTINUATIONS`），之后由人决定。
+- **同一请求同时只有一次委派。** 自动续派最多 3 次（`orchestration/delegations.cjs` 的 `MAX_CONTINUATIONS`），之后由人决定。
 
 每项事实只有一个权威来源：
 
@@ -56,9 +56,9 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 
 ### 实时进度
 
-Worker 脚本通过 `progress.py` 的 `ProgressReporter` 上报，`actions/run` 在脚本运行期间发布快照，Dashboard 每分钟读取一次：
+Worker 脚本通过 `ProgressReporter` 上报，`actions/run` 在脚本运行期间发布快照，Dashboard 每分钟读取一次：
 
-- `stage()` 上报阶段，`checkpoint()` 上报恢复点。目标结束由 `contract.save_result()` 自动上报，脚本结束由 `actions/run` 判断。
+- `stage()` 上报阶段，`checkpoint()` 上报恢复点。目标结束由 `ResultRecorder.record()` 自动上报，脚本结束由 `actions/run` 判断。
 - 文字只能是一句简短的英文，不含 Markdown 字符，最长 80 个字符，否则会被忽略。
 - 快照为 Artifact `progress-<run_id>-<attempt>-<group>-<version>`，保留 1 天，每分钟最多一个，内容不变时不上传。
 - 进度只用于展示。结论、重试和唤醒只看 `result` 和报告，上报失败不影响 Worker。
@@ -83,17 +83,21 @@ Shepherd 派发后即退出，不等待 Worker。Worker 结束后由程序核对
 
 1. **登记**：在 `scenarios.json` 增加一项。场景名即命令 `/shepherd <场景>` 和标签 `shepherd:<场景>`。
 2. **写 Playbook**：说明适用范围、`targets` 字段、缺少条件时如何澄清、停止条件和交付条件。
-3. **写 Worker 工作流** `workflows/<workflow>.yml`：
+3. **声明场景** `scripts/<场景>/<场景>_scenario.py`：继承 `Target` 增加字段和检查，继承 `Scenario` 提供名称、报告标题，
+   以及按需覆盖 `arrange()`（分组）、`check()`（目标之间的约束）、`columns()`（报告列）。`plan` 和 `report` 命令由基类提供。
+4. **写 Worker 脚本**：执行方式由场景决定。用 `Scenario.planned_targets()` 读取本组目标，用 `ResultRecorder.finished_before()`
+   跳过已完成的目标，每个目标结束后立即用 `ResultRecorder.record()` 保存。
+5. **写 Worker 工作流** `workflows/<workflow>.yml`：
    - 只用 `workflow_dispatch` 触发，声明 `request`、`issue`、`targets`、`deliver`、`continues`、`aw_context` 六个输入。
-   - `plan`：调用 `contract.save_plan()`，再使用 `actions/preflight`。
-   - `worker`：用 `actions/run` 执行脚本，用 `contract.finished_before()` 跳过已完成的目标，用 `contract.save_result()` 保存结果和 `goal_met`。
-   - `report`：调用 `contract.report_main()`，只提供场景自己的字段检查和报告列。
+   - `plan`：执行场景脚本的 `plan` 命令，再使用 `actions/preflight`。输出 `matrix` 即 `worker` 的矩阵。
+   - `worker`：用 `actions/run` 执行 Worker 脚本，并上传 `results/`。重试时先下载此前的 `plan` 和 `result`。
+   - `report`：执行场景脚本的 `report` 命令。
      报告的 Artifact 名使用输出 `artifact`。计划未完成时该 Job 必须失败，唤醒依据 Run 的结论和报告名。
    - `record`：使用 `actions/record` 把结论写回原帖。
-4. **接入 Shepherd**：在 `shepherd.md` 的 `dispatch-workflow.workflows` 中加上工作流名，并在路由表中加一行，
+6. **接入 Shepherd**：在 `shepherd.md` 的 `dispatch-workflow.workflows` 中加上工作流名，并在路由表中加一行，
    写明适用的请求（附例句）、不属于该场景的请求和 Playbook 路径。Playbook 在选中后才读取，不编译进提示词。
-5. **接入 Dashboard**：在 `shepherd-events.yml` 的 `workflow_run.workflows` 中加上工作流名。
-6. **检查**：运行 `compile_workflows.sh` 和下列测试。`test_scenarios.py` 会指出漏掉的步骤。
+7. **接入 Dashboard**：在 `shepherd-events.yml` 的 `workflow_run.workflows` 中加上工作流名。
+8. **检查**：运行 `compile_workflows.sh` 和下列测试。`test_scenarios.py` 会指出漏掉的步骤。
 
 ```bash
 python -m pytest harness/tests/shepherd
@@ -104,23 +108,13 @@ node --test harness/tests/shepherd/*.test.cjs
 
 ## 4. 公共能力索引
 
-| 能力 | 用途 | 输入与输出 | 所需权限 |
-| --- | --- | --- | --- |
-| `scripts/common/contract.py` | 计划、结果、断点跳过和报告 | 公共输入、目标 → `plan.json`、`results/`、`report.md` | 无 |
-| `actions/preflight` | 检查 Issue、交付授权和重复请求，保存计划 | `plan.json` → `plan` Artifact | `actions: read`、`issues: read` |
-| `actions/run` | 执行 Worker 脚本并发布实时进度 | 命令、分组、目标 → `progress` Artifact | 无 |
-| `scripts/common/progress.py` | 在 Worker 脚本中上报阶段和恢复点 | 目标、文字 → 进度记录 | 无 |
-| `actions/record` | 把 `report.md` 写入原帖，重试时更新 | Artifact 名、Issue 号 → 一条评论 | `issues: write`、`pull-requests: write` |
-| `scripts/common/delegations.cjs` | 按请求或场景查找委派 | 请求 → 委派列表 | `actions: read` |
-| `scripts/common/wake.cjs` | 核对结束的 Worker，按需唤醒 Shepherd | 最近的 Run → Shepherd Run | `actions: write`、`issues: read`、`pull-requests: read` |
-| `scripts/common/admit.cjs` | 模型启动前拦截重复请求和过期通知 | 请求、来源 Run → `delegations.json` | `actions: read`、`issues: read` |
-| `scripts/fortnightly.py` | 双周判断、GitHub 分页读取，供固定流程使用 | 日期或 API 路径 → 布尔值或列表 | 取决于路径 |
+`scripts/common/README.md` 是公共能力的唯一清单，列出每个类的职责、所需权限，以及各场景的使用情况。新增或修改公共能力时同步更新。
 
 ## 5. 新增公共代码的条件
 
 - 依次评估 gh-aw、GitHub Actions、AKLR 现有工具和开源组件，确认都不能满足后再自研，并在提交说明中写明理由。
 - 只抽象跨场景协作必需的语义和接口。指标、设备分配等留在场景内。
-- 确定性步骤优先用 Shell 或 Python。主要调用 GitHub API 时用 `actions/github-script`，需要共用或测试时再拆成 `.cjs`。
+- 确定性步骤优先用 Shell 或 Python。主要调用 GitHub API 时用 `actions/github-script`，需要共用或测试时再写成 `scripts/common/orchestration/` 中的类。
 
 ## 6. gh-aw 运行配置
 

@@ -20,4 +20,9 @@ runs:
       env:
         ISSUE: ${{ inputs.issue }}
       with:
-        script: await require('./harness/automations/shepherd/scripts/common/record.cjs')({github, context})
+        script: |
+          const {Shepherd} = require('./harness/automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+          await new Shepherd({github, context, core}).recordConclusion({
+            issue: Number(process.env.ISSUE),
+            report: require('node:fs').readFileSync('evidence/report.md', 'utf8'),
+          });

@@ -1,0 +1,24 @@
+"""Reading GitHub from Python, through the `gh` command every runner has."""
+
+import json
+import subprocess
+
+
+class GitHubApi:
+    """Reads one repository. Paths are relative to it, like `commits/main`."""
+
+    def __init__(self, repository):
+        self.repository = repository
+
+    def get(self, path):
+        return self._call(path)
+
+    def list(self, path, key=None):
+        """Every item of a paginated list; `key` names the list in an object page, like `workflow_runs`."""
+        pages = self._call("--paginate", "--slurp", path)
+        return [item for page in pages for item in (page[key] if key else page)]
+
+    def _call(self, *arguments):
+        *options, path = arguments
+        command = ["gh", "api", *options, f"repos/{self.repository}/{path}"]
+        return json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout)

@@ -7,7 +7,10 @@ runs:
   steps:
     - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
       with:
-        script: await require('./harness/automations/shepherd/scripts/common/preflight.cjs')({github, context, core})
+        script: |
+          const {Shepherd} = require('./harness/automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+          const plan = JSON.parse(require('node:fs').readFileSync('plan.json', 'utf8'));
+          await new Shepherd({github, context, core}).checkPlan(plan);
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: plan-${{ github.run_id }}-${{ github.run_attempt }}

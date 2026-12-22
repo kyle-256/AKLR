@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
-fortnightly = importlib.import_module("fortnightly")
+github_api = importlib.import_module("common.github_api")
+schedule = importlib.import_module("common.schedule")
 release_gate = importlib.import_module("release_gate")
 
 REPOSITORY = "AMD-AGI/AKLR"
@@ -30,9 +31,11 @@ def github(monkeypatch):
             raise AssertionError(f"unexpected GitHub API call {path}")
         return routes[path]
 
-    monkeypatch.setattr(fortnightly, "github_api", read)
-    monkeypatch.setattr(fortnightly, "github_list", lambda path, key=None: read(path))
-    monkeypatch.setattr(fortnightly, "beijing_today", lambda: RELEASE_FRIDAY)
+    monkeypatch.setattr(
+        github_api.GitHubApi, "_call", lambda self, *args: read(f"repos/{self.repository}/{args[-1]}")
+    )
+    monkeypatch.setattr(github_api.GitHubApi, "list", lambda self, path, key=None: self.get(path))
+    monkeypatch.setattr(schedule.FortnightlySchedule, "today", staticmethod(lambda: RELEASE_FRIDAY))
     routes[f"repos/{REPOSITORY}/commits/main"] = {"sha": HEAD}
     routes[f"repos/{REPOSITORY}/git/matching-refs/tags/v"] = []
     routes[f"repos/{REPOSITORY}/releases"] = []
@@ -80,7 +83,7 @@ def refused(capsys, *args):
 
 
 def test_an_off_week_releases_nothing_unless_a_person_asks_for_now(github, monkeypatch, capsys):
-    monkeypatch.setattr(fortnightly, "beijing_today", lambda: OFF_FRIDAY)
+    monkeypatch.setattr(schedule.FortnightlySchedule, "today", staticmethod(lambda: OFF_FRIDAY))
     full_ci(github, HEAD)
 
     skipped = plan(capsys)

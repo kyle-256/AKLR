@@ -31,14 +31,10 @@ runs:
         TARGETS: ${{ inputs.targets }}
       with:
         script: |
-          const publish = require('./harness/automations/shepherd/scripts/common/publish.cjs');
-          const directory = `${process.env.RUNNER_TEMP}/shepherd-progress`;
-          const client = await publish.artifactClient(directory).catch(() => null);
-          if (!client) core.warning('The Artifact SDK is not available: no progress is published.');
-          await publish({context, core}, {
+          const {Shepherd} = require('./harness/automations/shepherd/scripts/common/orchestration/shepherd.cjs');
+          await new Shepherd({github, context, core}).runScript({
             command: process.env.RUN,
             group: process.env.GROUP,
             targetIds: JSON.parse(process.env.TARGETS).map(target => target.id),
-            directory,
-            client,
+            directory: `${process.env.RUNNER_TEMP}/shepherd-progress`,
           });

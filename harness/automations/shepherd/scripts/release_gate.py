@@ -16,7 +16,8 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path
 
-import fortnightly
+from common.github_api import GitHubApi
+from common.schedule import RELEASE_SCHEDULE
 
 CI_JOBS = ("code-lint", "aiter-test", "sglang-test", "vllm-test")
 VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
@@ -31,33 +32,29 @@ class ReleaseError(Exception):
     pass
 
 
-def is_full_ci(repository, run):
+def is_full_ci(github, run):
     return (
         run["event"] == "workflow_dispatch"
         and run["head_branch"] == "main"
-        and run["head_repository"]["full_name"] == repository
+        and run["head_repository"]["full_name"] == github.repository
     )
 
 
-def full_ci_runs(repository, sha):
+def full_ci_runs(github, sha):
     """The full AKLR-CI runs on sha (dispatches on main of this repository), newest first."""
-    runs = fortnightly.github_list(
-        f"repos/{repository}/actions/workflows/ci.yaml/runs?head_sha={sha}&event=workflow_dispatch",
+    runs = github.list(
+        f"actions/workflows/ci.yaml/runs?head_sha={sha}&event=workflow_dispatch",
         "workflow_runs",
     )
-    return sorted(
-        (run for run in runs if is_full_ci(repository, run)), key=lambda run: run["id"], reverse=True
-    )
+    return sorted((run for run in runs if is_full_ci(github, run)), key=lambda run: run["id"], reverse=True)
 
 
-def green_ci_run(repository, sha):
+def green_ci_run(github, sha):
     """The newest full AKLR-CI run on sha in which every required job ran and succeeded."""
-    for run in full_ci_runs(repository, sha):
+    for run in full_ci_runs(github, sha):
         if run["conclusion"] != "success":
             continue
-        jobs = fortnightly.github_list(
-            f"repos/{repository}/actions/runs/{run['id']}/jobs?filter=latest", "jobs"
-        )
+        jobs = github.list(f"actions/runs/{run['id']}/jobs?filter=latest", "jobs")
         succeeded = {job["name"] for job in jobs if job["conclusion"] == "success"}
         if succeeded.issuperset(CI_JOBS):
             return run
@@ -74,56 +71,57 @@ def next_version(today, tags):
     return f"v{year:02d}.{month}.{max(taken, default=-1) + 1}"
 
 
-def version_tags(repository):
+def version_tags(github):
     """Each version tag and the commit it points at."""
     tags = {}
-    for ref in fortnightly.github_list(f"repos/{repository}/git/matching-refs/tags/v"):
+    for ref in github.list("git/matching-refs/tags/v"):
         name = ref["ref"].removeprefix("refs/tags/")
         pointed = ref["object"]
         if not VERSION.fullmatch(name):
             continue
         if pointed["type"] == "tag":
-            pointed = fortnightly.github_api(f"repos/{repository}/git/tags/{pointed['sha']}")["object"]
+            pointed = github.get(f"git/tags/{pointed['sha']}")["object"]
         tags[name] = pointed["sha"]
     return tags
 
 
-def version_drafts(repository):
-    releases = fortnightly.github_list(f"repos/{repository}/releases")
+def version_drafts(github):
+    releases = github.list("releases")
     return [release for release in releases if release["draft"] and VERSION.fullmatch(release["tag_name"])]
 
 
-def main_head(repository):
-    return fortnightly.github_api(f"repos/{repository}/commits/main")["sha"]
+def main_head(github):
+    return github.get("commits/main")["sha"]
 
 
-def check_on_main(repository, sha, head):
+def check_on_main(github, sha, head):
     if not SHA.fullmatch(sha):
         raise ReleaseError(f"{sha} is not a full commit SHA")
-    compared = fortnightly.github_api(f"repos/{repository}/compare/{sha}...{head}")
+    compared = github.get(f"compare/{sha}...{head}")
     if compared["status"] not in ("ahead", "identical"):
         raise ReleaseError(f"{sha} is not a commit of main")
 
 
-def plan(repository, sha=None, now=False):
-    today = fortnightly.beijing_today()
-    if not now and not fortnightly.is_fortnightly_week(today):
-        return {"action": "skip", "reason": f"{today} is in an off week of the fortnightly schedule"}
-    head = main_head(repository)
+def plan(github, sha=None, now=False):
+    today = RELEASE_SCHEDULE.today()
+    off_week = RELEASE_SCHEDULE.skip_reason(today)
+    if off_week and not now:
+        return {"action": "skip", "reason": off_week}
+    head = main_head(github)
     sha = sha or head
-    check_on_main(repository, sha, head)
-    tags = version_tags(repository)
+    check_on_main(github, sha, head)
+    tags = version_tags(github)
     released = [name for name, tagged in tags.items() if tagged == sha]
     if released:
         return {"action": "skip", "reason": f"{sha[:12]} is released as {released[0]}"}
     previous = max(tags, key=version_numbers, default=None)
     if previous:
-        compared = fortnightly.github_api(f"repos/{repository}/compare/{tags[previous]}...{sha}")
+        compared = github.get(f"compare/{tags[previous]}...{sha}")
         if compared["status"] != "ahead":
             return {"action": "skip", "reason": f"{previous}, the newest release, already holds {sha[:12]}"}
-    run = green_ci_run(repository, sha)
+    run = green_ci_run(github, sha)
     if run is None:
-        running = [run for run in full_ci_runs(repository, sha) if run["status"] != "completed"]
+        running = [run for run in full_ci_runs(github, sha) if run["status"] != "completed"]
         if running:
             raise ReleaseError(
                 f"AKLR-CI run {running[0]['html_url']} is still validating {sha[:12]}; release when it is green"
@@ -132,7 +130,7 @@ def plan(repository, sha=None, now=False):
             f"no full AKLR-CI run is green on {sha[:12]}: run `gh workflow run ci.yaml --ref main` and "
             "release when it is green"
         )
-    drafts = version_drafts(repository)
+    drafts = version_drafts(github)
     same_commit = [release["tag_name"] for release in drafts if release["target_commitish"] == sha]
     version = same_commit[0] if same_commit else next_version(today, tags)
     clashing = [
@@ -190,20 +188,20 @@ def check_dist(version, source, dist):
     (dist / CHECKSUMS).write_text("".join(f"{file_sha256(path)}  {path.name}\n" for path in files))
 
 
-def publish_check(repository, sha, version, dist):
+def publish_check(github, sha, version, dist):
     """After approval: the draft still targets the validated commit and holds the files this run built."""
-    environment = fortnightly.github_api(f"repos/{repository}/environments/{RELEASE_ENVIRONMENT}")
+    environment = github.get(f"environments/{RELEASE_ENVIRONMENT}")
     rules = [rule["type"] for rule in environment.get("protection_rules") or []]
     if "required_reviewers" not in rules:
         raise ReleaseError(f"the environment {RELEASE_ENVIRONMENT} has no required reviewers")
-    check_on_main(repository, sha, main_head(repository))
-    if green_ci_run(repository, sha) is None:
+    check_on_main(github, sha, main_head(github))
+    if green_ci_run(github, sha) is None:
         raise ReleaseError(f"no full AKLR-CI run is green on {sha[:12]}")
-    if version in version_tags(repository):
+    if version in version_tags(github):
         raise ReleaseError(f"{version} is already tagged")
     drafts = [
         release
-        for release in version_drafts(repository)
+        for release in version_drafts(github)
         if release["tag_name"] == version and release["target_commitish"] == sha
     ]
     built = {path.name: f"sha256:{file_sha256(path)}" for path in dist.iterdir()}
@@ -236,11 +234,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
-            print(json.dumps(plan(args.repository, args.sha, args.now)))
+            print(json.dumps(plan(GitHubApi(args.repository), args.sha, args.now)))
         elif args.command == "check-dist":
             check_dist(args.version, args.source, args.dist)
         else:
-            print(json.dumps(publish_check(args.repository, args.sha, args.version, args.dist)))
+            print(json.dumps(publish_check(GitHubApi(args.repository), args.sha, args.version, args.dist)))
     except ReleaseError as error:
         print(f"release_gate.py {args.command}: {error}", file=sys.stderr)
         sys.exit(1)
