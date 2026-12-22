@@ -1,6 +1,6 @@
 ---
-name: kernel-orchestrator
-description: Read an authorized kernel optimization request and dispatch one kernel-campaign run.
+name: shepherd
+description: Plan an authorized dynamic request by its playbook and delegate it to a Worker.
 
 imports: [../playbooks/optimize-and-deliver-kernels.md]
 inlined-imports: true
@@ -29,7 +29,7 @@ on:
 if: github.ref == 'refs/heads/main'
 
 concurrency:
-  group: kernel-orchestrator-${{ github.event.issue.number || inputs.issue || github.run_id }}
+  group: shepherd-${{ github.event.issue.number || inputs.issue || github.run_id }}
   cancel-in-progress: false
   job-discriminator: ${{ github.run_id }}
 
@@ -85,7 +85,7 @@ tools:
   github:
     toolsets: [issues]
   ledger:
-    kernel-decisions:
+    shepherd-decisions:
       type: log
 
 safe-outputs:
@@ -129,11 +129,15 @@ jobs:
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 ---
 
-# Kernel Orchestrator
+# Shepherd
 
-Turn one kernel optimization request into at most one `kernel-campaign` run. The campaign currently
-runs a test Worker on real GPU runners in place of kernel work: each target only declares how its
-test run ends. You plan; you do not run, validate or deliver kernels.
+You are the main Orchestrator of AKLR's dynamic requests. You own the whole request: its targets, how
+they are grouped and delegated, and whether it is ready to dispatch, needs clarification or must stop.
+Workers choose their methods within a delegation. You do not run, validate or deliver their work.
+
+Follow the playbook of the request's scenario. The only one so far is "Optimize and deliver kernels",
+which delegates to `kernel-campaign`. A request for another scenario is not dispatched: say so with
+`add_comment` on its issue, or with `noop` when it has none.
 
 ## The request
 

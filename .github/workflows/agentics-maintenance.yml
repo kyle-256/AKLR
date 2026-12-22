@@ -706,8 +706,8 @@ jobs:
         with:
           destination: ${{ runner.temp }}/gh-aw/actions
 
-      - name: Plan ledger compaction (kernel-decisions, untrusted, read-only)
-        if: ${{ inputs.operation != 'compact_ledger' || inputs.ledger == '' || inputs.ledger == 'kernel-decisions' }}
+      - name: Plan ledger compaction (shepherd-decisions, untrusted, read-only)
+        if: ${{ inputs.operation != 'compact_ledger' || inputs.ledger == '' || inputs.ledger == 'shepherd-decisions' }}
         continue-on-error: true
         timeout-minutes: 15
         id: plan_0
@@ -716,7 +716,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_AW_LEDGER_COMPACTION_CONFIG: |-
             {
-              "branch_name": "ledgers/kernel-decisions",
+              "branch_name": "ledgers/shepherd-decisions",
               "compaction": {
                 "schedule": "daily",
                 "min_segments": 32,
@@ -726,7 +726,7 @@ jobs:
               "max_patch_kb": 10,
               "max_record_kb": 32,
               "max_segment_kb": 100,
-              "name": "kernel-decisions",
+              "name": "shepherd-decisions",
               "schema": null,
               "type": "log"
             }
@@ -774,7 +774,7 @@ jobs:
           name: ledger-compaction-plans
           path: ${{ runner.temp }}/gh-aw/ledger-compaction
 
-      - name: Validate and apply ledger compaction (kernel-decisions, trusted)
+      - name: Validate and apply ledger compaction (shepherd-decisions, trusted)
         if: ${{ needs.ledger_compaction_plan.outputs.plan_0_created == 'true' }}
         id: apply_0
         continue-on-error: true
@@ -783,7 +783,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_AW_LEDGER_COMPACTION_CONFIG: |-
             {
-              "branch_name": "ledgers/kernel-decisions",
+              "branch_name": "ledgers/shepherd-decisions",
               "compaction": {
                 "schedule": "daily",
                 "min_segments": 32,
@@ -793,7 +793,7 @@ jobs:
               "max_patch_kb": 10,
               "max_record_kb": 32,
               "max_segment_kb": 100,
-              "name": "kernel-decisions",
+              "name": "shepherd-decisions",
               "schema": null,
               "type": "log"
             }

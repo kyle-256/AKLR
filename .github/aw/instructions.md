@@ -17,6 +17,10 @@ v1.2.2: read guidance at that tag, and do not upgrade it as part of another chan
   Commit each source with its lock file and any `.github/aw/actions-lock.json` change.
 - Ordinary GitHub Actions workflows (`.github/workflows/*.yml`) own fixed entry points and the
   work an agent must not decide, such as `kernel-campaign.yml`.
+- `shepherd` is the one main Orchestrator of dynamic requests. A new dynamic scenario adds a playbook and a Worker
+  to it. A fixed flow is an ordinary workflow and calls its Worker directly.
+- Prefer shell or Python for deterministic steps. Use `actions/github-script` when a step mostly calls the GitHub
+  API, and move its code to a `.cjs` file when it is shared or tested.
 
 ## Runtime
 
@@ -61,11 +65,11 @@ and 400 per detection run (`vars.GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS`). Leave
 - **Assignment**: one dispatched run. Its run ID identifies it and `run_attempt` counts its retries. A dispatched
   workflow declares an `aw_context` input, which gh-aw fills with the calling run.
 - **Result**: per-target JSON artifacts naming the request, run and attempt. The run's report joins them.
-- **Repeats**: one request gets one campaign. The Orchestrator checks before it calls the model, and the campaign
-  checks again before it asks for a GPU. A new objective or strategy is a new request.
+- **Repeats**: a repeated notice of a request never delegates again. Check before the model is called and again
+  before a Worker takes resources. How often one request may delegate is the scenario playbook's rule.
 - **Plan**: the agent output artifact, uploaded before any safe output runs, is the plan of an agentic run.
   `plan.json` is the campaign's. Do not add another store for either.
-- **Decisions**: the `kernel-decisions` ledger keeps why a request was delegated or sent back. gh-aw writes it
+- **Decisions**: the `shepherd-decisions` ledger keeps why a request was delegated or sent back. gh-aw writes it
   after the dispatch, so it is history for later runs, never the check that a dispatch happened.
 - **Conclusions**: artifacts expire. The campaign writes its report to the request's thread, one comment per run.
 

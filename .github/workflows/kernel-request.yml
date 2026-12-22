@@ -36,7 +36,7 @@ jobs:
               if (pr.data.head.repo?.id !== context.payload.repository.id) return;
             }
             await github.rest.actions.createWorkflowDispatch({
-              ...context.repo, workflow_id: 'kernel-orchestrator.lock.yml', ref: 'main',
+              ...context.repo, workflow_id: 'shepherd.lock.yml', ref: 'main',
               inputs: {
                 issue: String(issue.number),
                 request: comment ? `comment-${comment.id}` : `run-${context.runId}`,

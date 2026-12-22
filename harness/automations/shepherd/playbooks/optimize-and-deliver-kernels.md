@@ -38,7 +38,7 @@ call `noop` with the same explanation.
 
 ## Dispatch
 
-Use `ledger_append` once on `kernel-decisions` with operation `append`. Record the request,
+Use `ledger_append` once on `shepherd-decisions` with operation `append`. Record the request,
 the planning run ID, the issue if present, and the reason for the decision to delegate or ask for clarification.
 Keep this history separate from the authoritative plan in the agent output artifact. Only a
 successful `push_ledger_changes` confirms that the decision has been recorded across runs.
