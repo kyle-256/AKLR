@@ -42,9 +42,10 @@ class GitHubRepository:
             if attempt:
                 time.sleep(RETRY_SECONDS)
             done = subprocess.run(command, capture_output=True)
-            if done.returncode == 0:
+            is_gone = b"HTTP 404" in done.stderr or b"HTTP 410" in done.stderr
+            if done.returncode == 0 or is_gone:
                 break
-        else:
+        if done.returncode != 0:
             raise DownloadError(f"{artifact['name']}: {done.stderr.decode().strip()}")
         try:
             with zipfile.ZipFile(io.BytesIO(done.stdout)) as archive:

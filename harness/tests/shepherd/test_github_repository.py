@@ -34,3 +34,10 @@ def test_a_download_is_tried_again_before_it_fails(monkeypatch, tmp_path, failur
     else:
         GitHubRepository("o/r").download_artifact(artifact, tmp_path)
         assert (tmp_path / "a.json").read_text() == "{}"
+
+
+def test_an_artifact_that_is_gone_is_not_tried_again(monkeypatch, tmp_path):
+    answers = [subprocess.CompletedProcess([], 1, b"", b"gh: Not Found (HTTP 404)")]
+    monkeypatch.setattr(github_repository.subprocess, "run", lambda *args, **options: answers.pop(0))
+    with pytest.raises(DownloadError, match="404"):
+        GitHubRepository("o/r").download_artifact({"id": 1, "name": "snapshot-0-1-1"}, tmp_path)

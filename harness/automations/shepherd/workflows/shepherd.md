@@ -58,11 +58,6 @@ environment:
 runs-on: aklr-shepherd
 timeout-minutes: 15
 
-# The runner has its own Python. gh-aw would otherwise install one before the first step.
-runtimes:
-  python:
-    if: 'false'
-
 permissions:
   actions: read
   contents: read
@@ -101,14 +96,7 @@ steps:
       REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
       ISSUE: ${{ inputs.issue }}
       RESUME_RUN: ${{ inputs.resume_run }}
-      PYTHONPATH: harness/automations/shepherd/scripts
-    run: |
-      mkdir -p /tmp/gh-aw/agent
-      python3 -m common.delegation_policy admit --by shepherd --issue "$ISSUE" --request "$REQUEST" \
-        --continues "$RESUME_RUN" > /tmp/gh-aw/agent/continuations_left
-      if [ -n "$RESUME_RUN" ]; then
-        python3 -m common.snapshots results --run "$RESUME_RUN" --directory /tmp/gh-aw/agent/evidence/results
-      fi
+    run: harness/automations/shepherd/scripts/prepare_shepherd.sh
   - name: Fetch the plan and report of the run to resume
     if: inputs.resume_run != ''
     uses: actions/download-artifact@v8
