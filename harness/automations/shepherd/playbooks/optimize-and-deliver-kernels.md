@@ -6,9 +6,10 @@ Use this playbook to write kernels for AKLR schemas that have none. The Orchestr
 runs. A fixed, fully specified request can enter `kernel-campaign.yml` directly. Making a kernel that AKLR already
 serves faster is not supported yet: say so, and do not dispatch it.
 
-Each target is one schema, or one regime of its Points. Its Worker runs the campaign of `harness/skills/forge-loop-campaign`: it prepares the task,
-runs KernelForge's loop, reviews and stress-tests the kept kernel, and has `aklr validate` measure it in a clone the
-agent had no access to. Only that measurement counts for the goal.
+Each target is one schema, or one regime of its Points. Its Worker runs the campaign of
+`harness/skills/forge-loop-campaign`: it prepares the task, runs KernelForge's loop, reviews and stress-tests the kept
+kernel, and has `aklr validate` measure it in a clone the agent had no access to. Only that measurement counts for the
+goal.
 
 - **Maximize**, the default: keep the best kernel until no direction is left to try. Then the goal is met.
 - **Reach**, only when the request states a speedup: stop once every Point reaches it over AKLR's baseline. When the
@@ -23,10 +24,10 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
 - `id`: a lowercase slug matching `[a-z0-9][a-z0-9_-]{0,63}`, unique in the plan. Keep a target's `id` when you
   continue it: its saved state is found by it.
 - `schema`: the schema's name, the directory under `aklr/plugins/**/impls/<language>/`. It must have no kernel,
-  and the plan is refused when kernels of the same name already serve all of its Points, or when several schemas without
-  a kernel share the name.
+  and be the only such schema of its name.
 - `points`: the Points this target writes a kernel for, a list of `axes` exactly as the schema's `workloads` write them,
-  e.g. `[{"m":1},{"m":2}]`. Omit it for all Points. Keep it when you continue the target: with other Points it starts over.
+  e.g. `[{"m":1},{"m":2}]`. Omit it for all Points. Keep it when you continue the target: with other Points it
+  starts over, within the same time limit.
 - `starting_kernel`: the kernel to start from, a `kernel.py` or a directory with one, as a path in this repository. It
   must pass AKLR on every Point of the target. A plain GEMM, with no inputs but `a`, `b` and `bias`, needs none. Every
   other schema does: when the request names none, ask for it, and propose the nearest kernels under
@@ -45,10 +46,11 @@ When targets were given at dispatch, use exactly those. Otherwise take the targe
 names explicitly and fill in only the defaults it does not state. Never invent a target, a rank
 count, a speedup or a simulation.
 
-Then follow "Split small M from large M" in `harness/skills/forge-loop-campaign/SKILL.md` § Before step 1: a schema whose
-Points have different bounds becomes one target per regime, with the same `schema`, an `id` and `points` of its own, and
-each Point in exactly one of them. Each regime is a campaign with a card and a cost of its own, so say in `reason` where
-you split and why. Do not split targets that were given at dispatch.
+How to optimize is up to the skill. Before you plan, read its section "Before step 1" and follow it, also on whether to
+split a schema by its Points. Each regime then becomes a target with the same `schema` and its own `id` and `points`.
+Say in `reason` what you decided. Targets that were given at dispatch stay as they are.
+
+A new split is a new request, because the time limit of a target is kept by its `id`.
 
 ## Missing or unclear conditions
 

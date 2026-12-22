@@ -71,13 +71,16 @@ class KernelCampaign:
         WORK_DIRECTORY.mkdir(exist_ok=True)
         self.agent.prepare()
         try:
-            state = self._restore()
-            if state is None:
+            archive, state = self._find_saved_state()
+            can_resume = state is not None and state["fingerprint"] == self._fingerprint()
+            if can_resume:
+                self._restore(archive)
+            else:
                 self._prepare()
             # The time limit is the request's, over all of its runs. Only a person's new request starts it again.
             is_same_request = state is not None and state["request"] == os.environ["SHEPHERD_REQUEST"]
             hours_used = state["hours_used"] if is_same_request else 0.0
-            has_ended = is_same_request and state["target"] == asdict(self.target)
+            has_ended = can_resume and is_same_request and state["target"] == asdict(self.target)
             ending = (state["ending"] if has_ended else None) or self._optimize(hours_used)
             if not self._rounds(kept=True):
                 return self._result(Outcome.STOPPED, f"{ending}, and no candidate was faster than the start")
@@ -309,23 +312,20 @@ class KernelCampaign:
             self.target.id, f"round {len(self._rounds())} of run {os.environ['GITHUB_RUN_ID']}"
         )
 
-    def _restore(self):
-        """Restore the newest saved state. Returns its description, or None when there is no usable one."""
+    def _find_saved_state(self):
+        """The newest saved state and its description, or None for both."""
         for directory in (self.progress.results, self.progress.earlier_checkpoints.parent):
-            saved = directory / self.state_file
-            described = saved.with_suffix(".json")
-            if not saved.is_file() or not described.is_file():
-                continue
-            description = json.loads(described.read_text())
-            if description["fingerprint"] != self._fingerprint():
-                print(f"{self.target.id}: the schema or the stack changed; starting over", flush=True)
-                continue
-            with open(saved, "rb") as archive:
-                process = self.agent.start(["tar", "-xzf", "-", "-C", self.agent.directory], stdin=archive)
-                if process.wait():
-                    raise CampaignError("the saved state could not be restored")
-            return description
-        return None
+            archive = directory / self.state_file
+            description = archive.with_suffix(".json")
+            if archive.is_file() and description.is_file():
+                return archive, json.loads(description.read_text())
+        return None, None
+
+    def _restore(self, archive):
+        with open(archive, "rb") as file:
+            process = self.agent.start(["tar", "-xzf", "-", "-C", self.agent.directory], stdin=file)
+            if process.wait():
+                raise CampaignError("the saved state could not be restored")
 
 
 def parse_json(text):

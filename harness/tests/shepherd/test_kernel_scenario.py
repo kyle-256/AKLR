@@ -40,13 +40,13 @@ def write_schema(root, op_type, name, points, sources=(), inputs=("a", "b")):
     path.write_text(json.dumps(schema))
 
 
-def test_plan_refuses_a_schema_that_cannot_start_or_needs_no_kernel(monkeypatch, tmp_path):
+def test_plan_refuses_a_schema_that_cannot_start(monkeypatch, tmp_path):
     monkeypatch.setattr(kernel_scenario, "ROOT", tmp_path)
     write_schema(tmp_path, "gemm", "plain", [1, 8])
     write_schema(tmp_path, "gemm", "plain", [1], sources=["kernel.py"])
     write_schema(tmp_path, "gemm", "wide", [1, 512])
-    write_schema(tmp_path, "gemm", "served", [1, 8])
-    write_schema(tmp_path, "gemm", "served", [1, 8], sources=["kernel.py"])
+    split = KernelTarget(id="a", schema="wide", points=[{"m": 1}])
+    assert KernelScenario().report_columns(split, None)["Points"] == "1 of 2"
     write_schema(tmp_path, "gemm", "scaled", [1], inputs=("a", "b", "a_scale"))
     write_schema(tmp_path, "moe", "moe", [1])
     (tmp_path / "start").mkdir()
@@ -62,8 +62,6 @@ def test_plan_refuses_a_schema_that_cannot_start_or_needs_no_kernel(monkeypatch,
         assert plan_one(schema="moe", starting_kernel=start) == [["a"]]
     for fields, reason in (
         ({"schema": "unknown"}, "no kernel-less schema"),
-        ({"schema": "served"}, "already has a kernel"),
-        ({"schema": "plain", "points": [{"m": 1}]}, "already has a kernel"),
         ({"schema": "plain", "points": [{"m": 2}]}, "has no Point"),
         ({"schema": "scaled"}, "needs a starting_kernel"),
         ({"schema": "moe"}, "needs a starting_kernel"),

@@ -221,10 +221,10 @@ def test_a_later_run_of_the_same_request_gets_no_new_time_limit(campaign, monkey
     state = tmp_path / "results/checkpoints/a.state.tar.json"
     state.write_text(json.dumps({**json.loads(state.read_text()), "hours_used": 11.8}))
     monkeypatch.setenv("GITHUB_RUN_ID", "8")
-    # Also not when Shepherd changed the target.
-    for fields in ({}, {"speedup": 1.1}):
+    # Also not when Shepherd changed the target, even if the work then starts over.
+    for fields in ({}, {"speedup": 1.1}, {"points": [{"m": 1}]}, {"backend": "triton"}):
         result = campaign(**fields).run()
-        assert result.details["reason"] == "the time limit was reached"
+        assert result.details["reason"].startswith("the time limit was reached")
         assert "loop" not in campaign.commands()
 
 

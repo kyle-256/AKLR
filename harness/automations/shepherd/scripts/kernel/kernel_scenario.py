@@ -27,13 +27,11 @@ def find_schema(name):
 
 
 def check_schema(target):
-    """Raise ValueError when the target's schema cannot start, or needs no kernel."""
+    """Raise ValueError when the target's schema or Points cannot start a campaign."""
     path = find_schema(target.schema)
     schema = read_schema(path, target.points)
     if target.points and len(schema["workloads"]) != len(target.points):
         raise ValueError(f"target {target.id}: {target.schema} has no Point for some of {target.points}")
-    if list_points(schema) <= served_points(path):
-        raise ValueError(f"AKLR already has a kernel for every Point of target {target.id}: {target.schema}")
     if target.starting_kernel:
         start = (ROOT / target.starting_kernel).resolve()
         kernel = start / "kernel.py" if start.is_dir() else start
@@ -52,23 +50,18 @@ def read_schema(path, points=None):
     return schema
 
 
-def list_points(schema):
-    return {json.dumps(workload["axes"], sort_keys=True) for workload in schema["workloads"]}
-
-
-def served_points(path):
-    """The Points that the kernels of the schema's own name serve, in any language."""
-    schemas = [
-        json.loads(other.read_text()) for other in path.parents[2].glob(f"*/{path.parent.name}/*.json")
-    ]
-    return {point for schema in schemas if schema["kernel"]["sources"] for point in list_points(schema)}
+def count_points(target):
+    """How many of the schema's Points the target covers, for the report."""
+    if not target.points:
+        return "all"
+    return f"{len(target.points)} of {len(read_schema(find_schema(target.schema))['workloads'])}"
 
 
 def is_list_of_points(value):
-    if not isinstance(value, list) or not value:
+    if not isinstance(value, list) or not all(isinstance(point, dict) for point in value):
         return False
-    is_repeated = any(point in value[:index] for index, point in enumerate(value))
-    return all(isinstance(point, dict) for point in value) and not is_repeated
+    distinct = {json.dumps(point, sort_keys=True) for point in value}
+    return 0 < len(distinct) == len(value)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -148,7 +141,7 @@ class KernelScenario(Scenario):
         speedups = [point["speedup"] for point in details.get("points", []) if point["speedup"]]
         return {
             "Schema": "simulated, no kernel" if target.simulate else as_code(target.schema),
-            "Points": len(target.points) if target.points else "all",
+            "Points": count_points(target),
             "Goal": f"every Point {target.speedup}x" if target.speedup else "as fast as possible",
             "Slowest / fastest Point": f"{min(speedups):.3f}x / {max(speedups):.3f}x" if speedups else "-",
             "Why it ended": as_code(details.get("reason") or "-"),
