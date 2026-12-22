@@ -45,6 +45,8 @@ def test_plan_refuses_a_schema_that_cannot_start(monkeypatch, tmp_path):
     write_schema(tmp_path, "gemm", "plain", [1, 8])
     write_schema(tmp_path, "gemm", "plain", [1], sources=["kernel.py"])
     write_schema(tmp_path, "gemm", "wide", [1, 512])
+    simulated = KernelTarget(id="a", simulate="success", points=[{"m": 1}])
+    assert KernelScenario().report_columns(simulated, None)["Points"] == "all"
     split = KernelTarget(id="a", schema="wide", points=[{"m": 1}])
     assert KernelScenario().report_columns(split, None)["Points"] == "1 of 2"
     write_schema(tmp_path, "gemm", "scaled", [1], inputs=("a", "b", "a_scale"))
@@ -56,12 +58,14 @@ def test_plan_refuses_a_schema_that_cannot_start(monkeypatch, tmp_path):
         return plan(monkeypatch, tmp_path, [{"id": "a", **fields}])
 
     assert plan_one(schema="plain") == [["a"]]
+    assert plan_one(schema="aklr/plugins/aiter/gemm/impls/flydsl/wide/20.json") == [["a"]]
     regimes = [{"id": f"m{m}", "schema": "wide", "points": [{"m": m}]} for m in (1, 512)]
     assert plan(monkeypatch, tmp_path, regimes) == [["m1", "m512"]]
     for start in ("start", "start/kernel.py"):
         assert plan_one(schema="moe", starting_kernel=start) == [["a"]]
     for fields, reason in (
         ({"schema": "unknown"}, "no kernel-less schema"),
+        ({"schema": "aklr/plugins/aiter/gemm/impls/flydsl/plain/11.json"}, "not a schema without"),
         ({"schema": "plain", "points": [{"m": 2}]}, "has no Point"),
         ({"schema": "scaled"}, "needs a starting_kernel"),
         ({"schema": "moe"}, "needs a starting_kernel"),
@@ -77,6 +81,7 @@ def test_plan_refuses_a_schema_that_cannot_start(monkeypatch, tmp_path):
     [
         {"schema": ""},
         {"schema": "../x"},
+        {"schema": "aklr/plugins/../x.json"},
         {"backend": "hip"},
         {"starting_kernel": 1},
         {"points": []},

@@ -17,13 +17,21 @@ from forge_task import schema as forge_schema
 NODE_DEVICES = 8
 MAX_HOURS = 12
 BACKENDS = ("flydsl", "triton", "gluon", "tlx")
-SCHEMA_NAME = re.compile(r"[A-Za-z0-9_]+")
+SCHEMA = re.compile(r"\w+|aklr/plugins/[\w/-]+\.json", re.ASCII)
 SIMULATED_OUTCOMES = (*(outcome.value for outcome in Outcome), "unmet")
 
 
-def find_schema(name):
-    """The file of the schema, which has no kernel. Raises ValueError when there is none, or more than one."""
-    return forge_schema.find(ROOT, name)
+def find_schema(schema):
+    """The file of the schema without a kernel, given by its name or, when several share the name, by its path.
+
+    Raises ValueError when there is none, or more than one.
+    """
+    if "/" not in schema:
+        return forge_schema.find(ROOT, schema)
+    path = ROOT / schema
+    if not path.is_file() or json.loads(path.read_text())["kernel"]["sources"]:
+        raise ValueError(f"not a schema without a kernel: {schema}")
+    return path
 
 
 def check_schema(target):
@@ -52,7 +60,7 @@ def read_schema(path, points=None):
 
 def count_points(target):
     """How many of the schema's Points the target covers, for the report."""
-    if not target.points:
+    if target.simulate or not target.points:
         return "all"
     return f"{len(target.points)} of {len(read_schema(find_schema(target.schema))['workloads'])}"
 
@@ -66,7 +74,7 @@ def is_list_of_points(value):
 
 @dataclass(frozen=True, kw_only=True)
 class KernelTarget(Target):
-    # The AKLR schema, without a kernel, to write one for.
+    # The AKLR schema, without a kernel, to write one for: its name or its file.
     schema: str = ""
     # The Points of the schema to write the kernel for, by their axes. None: all of them.
     points: list | None = None
@@ -86,7 +94,7 @@ class KernelTarget(Target):
         super().validate()
         if self.simulate is None:
             self._check(
-                isinstance(self.schema, str) and SCHEMA_NAME.fullmatch(self.schema), "schema", "a name"
+                isinstance(self.schema, str) and SCHEMA.fullmatch(self.schema), "schema", "a name or a file"
             )
         else:
             self._check(self.simulate in SIMULATED_OUTCOMES, "simulate", f"one of {SIMULATED_OUTCOMES}")

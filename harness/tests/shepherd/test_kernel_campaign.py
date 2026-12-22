@@ -54,6 +54,8 @@ elif arguments[0] == "loop":
     (experiments / "run_state.json").write_text(json.dumps({{"termination_reason": session["ends"]}}))
 elif "forge-finalize" in arguments and Path(arguments[arguments.index("--workspace") + 1], "kernel.py").read_text() != "best":
     sys.exit("the workspace has uncommitted changes")
+elif "forge-finalize" in arguments and "forge-finalize" not in (fake / "failing").read_text():
+    Path(arguments[arguments.index("--workspace") + 1], "forge_experiments/finalize.md").write_text("reviewed")
 elif "publish" in arguments:
     path = Path((fake / "path").read_text())
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -141,6 +143,7 @@ def test_a_loop_without_directions_left_delivers_the_validated_kernel(campaign, 
     assert (
         tmp_path / "results/kernels/aklr/plugins/aiter/gemm/impls/flydsl/gemm/1b.json"
     ).read_text() == KERNEL
+    assert (tmp_path / "results/logs/a/finalize.md").read_text() == "reviewed"
     commands = campaign.commands()
     steps = [
         "claude -p reply ok",
@@ -225,7 +228,7 @@ def test_a_later_run_of_the_same_request_gets_no_new_time_limit(campaign, monkey
     for fields in ({}, {"speedup": 1.1}, {"points": [{"m": 1}]}, {"backend": "triton"}):
         result = campaign(**fields).run()
         assert result.details["reason"].startswith("the time limit was reached")
-        assert "loop" not in campaign.commands()
+        assert "loop" not in campaign.commands() and "prepare" not in campaign.commands()
 
 
 def test_a_loop_that_outlasts_its_time_limit_is_ended(campaign, monkeypatch):

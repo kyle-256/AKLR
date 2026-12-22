@@ -3,8 +3,9 @@
 ## Route
 
 Use this playbook to write kernels for AKLR schemas that have none. The Orchestrator owns the request across
-runs. A fixed, fully specified request can enter `kernel-campaign.yml` directly. Making a kernel that AKLR already
-serves faster is not supported yet: say so, and do not dispatch it.
+runs. A fixed, fully specified request can enter `kernel-campaign.yml` directly. A kernel starts from a
+schema file without one, also when another file already serves its Points. Without such a file, say that making an
+existing kernel faster is not supported yet, and do not dispatch it.
 
 Each target is one schema, or one regime of its Points. Its Worker runs the campaign of
 `harness/skills/forge-loop-campaign`: it prepares the task, runs KernelForge's loop, reviews and stress-tests the kept
@@ -23,16 +24,17 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
 
 - `id`: a lowercase slug matching `[a-z0-9][a-z0-9_-]{0,63}`, unique in the plan. Keep a target's `id` when you
   continue it: its saved state is found by it.
-- `schema`: the schema's name, the directory under `aklr/plugins/**/impls/<language>/`. It must have no kernel,
-  and be the only such schema of its name.
+- `schema`: the schema's name, the directory under `aklr/plugins/**/impls/<language>/`. It must have no kernel.
+  When several such schemas share the name, give the file's path in the repository instead.
 - `points`: the Points this target writes a kernel for, a list of `axes` exactly as the schema's `workloads` write them,
   e.g. `[{"m":1},{"m":2}]`. Omit it for all Points. Keep it when you continue the target: with other Points it
   starts over, within the same time limit.
 - `starting_kernel`: the kernel to start from, a `kernel.py` or a directory with one, as a path in this repository. It
   must pass AKLR on every Point of the target. A plain GEMM, with no inputs but `a`, `b` and `bias`, needs none. Every
-  other schema does: when the request names none, ask for it, and propose the nearest kernels under
-  `harness/scripts/kernel_book/sources/` or already delivered for the op. `backend` must be its language. A HIP kernel
-  cannot be one.
+  other schema does: when the request names none, choose one as `harness/scripts/forge_task/README.md` § Run a
+  campaign, step 1 says, and name it in `reason`. `advise.py` needs torch: where it cannot run, look under
+  `harness/scripts/kernel_book/sources/` and at the op's delivered kernels. Ask only when you find none. `backend` must
+  be its language. A HIP kernel cannot be one.
 - `backend`: `flydsl` (default), `triton`, `gluon` or `tlx`.
 - `ranks`: an integer from 1 to 8, the GPUs the schema's kernel runs on. Default 1. A node has 8.
 - `hours`: the loop's time limit, from 1 to 12, over all runs of the request. Default 12. Each hour of a
@@ -48,7 +50,8 @@ count, a speedup or a simulation.
 
 How to optimize is up to the skill. Before you plan, read its section "Before step 1" and follow it, also on whether to
 split a schema by its Points. Each regime then becomes a target with the same `schema` and its own `id` and `points`.
-Say in `reason` what you decided. Targets that were given at dispatch stay as they are.
+Say in `reason` what you decided. The Worker checks the machine and assigns the cards, the model is fixed, and a
+request without a budget gets the default `hours`. Targets that were given at dispatch stay as they are.
 
 A new split is a new request, because the time limit of a target is kept by its `id`.
 
@@ -78,7 +81,7 @@ Leave targets that met their goal alone. Continue the others by how they ended:
 - `interrupted` or without a result: continue unchanged. The Worker resumes from the last round it saved.
 - `failure`: the report says which step failed. Continue only when the evidence shows what to change, or that the
   failure was not the target's own.
-- `unmet` because the time limit was reached: ask whether to continue, naming the best speedup and the cost of more
+- `unmet` or `stopped` because the time limit was reached: ask whether to continue, naming the best speedup and the cost of more
   hours. Never extend it yourself: more hours need a new request from a person.
 - `stopped`, or `unmet` for another reason: continue only with new information, a changed goal or a strategy the
   evidence has not ruled out. Otherwise ask whether to accept the best result.

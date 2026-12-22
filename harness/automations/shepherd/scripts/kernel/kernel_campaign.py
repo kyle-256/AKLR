@@ -27,6 +27,8 @@ POLL_SECONDS = 30
 # A loop that crashes this often without finishing a round is given up.
 MAX_CRASHES = 2
 MIN_LOOP_HOURS = 0.5
+# What the steps after the loop found, for the person who reviews the kernel.
+REVIEW_REPORTS = ("ablation.md", "finalize.md")
 # How long a loop may take to end its last round after its time limit.
 LOOP_GRACE_HOURS = 1
 AGENT_OPTIONS = ("--model", MODEL, "--agent-timeout-sec", 2700)
@@ -73,13 +75,22 @@ class KernelCampaign:
         try:
             archive, state = self._find_saved_state()
             can_resume = state is not None and state["fingerprint"] == self._fingerprint()
-            if can_resume:
-                self._restore(archive)
-            else:
-                self._prepare()
             # The time limit is the request's, over all of its runs. Only a person's new request starts it again.
             is_same_request = state is not None and state["request"] == os.environ["SHEPHERD_REQUEST"]
             hours_used = state["hours_used"] if is_same_request else 0.0
+            if can_resume:
+                self._restore(archive)
+            elif self.target.hours - hours_used < MIN_LOOP_HOURS:
+                return self._result(
+                    Outcome.STOPPED, "the time limit was reached before the changed target could start"
+                )
+            else:
+                if state:
+                    print(
+                        f"{self.target.id}: the target, its schema or the stack changed; starting over",
+                        flush=True,
+                    )
+                self._prepare()
             has_ended = can_resume and is_same_request and state["target"] == asdict(self.target)
             ending = (state["ending"] if has_ended else None) or self._optimize(hours_used)
             if not self._rounds(kept=True):
@@ -200,6 +211,8 @@ class KernelCampaign:
         review = [option for guide in guides for option in ("--review-guide", guide)]
         finalize = [*forge, "forge-finalize", *workspace, *AGENT_OPTIONS, *lint, *review]
         self._step("reviewing", finalize, hours=2.5)
+        for name in REVIEW_REPORTS:
+            (self.logs / name).write_text(self.agent.read(self.experiments / name))
         self._step("stress testing", ["python", self.workspace / "driver.py", "--stress"], hours=0.5)
         if is_flydsl:
             self._distill(forge, workspace)
