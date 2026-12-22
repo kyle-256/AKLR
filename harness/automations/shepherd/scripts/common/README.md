@@ -1,28 +1,30 @@
-# 自动化公共能力
+# Shared capabilities of the automation
 
-这里只放 gh-aw 和 GitHub Actions 无法覆盖的内容。**接入场景只需要读 `scenario.py` 和 `progress/reporter.py`**，其余是框架内部，由 `actions/` 和 `workflows/` 调用。
+Only what gh-aw and GitHub Actions cannot cover belongs here. **To connect a scenario, read only `scenario.py` and
+`progress/reporter.py`.** The rest is internal to the framework and called by `actions/` and `workflows/`.
 
 ```text
-scenario.py           一个场景：Target 是什么，Result 如何，Scenario 怎样分组和报告
-progress/             执行中的进度，按数据流向排列
-  reporter.py           脚本上报阶段和恢复点
-  publisher.cjs         上传结果目录的快照，并通知 Dashboard
-  snapshots.py          读取快照，恢复结果和恢复点
-  dashboard.py          在帖子里显示进度
-runs/                 一次次 Worker Run
-  worker_run.py         一个 Run 的状态：是否结束、达标、获准执行
-  delegation.py         同一请求只委派一次，何时唤醒 Shepherd
-  command.py            暂停、恢复、取消、重试
-github.py             GitHub API 和评论用的 Markdown
+scenario.py           a scenario: what a Target is, how a Result ended, how a Scenario groups and reports them
+progress/             progress during the execution, in the order the data flows
+  reporter.py           scripts report stages and checkpoints
+  publisher.cjs         uploads snapshots of the results directory and notifies the dashboard
+  snapshots.py          reads snapshots, and restores results and checkpoints
+  dashboard.py          shows the progress in the thread
+runs/                 the individual Worker runs
+  worker_run.py         the state of a run: whether it ended, reached its goals, was admitted
+  delegation.py         delegates a request only once, and decides when to wake Shepherd
+  command.py            pause, resume, cancel, retry
+github.py             the GitHub API, and Markdown for comments
 ```
 
-## 为什么 gh-aw 不能替代
+## Why gh-aw cannot replace it
 
-| 能力 | 原因 |
+| Capability | Reason |
 | --- | --- |
-| `scenario.py` | Worker 不经过 gh-aw。Actions 只知道 Job 的成败，不知道目标和是否达标 |
-| `progress/` | gh-aw 看不到 Worker 脚本内部，状态评论只覆盖它自己的 Run。Step 运行中只有 JavaScript SDK 能上传，所以 `publisher.cjs` 不是 Python。Actions 不能按版本选择 Artifact，所以需要 `snapshots.py` |
-| `runs/delegation.py` | `concurrency` 只排队，`skip-if-match` 只查 Issue 和 PR，Work Queue 的 Worker 必须是 gh-aw 工作流，且不能与 Ledger 同时使用 |
-| `runs/command.py` | gh-aw 没有取消或重跑 Run 的输出 |
+| `scenario.py` | Workers do not run through gh-aw. Actions knows only whether a job succeeded, not its targets or whether they reached their goals |
+| `progress/` | gh-aw does not see inside a Worker script, and its status comment covers only its own run. Only the JavaScript SDK can upload while a step runs, so `publisher.cjs` is not Python. Actions cannot select artifacts by version, hence `snapshots.py` |
+| `runs/delegation.py` | `concurrency` only queues, `skip-if-match` searches only issues and PRs, and Work Queue needs gh-aw workflows as Workers and cannot be used together with the Ledger |
+| `runs/command.py` | gh-aw has no output that cancels or reruns a run |
 
-固定流程（Release、Stack 升级）只使用 `github.py`。Kernel 优化使用全部能力，其 Worker 目前为模拟。Inference E2E 和 Kernel 淘汰尚未实现。
+Fixed processes (releases, stack upgrades) use only `github.py`. Kernel optimization uses everything, with a simulated
+Worker for now. Inference E2E and kernel retirement are not implemented yet.
