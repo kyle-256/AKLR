@@ -1,5 +1,8 @@
 const scenarios = require('../../scenarios.json');
 
+// How often Shepherd may continue one request before a person has to decide.
+const MAX_CONTINUATIONS = 3;
+
 // Every Worker workflow's run-name is "<name> #<issue, or 0> (<request>)".
 const TITLE = /^[^#]+ #(0|[1-9][0-9]{0,9}) \(((?:comment|run)-[1-9][0-9]{0,18})\)$/;
 
@@ -28,7 +31,21 @@ const listDelegations = async ({github, context}, filter = {}) => {
   return delegations;
 };
 
-const delegationsOf = async (request, tools) =>
-  (await listDelegations(tools)).filter(delegation => delegation.request === request);
+// A run that preflight refused saved no plan and took no resources, so it delegated nothing.
+const refused = async (run, {github, context}) => {
+  if (run.status !== 'completed') return false;
+  const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts,
+    {...context.repo, run_id: run.id, per_page: 100});
+  return !artifacts.some(({name}) => name.startsWith(`plan-${run.id}-`));
+};
 
-module.exports = {scenarios, parseTitle, scenarioOf, listDelegations, delegationsOf};
+// The delegations of one request, oldest first. Each one after the first continues the one before it.
+const delegationsOf = async (request, tools) => {
+  const delegations = [];
+  for (const delegation of await listDelegations(tools)) {
+    if (delegation.request === request && !(await refused(delegation.run, tools))) delegations.push(delegation);
+  }
+  return delegations.sort((a, b) => a.run.id - b.run.id);
+};
+
+module.exports = {MAX_CONTINUATIONS, scenarios, parseTitle, scenarioOf, listDelegations, delegationsOf};

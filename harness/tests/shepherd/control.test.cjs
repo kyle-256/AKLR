@@ -11,7 +11,7 @@ function command(id, body, {edited = false, marks = []} = {}) {
 }
 
 function fixture(body, {permission = 'write', run = {}, history = [], repository = 'AMD-AGI/AKLR',
-  pullHead, marks = []} = {}) {
+  pullHead, marks = [], later = []} = {}) {
   const [owner, repo] = repository.split('/');
   const calls = [];
   const current = command(1000, body, {marks});
@@ -20,6 +20,8 @@ function fixture(body, {permission = 'write', run = {}, history = [], repository
     display_title: 'Kernel campaign #42 (comment-77)', status: 'in_progress', conclusion: null, run_attempt: 1,
     repository: {full_name: repository}, head_repository: {full_name: repository}, ...run};
   const actions = {
+    listWorkflowRuns: () => {},
+    listWorkflowRunArtifacts: () => {},
     getWorkflowRun: async params => {
       assert.equal(params.run_id, 123);
       return {data: workflowRun};
@@ -48,6 +50,8 @@ function fixture(body, {permission = 'write', run = {}, history = [], repository
       }},
     },
     paginate: async (method, params) => {
+      if (method === actions.listWorkflowRuns) return [workflowRun, ...later];
+      if (method === actions.listWorkflowRunArtifacts) return [{name: `plan-${params.run_id}-1`}];
       if (method === issues.listComments) {
         assert.equal(params.issue_number, 42);
         return comments;
@@ -163,4 +167,14 @@ test('rejects a run whose workflow is not a scenario Worker', async () => {
   await control(f.args);
   assert.equal(f.outputs.result, 'rejected');
   assert.ok(!f.calls.some(([kind]) => kind === 'cancel'));
+});
+
+test('a finished run that was continued is controlled through its continuation', async () => {
+  for (const action of ['retry', 'cancel']) {
+    const f = fixture(`/shepherd ${action} 123`, {run: {status: 'completed', conclusion: 'failure'},
+      later: [{id: 124, display_title: 'Kernel campaign #42 (comment-77)', status: 'in_progress'}]});
+    await control(f.args);
+    assert.equal(f.outputs.result, 'rejected');
+    assert.match(f.calls.at(-1)[1], /continued by run 124/);
+  }
 });

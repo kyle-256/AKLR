@@ -20,7 +20,7 @@ ISSUE = re.compile(r"|[1-9][0-9]{0,9}")
 RUN_ID = re.compile(r"[1-9][0-9]*")
 OUTCOMES = ("success", "failure", "interrupted", "stopped")
 FINISHED_OUTCOMES = ("success", "stopped")
-PLAN_FIELDS = {"request", "planned_by", "issue", "deliver", "head", "targets"}
+PLAN_FIELDS = {"request", "planned_by", "continues", "issue", "deliver", "head", "targets"}
 PLAN_ARTIFACT = re.compile(r"plan-([1-9][0-9]*)-([1-9][0-9]*)")
 RESULT_ARTIFACT = re.compile(r"result-([1-9][0-9]*)-([1-9][0-9]*)-(0|[1-9][0-9]*)")
 NEXT_STEP = {
@@ -91,6 +91,9 @@ def save_plan(targets):
     issue = os.environ["ISSUE"]
     if not ISSUE.fullmatch(issue):
         raise ValueError(f"ISSUE must be empty or an issue number: {issue!r}")
+    continues = os.environ["CONTINUES"]
+    if continues and not RUN_ID.fullmatch(continues):
+        raise ValueError(f"CONTINUES must be empty or a run id: {continues!r}")
     deliver = os.environ["DELIVER"]
     if deliver not in ("true", "false"):
         raise ValueError(f"DELIVER must be 'true' or 'false': {deliver!r}")
@@ -100,6 +103,7 @@ def save_plan(targets):
     plan = {
         "request": checked_request(os.environ["REQUEST"]),
         "planned_by": planning_run(),
+        "continues": continues,
         "issue": issue,
         "deliver": deliver == "true",
         "head": head,
@@ -198,11 +202,11 @@ def check_plan(plan, head, check_targets):
         isinstance(plan["issue"], str) and ISSUE.fullmatch(plan["issue"]),
         "plan issue is not empty or a number",
     )
-    planned_by = plan["planned_by"]
-    require(
-        isinstance(planned_by, str) and (not planned_by or RUN_ID.fullmatch(planned_by)),
-        "plan planned_by is not empty or a run id",
-    )
+    for name in ("planned_by", "continues"):
+        require(
+            isinstance(plan[name], str) and (not plan[name] or RUN_ID.fullmatch(plan[name])),
+            f"plan {name} is not empty or a run id",
+        )
     require(type(plan["deliver"]) is bool, "plan deliver is not a boolean")
     require(plan["head"] == head, f"plan head is not this run's commit {head}")
     try:
@@ -252,6 +256,7 @@ def render(plan, results, run_id, run_attempt, summary, scenario):
         "",
         f"- Request: {plan['request']}",
         f"- Planned by run: {plan['planned_by'] or 'none, dispatched directly'}",
+        f"- Continues run: {plan['continues'] or 'none'}",
         f"- Head: `{plan['head']}`",
         f"- Run: {run_id}, attempt {run_attempt}",
         f"- Issue: {issue}",

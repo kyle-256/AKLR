@@ -1,10 +1,6 @@
 // Issue and same-repository pull request ChatOps for the Worker runs of every scenario. Run it only from the trusted main checkout.
-// An accepted command carries a +1 reaction from github-actions[bot]; those reactions are the
-// trusted command history that tells a paused run from a cancelled one.
-const {parseTitle, scenarioOf} = require('./delegations.cjs');
-
-const BOT = 'github-actions[bot]';
-const COMMAND = /^\/shepherd (pause|resume|cancel|retry) ([1-9][0-9]{0,15})$/;
+const {COMMAND, botMarks, commandedState} = require('./commands.cjs');
+const {parseTitle, scenarioOf, delegationsOf} = require('./delegations.cjs');
 
 module.exports = async ({github, context, core}) => {
   const {comment, issue} = context.payload;
@@ -15,11 +11,6 @@ module.exports = async ({github, context, core}) => {
     throw new Error('Shepherd control runs only for new issue or pull request comments, from trusted main.');
   }
 
-  const botMarks = async commentId => {
-    const reactions = await github.paginate(github.rest.reactions.listForIssueComment,
-      {...context.repo, comment_id: commentId, per_page: 100});
-    return reactions.filter(r => r.user?.login === BOT && r.user?.type === 'Bot').map(r => r.content);
-  };
   const finish = async (result, reason, {reply = true, action = '', runId = ''} = {}) => {
     core.setOutput('result', result);
     core.setOutput('command', action);
@@ -34,7 +25,7 @@ module.exports = async ({github, context, core}) => {
     await core.summary.addRaw(`Shepherd control ${result}: ${reason}\n`).write();
   };
 
-  const handled = await botMarks(comment.id);
+  const handled = await botMarks(comment.id, {github, context});
   if (handled.includes('+1') || handled.includes('-1')) {
     core.setOutput('result', 'ignored');
     await core.summary.addRaw(`Shepherd control ignored comment ${comment.id}: it was already handled.\n`).write();
@@ -67,24 +58,18 @@ module.exports = async ({github, context, core}) => {
     return finish('rejected', `run ${runId} is not a main-branch Worker run for this issue.`, named);
   }
 
-  const comments = await github.paginate(github.rest.issues.listComments,
-    {...context.repo, issue_number: issue.number, per_page: 100});
-  const accepted = [];
-  for (const earlier of comments.filter(c => c.id < comment.id).sort((a, b) => a.id - b.id)) {
-    const match = COMMAND.exec(earlier.body.trim());
-    if (match?.[2] === runId && earlier.user?.type === 'User' && earlier.created_at === earlier.updated_at &&
-        (await botMarks(earlier.id)).includes('+1')) {
-      accepted.push(match[1]);
-    }
-  }
-  const cancelled = accepted.includes('cancel');
-  const paused = accepted.filter(a => a === 'pause' || a === 'resume').at(-1) === 'pause';
+  const {cancelled, paused} = await commandedState(runId, issue.number, {github, context}, comment.id);
   const finished = run.status === 'completed';
   const reject = reason => finish('rejected', reason, named);
 
   if (cancelled) {
     return finish(action === 'cancel' ? 'ignored' : 'rejected',
       `run ${runId} was cancelled; start a new request instead.`, named);
+  }
+  if (finished) {
+    const later = (await delegationsOf(parseTitle(run.display_title).request, {github, context}))
+      .find(delegation => delegation.run.id > run.id);
+    if (later) return reject(`run ${runId} was continued by run ${later.run.id}; control that one instead.`);
   }
   try {
     if (action === 'cancel' && !finished) {

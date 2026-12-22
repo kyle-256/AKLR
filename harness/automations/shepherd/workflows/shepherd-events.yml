@@ -1,8 +1,9 @@
 name: shepherd-events
 
-# The one entry for people's commands and for the dashboard, shared by every scenario:
+# The one entry for people's commands, Worker results and the dashboard, shared by every scenario:
 #   /shepherd <scenario> ... or the label shepherd:<scenario>   starts a request
 #   /shepherd pause|resume|cancel|retry <run_id>               controls a Worker run
+# A Worker run that failed wakes Shepherd, which decides whether and how to continue the request.
 # gh-aw v1.2.2 writes its ledger even after a skipped activation, so events are filtered here, before Shepherd runs.
 on:
   issues:
@@ -71,6 +72,27 @@ jobs:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
           script: await require('./harness/automations/shepherd/scripts/common/control.cjs')({github, context, core})
+
+  wake:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event.action == 'completed' || contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name))
+    concurrency: shepherd-wake
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: harness/automations/shepherd
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: await require('./harness/automations/shepherd/scripts/common/wake.cjs').wake({github, context, core})
 
   dashboard:
     if: >-

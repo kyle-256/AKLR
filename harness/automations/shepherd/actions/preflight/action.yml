@@ -1,7 +1,7 @@
 name: Shepherd preflight
 description: >-
   Save plan.json as this attempt's plan artifact after checking that its issue is open, its delivery is authorized
-  and its request was not delegated before. Needs a checkout, actions read and issues read.
+  and it is its request's first delegation or continues the latest one. Needs a checkout, actions read and issues read.
 runs:
   using: composite
   steps:

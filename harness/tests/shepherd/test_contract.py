@@ -34,6 +34,7 @@ def job(monkeypatch, tmp_path):
     environment = {
         "REQUEST": "comment-77",
         "AW_CONTEXT": "",
+        "CONTINUES": "",
         "ISSUE": "7",
         "DELIVER": "false",
         "GITHUB_SHA": HEAD,
@@ -88,7 +89,14 @@ def test_details_must_be_an_object(job):
 
 
 def test_a_planned_target_needs_a_group(job):
-    plan = {"request": "run-1", "planned_by": "", "issue": "", "deliver": False, "head": HEAD}
+    plan = {
+        "request": "run-1",
+        "planned_by": "",
+        "continues": "",
+        "issue": "",
+        "deliver": False,
+        "head": HEAD,
+    }
     with pytest.raises(contract.Rejected, match="group"):
         contract.check_plan({**plan, "targets": [{"id": "one"}]}, HEAD, lambda targets: None)
 

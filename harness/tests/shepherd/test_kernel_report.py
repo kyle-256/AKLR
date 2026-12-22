@@ -25,6 +25,7 @@ def write_plan(artifacts, targets, issue="7", deliver=False, attempt=1, head=HEA
     plan = {
         "request": REQUEST,
         "planned_by": "1200",
+        "continues": "",
         "issue": issue,
         "targets": targets,
         "deliver": deliver,
@@ -90,6 +91,7 @@ def test_all_successful_authorized_plan_is_delivered(tmp_path):
         "\n"
         "- Request: comment-77\n"
         "- Planned by run: 1200\n"
+        "- Continues run: none\n"
         f"- Head: `{HEAD}`\n"
         f"- Run: {RUN_ID}, attempt 1\n"
         "- Issue: #7\n"
@@ -207,6 +209,7 @@ REJECTED = {
     "result from another run id": lambda artifacts: write_result(artifacts, 1, NORM, run_id="999"),
     "result for another request": lambda artifacts: write_result(artifacts, 1, NORM, request="comment-78"),
     "plan without a valid request": lambda artifacts: change_plan(artifacts, request="77"),
+    "plan continuing an unidentified run": lambda artifacts: change_plan(artifacts, continues="main"),
     "plan from an unidentified run": lambda artifacts: change_plan(artifacts, planned_by="main"),
     "run id as a number": lambda artifacts: write_result(artifacts, 1, NORM, run_id=int(RUN_ID)),
     "attempt as a string": lambda artifacts: write_result(artifacts, 1, NORM, attempt="1"),

@@ -44,17 +44,21 @@ Keep this history separate from the authoritative plan in the agent output artif
 successful `push_ledger_changes` confirms that the decision has been recorded across runs.
 
 When the plan is complete, call `kernel_campaign` once, with no `ref` and with exactly these string
-inputs: `request` is the supplied request, unchanged, `issue` is the supplied issue number or an empty string, `targets` is the plan as
+inputs: `request` is the supplied request, unchanged, `issue` is the supplied issue number or an empty string,
+`continues` is the Worker run to resume or an empty string, `targets` is the plan as
 compact JSON, `deliver` is `"false"`. Only a maintainer dispatching `kernel-campaign` directly may
 authorize delivery. Post no comment after a dispatch: the campaign reports its own progress and
-records its conclusion on the issue. A request has one campaign; a second dispatch is refused.
+records its conclusion on the issue. A request has one campaign at a time: a second
+dispatch is refused unless it continues the latest one after it ended.
 
 ## Recovery and delivery
 
 Check the saved plan and the result artifact for each target before deciding what to repeat.
-Use the original run's failed-job retry to recover interruptions. Leave successful and deliberately
-stopped targets alone. New information, a revised objective or a new strategy warrants a separate
-request. A completed assignment alone cannot close a request with outstanding targets.
+Leave successful and deliberately stopped targets alone. Continue with the `interrupted` targets and those
+without a result, unchanged. Continue a `failure` only when the evidence shows what to change, or that the failure was not the
+target's own. The test Worker's `failure` fails on every attempt, so ask instead. A person can still
+rerun the failed jobs with `/shepherd retry <run_id>`. A revised objective or wider scope warrants a
+separate request. A completed assignment alone cannot close a request with outstanding targets.
 
 Only a fully successful, explicitly authorized simulation may deliver its report as a draft.
 For real work, require independent per-Point evidence on the candidate SHA, report regressions

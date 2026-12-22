@@ -12,11 +12,11 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
-| 入口 | `workflows/shepherd-events.yml` | 受理命令和标签、控制运行、刷新 Dashboard，所有场景共用 |
+| 入口 | `workflows/shepherd-events.yml` | 受理命令和标签、控制运行、唤醒 Shepherd、刷新 Dashboard，所有场景共用 |
 | 编排 | `workflows/shepherd.md` | 动态请求唯一的主 Orchestrator，用路由表描述各场景，选中后读取 Playbook 并委派 |
 | 场景规则 | `playbooks/<playbook>.md` | 何时委派、验收、停止，以及 `targets` 的字段 |
 | 场景执行 | `workflows/<workflow>.yml`、`scripts/<场景>/` | Worker 工作流及场景专用脚本 |
-| 公共能力 | `scripts/common/`、`actions/` | 契约、去重、预检、控制、留档，不得出现任何场景名称 |
+| 公共能力 | `scripts/common/`、`actions/` | 契约、去重、预检、控制、唤醒、留档，不得出现任何场景名称 |
 | 场景登记 | `scenarios.json` | 供程序使用的场景名、标题和 Worker 工作流。语义描述只写在 `shepherd.md` 的路由表中 |
 
 **源文件只放在 `workflows/`。** GitHub 只执行 `.github/workflows/` 顶层的文件，所以由 `compile_workflows.sh` 编译或复制过去。
@@ -30,15 +30,18 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 | --- | --- |
 | 请求 | `comment-<id>`（评论命令）或 `run-<id>`（其他入口）。由入口确定，之后原样传递，Agent 不得改写 |
 | 委派 | 一次 Worker Run。Run ID 是委派标识，`run_attempt` 区分重试，父 Run 由 gh-aw 写入 `aw_context` |
-| 计划 | `plan.json`，包含 `request`、`planned_by`、`issue`、`deliver`、`head` 和 `targets`。先保存，再占用资源 |
+| 续派 | 同一请求的后一次委派。`continues` 必须是该请求最近一次、且已结束的委派，首次委派为空 |
+| 计划 | `plan.json`，包含 `request`、`planned_by`、`continues`、`issue`、`deliver`、`head` 和 `targets`。先保存，再占用资源 |
 | 目标 | `targets` 中的一项，1 至 64 个，必有唯一的 `id`，保存计划时补上分组 `group`，其余字段由场景定义 |
 | 结果 | 每个目标一个 JSON，包含计划中的目标字段、`outcome`、`request`、`run_id`、`attempt`，可选 `details` |
 | 状态 | `success` 完成，`stopped` 主动停止，`failure` 失败，`interrupted` 中断。前两种在重试时不再执行 |
 
 - **执行成功不等于业务达标。** `outcome` 只表示执行状态，指标、证据和是否达标写入 `details`。
-- **Artifact 命名**：`plan-<run_id>-<attempt>`、`result-<run_id>-<attempt>-<group>`。
+- **Artifact 命名**：`plan-<run_id>-<attempt>`、`result-<run_id>-<attempt>-<group>`、`report-<run_id>-<attempt>`。
 - **标题格式**：`<名称> #<issue 或 0> (<请求>)`，公共代码据此查找请求对应的 Run。
-- **重复通知不重复委派。** Shepherd 在调用模型前检查，预检在占用资源前再检查。目前同一请求对同一 Worker 只委派一次。
+- **重复通知不重复委派。** Shepherd 在调用模型前检查，预检在占用资源前再检查。
+  被预检拒绝的 Run 没有保存计划，不算委派。
+- **同一请求同时只有一次委派。** 自动续派最多 3 次（`delegations.cjs` 的 `MAX_CONTINUATIONS`），之后由人决定。
 
 每项事实只有一个权威来源：
 
@@ -50,15 +53,32 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
 | 委派或退回的原因 | Ledger `shepherd-decisions`。它在派发之后才写入，不能用来判断是否已派发 |
 | 长期结论 | 原帖中每个 Run 一条的结论评论。Artifact 会过期，Dashboard 只显示最近 7 天 |
 
+### 跨 Run 唤醒
+
+Shepherd 派发后即退出，不等待 Worker。Worker 结束后由程序核对，只有需要调整计划时才唤醒模型：
+
+| Worker 的结局 | 处理 |
+| --- | --- |
+| `success` | 不唤醒 |
+| `cancelled`，或有人执行过 `/shepherd pause`、`cancel` | 不唤醒，等人决定 |
+| 失败，由 Shepherd 派发，且是该请求最近一次委派 | 唤醒一次，由 Shepherd 决定续派或向用户说明 |
+| 失败，由人直接派发 | 不唤醒，结论已写入原帖 |
+
+- 通知以 `<run_id>-<attempt>` 标识，写在 Shepherd 的 Run 标题末尾，据此去重。
+- 每次事件和每 30 分钟的定时任务都核对最近 7 天的全部 Run，补上漏掉的通知。
+- 模型启动前会再次核对。通知已过期、重复或已被人处理时，Run 直接失败退出。
+- Worker 成功但指标未达标时目前不会唤醒。接入真实场景时，须先在契约中定义达标状态。
+
 ## 3. 接入新场景
 
 1. **登记**：在 `scenarios.json` 增加一项。场景名即命令 `/shepherd <场景>` 和标签 `shepherd:<场景>`。
 2. **写 Playbook**：说明适用范围、`targets` 字段、缺少条件时如何澄清、停止条件和交付条件。
 3. **写 Worker 工作流** `workflows/<workflow>.yml`：
-   - 只用 `workflow_dispatch` 触发，声明 `request`、`issue`、`targets`、`deliver`、`aw_context` 五个输入。
+   - 只用 `workflow_dispatch` 触发，声明 `request`、`issue`、`targets`、`deliver`、`continues`、`aw_context` 六个输入。
    - `plan`：调用 `contract.save_plan()`，再使用 `actions/preflight`。
    - `worker`：用 `contract.finished_before()` 跳过已完成的目标，用 `contract.save_result()` 保存结果。
    - `report`：调用 `contract.report_main()`，只提供场景自己的字段检查和报告列。
+     计划未完成时该 Job 必须失败，唤醒依据的就是 Run 的结论。
    - `record`：使用 `actions/record` 把结论写回原帖。
 4. **接入 Shepherd**：在 `shepherd.md` 的 `dispatch-workflow.workflows` 中加上工作流名，并在路由表中加一行，
    写明适用的请求（附例句）、不属于该场景的请求和 Playbook 路径。Playbook 在选中后才读取，不编译进提示词。
@@ -70,7 +90,7 @@ python -m pytest harness/tests/shepherd
 node --test harness/tests/shepherd/*.test.cjs
 ```
 
-参考实现是 `kernel`。受理、暂停、恢复、取消、重试、Dashboard、去重和留档无需重写。
+参考实现是 `kernel`。受理、唤醒、暂停、恢复、取消、重试、Dashboard、去重和留档无需重写。
 
 ## 4. 公共能力索引
 
@@ -79,7 +99,9 @@ node --test harness/tests/shepherd/*.test.cjs
 | `scripts/common/contract.py` | 计划、结果、断点跳过和报告 | 公共输入、目标 → `plan.json`、`results/`、`report.md` | 无 |
 | `actions/preflight` | 检查 Issue、交付授权和重复请求，保存计划 | `plan.json` → `plan` Artifact | `actions: read`、`issues: read` |
 | `actions/record` | 把 `report.md` 写入原帖，重试时更新 | Artifact 名、Issue 号 → 一条评论 | `issues: write`、`pull-requests: write` |
-| `scripts/common/delegations.cjs` | 按请求或场景查找 Worker Run | 请求 → Run 列表 | `actions: read` |
+| `scripts/common/delegations.cjs` | 按请求或场景查找委派 | 请求 → 委派列表 | `actions: read` |
+| `scripts/common/wake.cjs` | 核对结束的 Worker，按需唤醒 Shepherd | 最近的 Run → Shepherd Run | `actions: write`、`issues: read`、`pull-requests: read` |
+| `scripts/common/admit.cjs` | 模型启动前拦截重复请求和过期通知 | 请求、来源 Run → `delegations.json` | `actions: read`、`issues: read` |
 | `scripts/fortnightly.py` | 双周判断、GitHub 分页读取，供固定流程使用 | 日期或 API 路径 → 布尔值或列表 | 取决于路径 |
 
 ## 5. 新增公共代码的条件

@@ -37,13 +37,15 @@ function fakeGithub({comments = [], permission = 'write', issueState = 'open'} =
   };
   const actions = {
     listWorkflowRuns: () => {},
+    listWorkflowRunArtifacts: () => {},
     createWorkflowDispatch: async params => { dispatched.push(params); },
     getWorkflowRun: async ({run_id}) => ({data: Object.values(RUNS).flat().find(run => run.id === run_id) ??
       workerRun(run_id, 'example-worker', '')}),
   };
   const github = {
     rest: {issues, actions, repos: {getCollaboratorPermissionLevel: async () => ({data: {permission}})}},
-    paginate: async (method, params) => method === actions.listWorkflowRuns ? RUNS[params.workflow_id] : comments,
+    paginate: async (method, params) => method === actions.listWorkflowRuns ? RUNS[params.workflow_id] :
+      method === actions.listWorkflowRunArtifacts ? [{name: `plan-${params.run_id}-1`}] : comments,
   };
   return {github, comments, dispatched};
 }
@@ -130,7 +132,7 @@ test('people without write permission start nothing', async () => {
 });
 
 async function failures(t, plan, {runId = 100, actor = 'writer', ...options} = {}) {
-  fs.writeFileSync('plan.json', JSON.stringify({request: 'comment-1', issue: '42', deliver: false, ...plan}));
+  fs.writeFileSync('plan.json', JSON.stringify({request: 'comment-1', issue: '42', deliver: false, continues: '', ...plan}));
   const failed = [];
   const {github} = fakeGithub(options);
   await preflight({github, context: {repo, runId, actor}, core: {setFailed: reason => failed.push(reason)}});

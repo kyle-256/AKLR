@@ -38,6 +38,7 @@ def plan_env(monkeypatch, tmp_path, targets, issue="12", deliver="false", reques
     monkeypatch.setenv("DELIVER", deliver)
     monkeypatch.setenv("REQUEST", request)
     monkeypatch.setenv("AW_CONTEXT", context)
+    monkeypatch.setenv("CONTINUES", "")
     monkeypatch.setenv("GITHUB_SHA", HEAD)
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
 
@@ -95,6 +96,7 @@ def test_plan_splits_targets_in_order_into_eight_device_groups(monkeypatch, tmp_
     assert json.loads((tmp_path / "plan.json").read_text()) == {
         "request": "comment-77",
         "planned_by": "455",
+        "continues": "",
         "issue": "12",
         "targets": [dict(target, group=0) for target in group_0]
         + [dict(target, group=1) for target in group_1],

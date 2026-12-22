@@ -10,7 +10,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 SHEPHERD = ROOT / "harness/automations/shepherd"
 SCENARIOS = json.loads((SHEPHERD / "scenarios.json").read_text())
-COMMON_INPUTS = {"request", "issue", "targets", "deliver", "aw_context"}
+COMMON_INPUTS = {"request", "issue", "targets", "deliver", "continues", "aw_context"}
 TITLE = "#${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})"
 
 

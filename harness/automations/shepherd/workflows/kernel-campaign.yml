@@ -19,6 +19,9 @@ on:
       request:
         description: The request this campaign serves, comment-<id> or run-<id> (empty for a request of its own)
         type: string
+      continues:
+        description: The latest Worker run of the same request, which this one continues (empty for the first)
+        type: string
       aw_context:
         description: The calling run, filled in by gh-aw when the Orchestrator dispatches
         type: string
@@ -50,6 +53,7 @@ jobs:
           TARGETS: ${{ inputs.targets }}
           DELIVER: ${{ inputs.deliver }}
           REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
+          CONTINUES: ${{ inputs.continues }}
           AW_CONTEXT: ${{ inputs.aw_context }}
         run: |
           python3 "$SCRIPTS/kernel_worker.py" plan
