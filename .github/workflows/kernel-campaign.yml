@@ -79,6 +79,7 @@ jobs:
       deployment: false
     env:
       GROUP_TARGETS: ${{ toJSON(matrix.targets) }}
+      SHEPHERD_REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
     permissions:
       # For the publisher to have the dashboard redrawn. actions/run does not hand the token to the script.
       actions: write
@@ -102,7 +103,7 @@ jobs:
           run: python3 "$SCRIPTS/kernel_worker.py"
           group: ${{ matrix.group }}
           issue: ${{ inputs.issue }}
-          minutes: 1350
+          minutes: 1330
 
   finish:
     needs: [plan, worker]
@@ -151,8 +152,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: '{report,kernels}'
-          path: evidence
+          name: report
+          path: evidence/report
+      # Absent when every target was simulated: kernel-draft.cjs then delivers the report alone.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: kernels
+          path: evidence/kernels
+          merge-multiple: true
       - id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
         with:

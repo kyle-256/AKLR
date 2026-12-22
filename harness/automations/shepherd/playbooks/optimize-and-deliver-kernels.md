@@ -22,10 +22,15 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
 
 - `id`: a lowercase slug matching `[a-z0-9][a-z0-9_-]{0,63}`, unique in the plan. Keep a target's `id` when you
   continue it: its saved state is found by it.
-- `schema`: the schema's name, the directory under `aklr/plugins/**/impls/<language>/`. It must have no kernel.
+- `schema`: the schema's name, the directory under `aklr/plugins/**/impls/<language>/`. It must have no kernel,
+  and the plan is refused when kernels of the same name already serve all of its Points, or when several schemas without
+  a kernel share the name.
+- `starting_kernel`: the kernel to start from, a `kernel.py` or a directory with one, as a path in this repository. It
+  must pass AKLR on every Point of the schema. A plain GEMM, with no inputs but `a`, `b` and `bias`, needs none. Every
+  other schema does: when the request names none, ask for it.
 - `backend`: `flydsl` (default), `triton`, `gluon` or `tlx`.
 - `ranks`: an integer from 1 to 8, the GPUs the schema's kernel runs on. Default 1. A node has 8.
-- `hours`: the loop's time limit, from 1 to 12. Default 12. Each hour of a target costs about $10 to $17 of model use.
+- `hours`: the loop's time limit, from 1 to 12, over all runs of the request. Default 12. Each hour of a target costs about $10 to $17 of model use.
 - `speedup`: the factor of Reach, or omitted for Maximize.
 - `simulate`: only when the request asks for a simulated campaign. It replaces `schema` and ends the target on a test
   worker, without an agent or a kernel, as `success`, `unmet`, `failure`, `stopped` or `interrupted` (interrupted on
@@ -62,7 +67,7 @@ Leave targets that met their goal alone. Continue the others by how they ended:
 - `failure`: the report says which step failed. Continue only when the evidence shows what to change, or that the
   failure was not the target's own.
 - `unmet` because the time limit was reached: ask whether to continue, naming the best speedup and the cost of more
-  hours. Never extend it yourself.
+  hours. Never extend it yourself: more hours need a new request from a person.
 - `stopped`, or `unmet` for another reason: continue only with new information, a changed goal or a strategy the
   evidence has not ruled out. Otherwise ask whether to accept the best result.
 

@@ -2,6 +2,7 @@
 
 The agent and the code it writes run as the target's own user, who can read neither the model's key nor another
 target. The kernel is validated afterwards by a second user, in a fresh clone that the agent never touched.
+The loop's records are files the agent could change: they only steer the campaign, and that validation decides.
 """
 
 import hashlib
@@ -10,11 +11,12 @@ import os
 import re
 import subprocess
 import time
+from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
-from common.progress.reporter import ProgressReporter
+from common.progress.reporter import ProgressReporter, replace_file
 from common.scenario import RESULTS_DIRECTORY, Outcome, Result
-from kernel.isolated_user import IsolatedUser
+from kernel.isolated_user import HOUR, IsolatedUser
 from kernel.kernel_scenario import ROOT, find_schema
 
 WORK_DIRECTORY = Path("/tmp/aklr-kernel")
@@ -22,15 +24,17 @@ WORK_DIRECTORY = Path("/tmp/aklr-kernel")
 REVIEW_GUIDES = Path("/opt/aklr-kernel/review_guides")
 MODEL = "claude-opus-5-5"
 POLL_SECONDS = 30
-HOUR = 3600
 # A loop that crashes this often without finishing a round is given up.
 MAX_CRASHES = 2
 MIN_LOOP_HOURS = 0.5
+# How long a loop may take to end its last round after its time limit.
+LOOP_GRACE_HOURS = 1
+AGENT_OPTIONS = ("--model", MODEL, "--agent-timeout-sec", 2700)
 DELIVERED_FILE = re.compile(r"aklr/plugins/[\w/.-]+/impls/\w+/\w+/[0-9a-f]+\.json")
 WHY_THE_LOOP_ENDED = {
     "directions_exhausted": "no direction left to try",
     "budget_exhausted": "the time limit was reached",
-    "force_stop": "the goal was reached",
+    "force_stop": "the loop measured the goal's speedup",
 }
 
 
@@ -69,10 +73,11 @@ class KernelCampaign:
             state = self._restore()
             if state is None:
                 self._prepare()
-            is_same_run = state is not None and state["run"] == os.environ["GITHUB_RUN_ID"]
-            # A later run has a time limit of its own. A retry goes on where this run's loop ended.
-            hours_used = state["hours_used"] if is_same_run else 0.0
-            ending = (state["ending"] if is_same_run else None) or self._optimize(hours_used)
+            # The time limit is the request's, over all of its runs. Only a person's new request starts it again.
+            is_same_request = state is not None and state["request"] == os.environ["SHEPHERD_REQUEST"]
+            hours_used = state["hours_used"] if is_same_request else 0.0
+            has_ended = is_same_request and state["target"] == asdict(self.target)
+            ending = (state["ending"] if has_ended else None) or self._optimize(hours_used)
             if not self._rounds(kept=True):
                 return self._result(Outcome.STOPPED, f"{ending}, and no candidate was faster than the start")
             kernel = self._finalize()
@@ -98,6 +103,9 @@ class KernelCampaign:
     def _prepare(self):
         schema = self.agent.clone / self.schema_file.relative_to(ROOT)
         options = ["--schema-file", schema, "--run-dir", self.task, "--kernel-backend", self.target.backend]
+        if self.target.starting_kernel:
+            options += ["--starting-kernel", self.agent.clone / self.target.starting_kernel]
+        self._step("checking the model", ["claude", "-p", "reply ok", "--model", MODEL], hours=0.1)
         self._step("preparing", ["python", "harness/scripts/forge_task", "prepare", *options])
 
     # Steps 2 to 4.
@@ -133,11 +141,12 @@ class KernelCampaign:
         # Left by an earlier loop: its request to stop and why it ended.
         self.agent.run(["rm", "-f", self.workspace / ".stop", self.experiments / "run_state.json"])
         started = time.time()
+        deadline = started + (hours + LOOP_GRACE_HOURS) * HOUR
         reported = len(self._rounds())
         self.progress.stage(self.target.id, f"optimizing, {reported} rounds done")
         with open(self.logs / "forge_loop.log", "a") as log:
             process = self.agent.start([script, *options], stdout=log, stderr=log)
-            while process.poll() is None:
+            while process.poll() is None and time.time() < deadline:
                 time.sleep(POLL_SECONDS)
                 rounds = self._rounds()
                 if len(rounds) > reported:
@@ -146,22 +155,23 @@ class KernelCampaign:
                     self.progress.stage(self.target.id, describe_rounds(rounds))
                     if self._has_reached_goal():
                         self.agent.run(["touch", self.workspace / ".stop"])
-        self.agent.stop_everything()
+            self.agent.stop_everything()
+            process.wait()
 
     def _rounds(self, kept=False):
         lines = self.agent.read(self.experiments / "kernelforge/rounds.jsonl").splitlines()
-        rounds = [json.loads(line) for line in lines]
+        rounds = [entry for entry in map(parse_json, lines) if entry]
         return [entry for entry in rounds if entry["kept"]] if kept else rounds
 
     def _has_reached_goal(self):
         """Whether the loop measured the goal's speedup on every Point, so that it can stop."""
         dashboard = self.agent.read(self.experiments / "dashboard.json")
-        points = json.loads(dashboard)["cases"] if dashboard else []
+        points = (parse_json(dashboard) or {}).get("cases", [])
         return self.target.speedup is not None and bool(points) and is_reached(self.target.speedup, points)
 
     def _loop_ending(self):
         state = self.agent.read(self.experiments / "run_state.json")
-        return json.loads(state)["termination_reason"] if state else "it did not start"
+        return (parse_json(state) or {}).get("termination_reason", "it did not end by itself")
 
     # Steps 5 and 6.
 
@@ -170,15 +180,17 @@ class KernelCampaign:
         forge = ["python", "-m", "kernelforge.cli"]
         workspace = ["--workspace", self.workspace]
         # What each kept round is worth, for the review. Without it the review still runs.
-        self._step("ablating", [*forge, "forge-ablate", *workspace], hours=2.5, is_required=False)
+        self._step(
+            "ablating", [*forge, "forge-ablate", *workspace, "--max-hours", 1], hours=1.25, is_required=False
+        )
         ruff = f"python -m ruff {{}} --config {self.agent.clone}/pyproject.toml"
         lint = ["--lint", ruff.format("check --no-fix"), "--lint", ruff.format("format --check")]
         is_flydsl = self.target.backend == "flydsl"
         guides = sorted(REVIEW_GUIDES.glob("*.md")) if is_flydsl else []
         review = [option for guide in guides for option in ("--review-guide", guide)]
-        finalize = [*forge, "forge-finalize", *workspace, "--model", MODEL, *lint, *review]
-        self._step("reviewing", finalize, hours=3)
-        self._step("stress testing", ["python", self.workspace / "driver.py", "--stress"])
+        finalize = [*forge, "forge-finalize", *workspace, *AGENT_OPTIONS, *lint, *review]
+        self._step("reviewing", finalize, hours=2.5)
+        self._step("stress testing", ["python", self.workspace / "driver.py", "--stress"], hours=0.5)
         if is_flydsl:
             self._distill(forge, workspace)
         return self._publish()
@@ -188,7 +200,7 @@ class KernelCampaign:
         patch = self.task / "knowledge_patch"
         book = self.agent.clone / "harness/skills/kernel-optimization-book"
         lint = "python maintenance/book_lint.py --errors-only --repo-root {repo}"
-        options = ["--model", MODEL, "--skill-dir", book, "--out", patch, "--reference", self.agent.clone]
+        options = [*AGENT_OPTIONS, "--skill-dir", book, "--out", patch, "--reference", self.agent.clone]
         options += ["--guide", "CONTRIBUTING.md", "--lint", lint]
         self._step("distilling", [*forge, "forge-distill", *workspace, *options], is_required=False)
         text = self.agent.read(patch / "knowledge_patch.diff")
@@ -197,14 +209,19 @@ class KernelCampaign:
 
     def _publish(self):
         self.progress.stage(self.target.id, "publishing")
-        code, output = self.agent.run(["python", "harness/scripts/forge_task", "publish", self.task])
+        code, output = self.agent.run(
+            ["python", "harness/scripts/forge_task", "publish", self.task], hours=0.25
+        )
         published = re.search(r"^published: (\S+)$", output, re.MULTILINE)
         path = published[1] if published else ""
         expected_directory = self.schema_file.relative_to(ROOT).parents[2]
         is_expected = PurePosixPath(path).is_relative_to(expected_directory) and ".." not in path
         if code or not is_expected or not DELIVERED_FILE.fullmatch(path):
             raise CampaignError(f"forge_task publish ended with {code}: {output[-300:]}")
-        return path, self.agent.read(self.agent.clone / path)
+        text = self.agent.read(self.agent.clone / path)
+        if without_kernel(text) != without_kernel(self.schema_file.read_text()):
+            raise CampaignError(f"{path} changes the schema beside its kernel")
+        return path, text
 
     # The independent check.
 
@@ -222,7 +239,9 @@ class KernelCampaign:
             for command in (["git", "add", path], ["git", "commit", "-qm", "candidate"]):
                 if validator.run(command, log=log)[0]:
                     raise CampaignError("the candidate could not be committed")
-            is_exported = validator.run(["python", "-m", "aklr", "export", "check"], log=log)[0] == 0
+            is_exported = (
+                validator.run(["python", "-m", "aklr", "export", "check"], hours=0.25, log=log)[0] == 0
+            )
             is_valid = validator.run(validate, hours=2, log=log)[0] == 0
             report = validator.read(report_directory / "report.json")
         finally:
@@ -251,6 +270,7 @@ class KernelCampaign:
             self.schema_file.read_bytes(),
             (ROOT / "stack.json").read_bytes(),
             self.target.backend.encode(),
+            (self.target.starting_kernel or "").encode(),
         ]
         return hashlib.sha256(b"\0".join(inputs)).hexdigest()
 
@@ -272,12 +292,15 @@ class KernelCampaign:
         unfinished.replace(saved)
         description = {
             "fingerprint": self._fingerprint(),
-            "run": os.environ["GITHUB_RUN_ID"],
+            "request": os.environ["SHEPHERD_REQUEST"],
+            "target": asdict(self.target),
             "hours_used": hours_used,
             "ending": ending,
         }
-        saved.with_suffix(".json").write_text(json.dumps(description))
-        self.progress.checkpoint(self.target.id, f"round {len(self._rounds())} of run {description['run']}")
+        replace_file(saved.with_suffix(".json"), json.dumps(description))
+        self.progress.checkpoint(
+            self.target.id, f"round {len(self._rounds())} of run {os.environ['GITHUB_RUN_ID']}"
+        )
 
     def _restore(self):
         """Restore the newest saved state. Returns its description, or None when there is no usable one."""
@@ -296,6 +319,20 @@ class KernelCampaign:
                     raise CampaignError("the saved state could not be restored")
             return description
         return None
+
+
+def parse_json(text):
+    """The value, or None for text that a stopped process left unfinished."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def without_kernel(schema_text):
+    """What the schema asks of a kernel: all of its fields but the kernel."""
+    schema = parse_json(schema_text) or {}
+    return {name: value for name, value in schema.items() if name != "kernel"}
 
 
 def is_reached(speedup, points):

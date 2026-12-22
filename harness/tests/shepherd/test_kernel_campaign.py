@@ -48,7 +48,7 @@ elif arguments[0] == "loop":
 elif "publish" in arguments:
     path = Path((fake / "path").read_text())
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("a kernel")
+    path.write_text((fake / "published").read_text())
     print(f"published: {{path}}")
 elif "validate" in arguments:
     out = Path(arguments[arguments.index("--out") + 1])
@@ -59,6 +59,9 @@ elif "validate" in arguments:
 elif any(name in arguments for name in (fake / "failing").read_text().split()):
     sys.exit(1)
 """
+
+
+KERNEL = json.dumps({"name": "gemm", "workloads": [1], "kernel": {"sources": ["kernel.py"]}})
 
 
 class LocalUser(IsolatedUser):
@@ -85,7 +88,7 @@ def campaign(monkeypatch, tmp_path):
     """Builds the campaign of a target whose loop has the given sessions."""
     schema = tmp_path / "repo/aklr/plugins/aiter/gemm/impls/flydsl/gemm/0a.json"
     schema.parent.mkdir(parents=True)
-    schema.write_text("{}")
+    schema.write_text(json.dumps({"name": "gemm", "workloads": [1], "kernel": {}}))
     (tmp_path / "repo/stack.json").write_text("{}")
     subprocess.run("git init -q && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m a", shell=True,
                    cwd=tmp_path / "repo", check=True)  # fmt: skip
@@ -93,9 +96,12 @@ def campaign(monkeypatch, tmp_path):
     fake.mkdir()
     (fake / "python").write_text(FAKE_PYTHON.format(python=sys.executable))
     (fake / "python").chmod(0o755)
+    (fake / "claude").write_text('#!/bin/sh\necho "claude $*" >> "$FAKE/commands"\n')
+    (fake / "claude").chmod(0o755)
     monkeypatch.setenv("PATH", str(fake), prepend=":")
     monkeypatch.setenv("FAKE", str(fake))
     monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    monkeypatch.setenv("SHEPHERD_REQUEST", "comment-1")
     monkeypatch.setenv("SHEPHERD_RESULTS", str(tmp_path / "results"))
     monkeypatch.setenv("SHEPHERD_EARLIER_CHECKPOINTS", str(tmp_path / "earlier/checkpoints"))
     monkeypatch.chdir(tmp_path)
@@ -105,11 +111,12 @@ def campaign(monkeypatch, tmp_path):
     monkeypatch.setattr(kernel_campaign, "POLL_SECONDS", 0.01)
     monkeypatch.setattr(kernel_campaign, "find_schema", lambda name: schema)
 
-    def build(*sessions, accuracy="passed", failing="", path=None, **fields):
+    def build(*sessions, accuracy="passed", failing="", path=None, published=KERNEL, **fields):
         (fake / "sessions").write_text(json.dumps(sessions))
         (fake / "accuracy").write_text(accuracy)
         (fake / "failing").write_text(failing)
         (fake / "path").write_text(path or "aklr/plugins/aiter/gemm/impls/flydsl/gemm/1b.json")
+        (fake / "published").write_text(published)
         (fake / "commands").write_text("")
         return KernelCampaign(KernelTarget(id="a", schema="gemm", **fields), [0], "http://127.0.0.1:1")
 
@@ -123,9 +130,10 @@ def test_a_loop_without_directions_left_delivers_the_validated_kernel(campaign, 
     assert result.details["points"] == [{"axes": {"m": 1}, "accuracy": "passed", "speedup": 1.2}]
     assert (
         tmp_path / "results/kernels/aklr/plugins/aiter/gemm/impls/flydsl/gemm/1b.json"
-    ).read_text() == "a kernel"
+    ).read_text() == KERNEL
     commands = campaign.commands()
     steps = [
+        "claude -p reply ok",
         "prepare",
         "loop",
         "forge-ablate",
@@ -184,6 +192,7 @@ def test_a_retry_after_the_loop_repeats_only_the_later_steps(campaign):
 
 def test_a_later_run_resumes_the_saved_state_unless_the_schema_changed(campaign, monkeypatch, tmp_path):
     campaign({"rounds": [1.3], "ends": "budget_exhausted"}).run()
+    monkeypatch.setenv("SHEPHERD_REQUEST", "comment-2")
     (tmp_path / "earlier").mkdir()
     (tmp_path / "results/checkpoints").rename(tmp_path / "earlier/checkpoints")
     monkeypatch.setenv("GITHUB_RUN_ID", "8")
@@ -195,6 +204,61 @@ def test_a_later_run_resumes_the_saved_state_unless_the_schema_changed(campaign,
     (tmp_path / "repo/stack.json").write_text('{"aiter": "new"}')
     assert campaign(session).run().status == "success"
     assert "prepare" in campaign.commands()
+
+
+def test_a_later_run_of_the_same_request_gets_no_new_time_limit(campaign, monkeypatch, tmp_path):
+    campaign({"rounds": [1.3], "ends": "budget_exhausted"}).run()
+    state = tmp_path / "results/checkpoints/a.state.tar.json"
+    state.write_text(json.dumps({**json.loads(state.read_text()), "hours_used": 11.8}))
+    monkeypatch.setenv("GITHUB_RUN_ID", "8")
+    # Also not when Shepherd changed the target.
+    for fields in ({}, {"speedup": 1.1}):
+        result = campaign(**fields).run()
+        assert result.details["reason"] == "the time limit was reached"
+        assert "loop" not in campaign.commands()
+
+
+def test_a_loop_that_outlasts_its_time_limit_is_ended(campaign, monkeypatch):
+    def kill(user):
+        for process in user.started:
+            process.kill()
+
+    def start(user, command, **options):
+        process = start_unwatched(user, command, **options)
+        user.started = [*getattr(user, "started", []), process]
+        return process
+
+    start_unwatched = LocalUser.start
+    monkeypatch.setattr(LocalUser, "start", start)
+    monkeypatch.setattr(LocalUser, "stop_everything", kill)
+    monkeypatch.setattr(kernel_campaign, "LOOP_GRACE_HOURS", -12 + 0.5 / 3600)
+    endless = {"rounds": [], "waits_for_stop": True, "ends": None}
+    with pytest.raises(CampaignError, match="crashed twice"):
+        campaign(endless, endless).run()
+
+
+def test_an_unfinished_line_of_the_rounds_is_skipped(campaign):
+    started = campaign()
+    rounds = started.experiments / "kernelforge/rounds.jsonl"
+    started.agent.prepare()
+    rounds.parent.mkdir(parents=True)
+    rounds.write_text('{"kept": true}\n{"kept": fal')
+    assert started._rounds() == [{"kept": True}]
+
+
+def test_the_starting_kernel_is_handed_to_prepare(campaign, monkeypatch):
+    steps = {}
+    started = campaign(starting_kernel="harness/start")
+    monkeypatch.setattr(started, "_step", lambda stage, command, **_: steps.update({stage: command}))
+    started._prepare()
+    assert steps["preparing"][-2:] == ["--starting-kernel", started.agent.clone / "harness/start"]
+
+
+def test_a_kernel_file_that_changes_the_schema_is_refused(campaign, tmp_path):
+    changed = json.dumps({**json.loads(KERNEL), "workloads": []})
+    with pytest.raises(CampaignError, match="changes the schema"):
+        campaign({"rounds": [1.3], "ends": "directions_exhausted"}, published=changed).run()
+    assert not (tmp_path / "results/kernels").exists()
 
 
 def test_a_path_outside_the_schemas_folder_is_not_published(campaign):

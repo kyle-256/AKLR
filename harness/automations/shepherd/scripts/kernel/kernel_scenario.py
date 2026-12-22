@@ -26,11 +26,41 @@ def find_schema(name):
     return forge_schema.find(ROOT, name)
 
 
+def check_schema(target):
+    """Raise ValueError when the target's schema cannot start, or needs no kernel."""
+    path = find_schema(target.schema)
+    schema = json.loads(path.read_text())
+    if list_points(schema) <= served_points(path):
+        raise ValueError(f"AKLR already has a kernel for every Point of {target.schema}")
+    if target.starting_kernel:
+        start = (ROOT / target.starting_kernel).resolve()
+        kernel = start / "kernel.py" if start.is_dir() else start
+        if not start.is_relative_to(ROOT) or not kernel.is_file():
+            raise ValueError(f"target {target.id} starting_kernel is not in AKLR: {target.starting_kernel}")
+    elif schema["op_type"] != "gemm" or not set(schema["inputs"]) <= {"a", "b", "bias"}:
+        # forge_task has a starting kernel of its own only for these.
+        raise ValueError(f"target {target.id} needs a starting_kernel: {target.schema} is not a plain GEMM")
+
+
+def list_points(schema):
+    return {json.dumps(workload["axes"], sort_keys=True) for workload in schema["workloads"]}
+
+
+def served_points(path):
+    """The Points that the kernels of the schema's own name serve, in any language."""
+    schemas = [
+        json.loads(other.read_text()) for other in path.parents[2].glob(f"*/{path.parent.name}/*.json")
+    ]
+    return {point for schema in schemas if schema["kernel"]["sources"] for point in list_points(schema)}
+
+
 @dataclass(frozen=True, kw_only=True)
 class KernelTarget(Target):
     # The AKLR schema, without a kernel, to write one for.
     schema: str = ""
     backend: str = "flydsl"
+    # The kernel to start from, kernel.py or its directory in this repository. Only a plain GEMM needs none.
+    starting_kernel: str | None = None
     # The GPUs the target uses on one node.
     ranks: int = 1
     # The time limit of the optimization loop.
@@ -48,6 +78,11 @@ class KernelTarget(Target):
             )
         else:
             self._check(self.simulate in SIMULATED_OUTCOMES, "simulate", f"one of {SIMULATED_OUTCOMES}")
+        self._check(
+            self.starting_kernel is None or isinstance(self.starting_kernel, str),
+            "starting_kernel",
+            "a path in the repository, or null",
+        )
         self._check(self.backend in BACKENDS, "backend", f"one of {BACKENDS}")
         self._check(
             type(self.ranks) is int and 1 <= self.ranks <= NODE_DEVICES,
@@ -79,7 +114,7 @@ class KernelScenario(Scenario):
         """Fill one node after the other, in the order of the targets."""
         for target in targets:
             if target.simulate is None:
-                find_schema(target.schema)
+                check_schema(target)
         groups = [[]]
         for target in targets:
             used_devices = sum(other.ranks for other in groups[-1])

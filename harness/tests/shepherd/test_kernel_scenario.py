@@ -7,13 +7,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
 from common.scenario import Outcome, Result
-from kernel.kernel_scenario import ROOT, KernelScenario, KernelTarget
-
-SCHEMA = next(
-    path.parent.name
-    for path in sorted(ROOT.glob("aklr/plugins/**/impls/flydsl/*/*.json"))
-    if not json.loads(path.read_text())["kernel"]["sources"]
-)
+from kernel import kernel_scenario
+from kernel.kernel_scenario import KernelScenario, KernelTarget
 
 
 def plan(monkeypatch, tmp_path, targets):
@@ -22,7 +17,7 @@ def plan(monkeypatch, tmp_path, targets):
     monkeypatch.setenv("GITHUB_SHA", "0" * 40)
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
     KernelScenario().main(["plan"])
-    matrix = json.loads((tmp_path / "output").read_text().removeprefix("matrix="))
+    matrix = json.loads((tmp_path / "output").read_text().splitlines()[-1].removeprefix("matrix="))
     return [[target["id"] for target in job["targets"]] for job in matrix["include"]]
 
 
@@ -32,10 +27,46 @@ def test_plan_fills_nodes_of_eight_devices_in_the_order_of_the_targets(monkeypat
     assert plan(monkeypatch, tmp_path, targets) == [["a", "b"], ["c", "d"]]
 
 
-def test_plan_accepts_a_schema_without_a_kernel_and_refuses_an_unknown_one(monkeypatch, tmp_path):
-    assert plan(monkeypatch, tmp_path, [{"id": "a", "schema": SCHEMA}]) == [["a"]]
-    with pytest.raises(SystemExit, match="no kernel-less schema"):
-        plan(monkeypatch, tmp_path, [{"id": "a", "schema": "no_such_schema"}])
+def write_schema(root, op_type, name, points, sources=(), inputs=("a", "b")):
+    path = root / f"aklr/plugins/aiter/{op_type}/impls/flydsl/{name}/{len(points)}{len(sources)}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workloads = [{"axes": {"m": point}} for point in points]
+    schema = {
+        "op_type": op_type,
+        "inputs": dict.fromkeys(inputs),
+        "workloads": workloads,
+        "kernel": {"sources": sources},
+    }
+    path.write_text(json.dumps(schema))
+
+
+def test_plan_refuses_a_schema_that_cannot_start_or_needs_no_kernel(monkeypatch, tmp_path):
+    monkeypatch.setattr(kernel_scenario, "ROOT", tmp_path)
+    write_schema(tmp_path, "gemm", "plain", [1, 8])
+    write_schema(tmp_path, "gemm", "plain", [1], sources=["kernel.py"])
+    write_schema(tmp_path, "gemm", "served", [1, 8])
+    write_schema(tmp_path, "gemm", "served", [1, 8], sources=["kernel.py"])
+    write_schema(tmp_path, "gemm", "scaled", [1], inputs=("a", "b", "a_scale"))
+    write_schema(tmp_path, "moe", "moe", [1])
+    (tmp_path / "start").mkdir()
+    (tmp_path / "start/kernel.py").touch()
+
+    def plan_one(**fields):
+        return plan(monkeypatch, tmp_path, [{"id": "a", **fields}])
+
+    assert plan_one(schema="plain") == [["a"]]
+    for start in ("start", "start/kernel.py"):
+        assert plan_one(schema="moe", starting_kernel=start) == [["a"]]
+    for fields, reason in (
+        ({"schema": "unknown"}, "no kernel-less schema"),
+        ({"schema": "served"}, "already has a kernel"),
+        ({"schema": "scaled"}, "needs a starting_kernel"),
+        ({"schema": "moe"}, "needs a starting_kernel"),
+        ({"schema": "moe", "starting_kernel": "none"}, "not in AKLR"),
+        ({"schema": "moe", "starting_kernel": "/etc/passwd"}, "not in AKLR"),
+    ):
+        with pytest.raises(SystemExit, match=reason):
+            plan_one(**fields)
 
 
 @pytest.mark.parametrize(
@@ -44,6 +75,7 @@ def test_plan_accepts_a_schema_without_a_kernel_and_refuses_an_unknown_one(monke
         {"schema": ""},
         {"schema": "../x"},
         {"backend": "hip"},
+        {"starting_kernel": 1},
         {"ranks": 0},
         {"ranks": 9},
         {"ranks": True},

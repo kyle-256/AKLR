@@ -93,6 +93,9 @@ def test_a_simulated_target_ends_as_it_asks(monkeypatch, ending, attempt, status
     assert simulation.simulate(KernelTarget(id="a", simulate=ending), [0]).status == status
 
 
+BODY = b'{"model": "opus"}'
+
+
 def test_the_proxy_replaces_the_callers_key_and_passes_the_answer_through():
     received = {}
 
@@ -110,16 +113,21 @@ def test_the_proxy_replaces_the_callers_key_and_passes_the_answer_through():
 
     upstream = http.server.HTTPServer(("127.0.0.1", 0), Upstream)
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    url = start_model_proxy(f"http://127.0.0.1:{upstream.server_port}/Anthropic", "secret")
+    url = start_model_proxy(f"http://127.0.0.1:{upstream.server_port}/Anthropic", "secret", "opus")
     request = urllib.request.Request(
-        f"{url}/v1/messages?beta=true", b"{}", {"X-Api-Key": "none", "anthropic-version": "1"}
+        f"{url}/v1/messages?beta=true", BODY, {"X-Api-Key": "none", "anthropic-version": "1"}
     )
     with pytest.raises(urllib.error.HTTPError) as answer:
         urllib.request.urlopen(request)
     assert (answer.value.code, answer.value.headers["retry-after"]) == (429, "7")
     assert answer.value.read() == b"data: one\n\n"
     headers = {name.lower(): value for name, value in received["headers"].items()}
-    assert received["path"] == "/Anthropic/v1/messages?beta=true" and received["body"] == b"{}"
+    assert received["path"] == "/Anthropic/v1/messages?beta=true" and received["body"] == BODY
     assert headers["x-api-key"] == headers["ocp-apim-subscription-key"] == "secret"
     assert headers["anthropic-version"] == "1"
+    received.clear()
+    for path, body in (("/v1/files", BODY), ("/v1/messages", b'{"model": "other"}'), ("/v1/messages", b"[")):
+        with pytest.raises(urllib.error.HTTPError, match="403"):
+            urllib.request.urlopen(f"{url}{path}", body)
+    assert not received
     upstream.shutdown()

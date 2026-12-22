@@ -26,10 +26,18 @@ export PATH=$TOOLS/venv/bin:$PATH AITER_USE_SYSTEM_TRITON=1 GPU_ARCHS=gfx950
 unset PYTHONHOME
 aiter=$(python3 -c 'import json; print(json.load(open("stack.json"))["aiter"])')
 retry pip install -q "amd-aiter @ git+https://github.com/ROCm/aiter.git@$aiter"
+python - "$aiter" <<'CHECK'
+import json, sys
+from importlib.metadata import distribution
+installed = json.loads(distribution("amd-aiter").read_text("direct_url.json"))["vcs_info"]["commit_id"]
+assert installed == sys.argv[1], f"AITER is at {installed}"
+CHECK
 retry pip install -q -e "$AKLR" -e "$AKLR/harness/kernelforge" "ruff==0.15.12"
 [[ $(python -c 'import triton; print(triton.__version__)') == "$image_triton" ]] ||
   { echo "the image's Triton $image_triton changed"; exit 1; }
 python -m kernelforge.cli forge-loop --help > /dev/null
+# The tools of the proof and the sanitizers that `aklr validate` runs.
+retry bash .github/scripts/install_validation_deps.sh "$TOOLS/validation"
 
 install_claude() { curl -fsSL https://claude.ai/install.sh | HOME=$TOOLS/claude bash -s "$CLAUDE_VERSION"; }
 retry install_claude
@@ -61,4 +69,4 @@ git config --system --add safe.directory "$AKLR/.git"
   echo "AITER_USE_SYSTEM_TRITON=1"
   echo "VIRTUAL_ENV=$TOOLS/venv"
 } >> "$GITHUB_ENV"
-echo "$TOOLS/venv/bin" >> "$GITHUB_PATH"
+printf '%s\n' "$TOOLS/validation/bin" "$TOOLS/venv/bin" >> "$GITHUB_PATH"
