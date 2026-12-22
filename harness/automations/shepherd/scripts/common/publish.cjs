@@ -1,5 +1,6 @@
-// Publishes what a Worker's script reports with ProgressReporter: each change of the progress file is uploaded as a
-// snapshot and, once that is saved, announced to the dashboard. Changes in quick succession are published together.
+// Publishes what a Worker's script reports with ProgressReporter: at each change of the progress file the results and
+// checkpoints so far and a snapshot of the progress are uploaded and, once they are saved, announced to the dashboard. If
+// the machine is lost, a rerun starts from there. Changes in quick succession are published together.
 // An artifact cannot be uploaded from inside a running step without the Artifact SDK, which exists only for JavaScript.
 // Progress is only a view: a failure here is a warning and never changes how the script ends.
 const fs = require('node:fs');
@@ -7,6 +8,7 @@ const path = require('node:path');
 const {spawn} = require('node:child_process');
 
 const DASHBOARD_WORKFLOW = 'shepherd-dashboard.yml';
+const RESULTS = 'results';
 
 // Whether a line is an event that ProgressReporter writes.
 function isEvent(line) {
@@ -42,7 +44,8 @@ class ProgressPublisher {
     const kept = Object.entries(process.env).filter(([name]) => !/^(ACTIONS_|INPUT_)/.test(name));
     const script = spawn('timeout', ['--kill-after=60', `${this.minutes}m`, 'bash', '-eo', 'pipefail', '-c', command],
       {stdio: 'inherit', env: {...Object.fromEntries(kept), SHEPHERD_PROGRESS: this.log,
-        SHEPHERD_CHECKPOINTS: path.resolve('results/checkpoints')}});
+        SHEPHERD_CHECKPOINTS: path.resolve(RESULTS, 'checkpoints'),
+        SHEPHERD_EARLIER_CHECKPOINTS: path.resolve('checkpoints')}});
     for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => script.kill(signal));
     try {
       const ended = await new Promise((resolve, reject) => {
@@ -82,14 +85,27 @@ class ProgressPublisher {
     if (events.length < lines.length) this.core.warning(`${lines.length - events.length} progress lines are no events`);
     if (!this.client || events.length === this.publishedEvents) return;
     fs.writeFileSync(this.snapshot, events.map(event => `${event}\n`).join(''));
+    await this.#saveResults();
     this.version += 1;
     const name = `progress-${this.context.runAttempt}-${this.group}-${this.version}`;
-    await this.client.uploadArtifact(name, [this.snapshot], this.directory, {retentionDays: 1});
+    await this.client.uploadArtifact(name, [this.snapshot], this.directory, {retentionDays: 30});
     this.publishedEvents = events.length;
     if (!this.issue) return;
     await this.github.rest.actions.createWorkflowDispatch({
       ...this.context.repo, workflow_id: DASHBOARD_WORKFLOW, ref: 'main', inputs: {issue: this.issue},
     });
+  }
+
+  // Replaces the artifact that actions/run restores in a rerun.
+  async #saveResults() {
+    const files = fs.existsSync(RESULTS) ? fs.readdirSync(RESULTS, {recursive: true})
+      .map(name => path.join(RESULTS, name)).filter(file => fs.statSync(file).isFile()) : [];
+    if (!files.length) return;
+    const name = `result-${this.group}`;
+    await this.client.deleteArtifact(name).catch(error => {
+      if (error.name !== 'ArtifactNotFoundError') throw error;
+    });
+    await this.client.uploadArtifact(name, files, RESULTS);
   }
 }
 

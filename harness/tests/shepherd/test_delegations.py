@@ -20,6 +20,13 @@ class GitHub:
         self.artifacts = {run["id"]: ["plan", "goals-open-1"] for run in runs}
         self.comments = []
         self.sent = []
+        self.files = {}
+
+    def download(self, run_id, pattern, directory):
+        for name, text in self.files[run_id].items():
+            path = Path(directory, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
 
     def get(self, path):
         return {"state": self.state}
@@ -65,6 +72,7 @@ def run(
         "status": status,
         "conclusion": conclusion if status == "completed" else None,
         "actor": {"type": by},
+        "created_at": "2026-12-01T00:00:00Z",
         "run_started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
@@ -153,7 +161,9 @@ STOPPED = {"conclusion": "cancelled"}
         ("resume 10", {"conclusion": "failure"}, None, None),
         ("retry 10", {}, None, None),
         ("retry 10", RUNNING, None, None),
-        ("pause 10", {}, None, None),
+        # The run ended with a goal open: a pause keeps Shepherd from continuing it, and a resume wakes it again.
+        ("pause 10", {}, None, ""),
+        ("resume 10", {}, "pause", "rerun"),
         ("pause 11", RUNNING, None, None),
         ("pause", RUNNING, None, None),
     ],
@@ -165,9 +175,10 @@ def test_a_control_applies_only_when_the_run_allows_it(command, state, before, s
     # A command that was not applied counts for nothing.
     github.say(2, "/shepherd cancel 10", applied=False)
     comment = github.say(3, f"/shepherd {command}", applied=False)
-    if sent:
+    if sent is not None:
         Delegations(github).control(comment, 42)
-        assert [path for path, _ in github.sent] == [f"actions/runs/10/{sent}", "issues/comments/3/reactions"]
+        applied = [f"actions/runs/10/{sent}"] if sent else []
+        assert [path for path, _ in github.sent] == [*applied, "issues/comments/3/reactions"]
     else:
         with pytest.raises(Refused):
             Delegations(github).control(comment, 42)
@@ -206,7 +217,7 @@ def test_only_a_person_continues_a_run_that_was_cancelled_without_a_command():
     assert delegations.admit("comment-7", 42, "10", 99) == 0
     assert "time limit" in delegations.status(delegations.all[0])
     github.say(1, "/shepherd pause 10")
-    assert delegations.status(delegations.all[0]) == "paused"
+    assert delegations.status(delegations.all[0]) == "paused, can be resumed until 2026-12-31"
 
 
 def test_a_run_resumed_after_weeks_still_wakes_shepherd():
@@ -217,3 +228,33 @@ def test_a_run_resumed_after_weeks_still_wakes_shepherd():
     github = GitHub({**old, "run_started_at": "2026-01-01T00:00:00Z"})
     Delegations(github).wake()
     assert github.sent == []
+
+
+def test_a_run_that_met_its_goals_is_neither_paused_nor_rerun():
+    github = GitHub(run(10))
+    github.artifacts[10] = ["plan"]
+    for id, action in enumerate(("pause", "retry"), 1):
+        with pytest.raises(Refused):
+            Delegations(github).control(github.say(id, f"/shepherd {action} 10", applied=False), 42)
+
+
+def test_the_newest_checkpoint_of_each_target_survives_runs_without_results(tmp_path):
+    github = GitHub(run(10), run(11), run(12, conclusion="failure"), run(13, status="in_progress"))
+    github.artifacts.update({10: ["result-0", "result-1"], 11: ["result-0"], 12: ["plan"]})
+    github.files = {
+        10: {"result-0/checkpoints/a": "a-10", "result-1/checkpoints/b": "b-10", "result-1/b.json": "{}"},
+        11: {"result-0/checkpoints/a": "a-11"},
+    }
+    Delegations(github).save_checkpoints("comment-7", 13, tmp_path / "checkpoints")
+    assert {path.name: path.read_text() for path in (tmp_path / "checkpoints").iterdir()} == {
+        "a": "a-11",
+        "b": "b-10",
+    }
+
+
+def test_the_reason_of_a_refusal_is_shown():
+    github = GitHub(run(10, conclusion="failure"))
+    github.artifacts[10] = ["refused-1"]
+    github.files = {10: {"refused-1/refused.txt": "#42 is closed"}}
+    delegations = Delegations(github)
+    assert delegations.status(delegations.all[0]) == "refused: `#42 is closed`"

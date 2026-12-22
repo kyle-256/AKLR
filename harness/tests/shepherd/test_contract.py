@@ -74,6 +74,10 @@ def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
 
     worker.record(one, Outcome.SUCCESS, goal_met=True, details={"throughput": 1500})
     assert ProgressReporter().last_checkpoint("two") is None
+    monkeypatch.setenv("SHEPHERD_EARLIER_CHECKPOINTS", str(job / "checkpoints"))
+    (job / "checkpoints").mkdir()
+    (job / "checkpoints/two").write_text("round-1")
+    assert ProgressReporter().last_checkpoint("two") == "round-1"
     ProgressReporter().checkpoint("two", "round-3")
     assert ProgressReporter().last_checkpoint("two") == "round-3"
     worker.record(two, Outcome.INTERRUPTED)

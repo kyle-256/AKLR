@@ -47,7 +47,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
   没有控制命令却被取消的 Run（超时或在 GitHub 页面取消）只唤醒 Shepherd 请人决定，不自动续派。
 - **停止请求**：`/shepherd cancel <run_id>` 或关闭 Issue。Shepherd 正在规划时也生效，Worker 占用 GPU 前会再查一次。
 - **预检**：`actions/plan` 拒绝重复请求，并检查计划。计划不合格时，原因写入报告和帖子，并唤醒 Shepherd 修正。
-- **恢复点**：`checkpoint()` 随结果保存，重试和续派时用 `last_checkpoint()` 读取，是否仍有效由脚本核对。
+- **恢复点**：`checkpoint()` 与结果在每次上报时一起保存，节点丢失也不影响。`last_checkpoint()` 读取同一请求最近保存的恢复点，是否仍有效由脚本核对。
 - **进度**：以事件驱动。脚本调用 `ProgressReporter`，`ProgressPublisher` 发现变化后上传快照，成功后派发
   `shepherd-dashboard.yml` 重绘评论，30 秒内的变化合并为一次。Run 排队、开始和结束由 `shepherd-events.yml` 通知。
   脚本不需要凭据：
@@ -57,7 +57,7 @@ description: AKLR 自动化（Shepherd）的公共约定、场景接入步骤和
   python3 harness/automations/shepherd/scripts/common/progress.py checkpoint <target> <恢复点>
   python3 harness/automations/shepherd/scripts/common/progress.py last-checkpoint <target>
   ```
-- **Artifact**：`plan`、`result-<group>`、`report` 每个 Run 各一份，重试时覆盖。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。`progress-*` 只用于展示，保留 1 天。
+- **Artifact**：`plan`、`result-<group>`、`report` 每个 Run 各一份，重试时覆盖。`goals-open-<attempt>` 表示该次执行后仍有目标未达标。`progress-*` 只用于展示，保留 30 天。
 
 ## 3. 接入新场景
 

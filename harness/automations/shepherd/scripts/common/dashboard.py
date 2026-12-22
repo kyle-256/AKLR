@@ -69,9 +69,8 @@ class Dashboard:
 
     def _download(self, run, artifact):
         with tempfile.TemporaryDirectory() as directory:
-            command = ["gh", "run", "download", str(run.id), "--repo", self.github.repository]
-            subprocess.run([*command, "--name", artifact, "--dir", directory], check=True)
-            return (Path(directory) / "events.jsonl").read_text()
+            self.github.download(run.id, artifact, directory)
+            return (Path(directory) / artifact / "events.jsonl").read_text()
 
 
 def main():

@@ -88,7 +88,6 @@ jobs:
           run: python3 "$SCRIPTS/kernel_worker.py" run
           group: ${{ matrix.group }}
           issue: ${{ inputs.issue }}
-          continues: ${{ inputs.continues }}
           minutes: 50
 
   finish:

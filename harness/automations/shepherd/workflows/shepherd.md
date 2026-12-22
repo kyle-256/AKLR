@@ -206,7 +206,8 @@ the scenario whose Worker is the plan's `workflow`. `/tmp/gh-aw/agent/continuati
 still be continued. It is 0 as well when the run was cancelled without a command, by a time limit or on GitHub's page.
 
 A `plan.json` with `refused` was rejected for that reason before anything started: correct the plan if the request allows
-it. Without a `plan.json`, planning failed for a reason outside the plan: take the targets from the request again.
+it. One without `head` was never checked: planning failed for a reason outside the plan, so its `targets` may be dispatched
+again. Without a `plan.json`, take the targets from the request again.
 
 A target without a result was not finished. The open targets are all but those whose `goal_met` is true. Take the
 objective from the original request, never from a result. Follow the playbook's rules for recovery and do exactly one of these:

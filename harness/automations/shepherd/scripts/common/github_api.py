@@ -21,6 +21,16 @@ class GitHubApi:
     def send(self, method, path, body):
         return self._call("--method", method, "--input", "-", path, body=body)
 
+    def download(self, run_id, pattern, directory):
+        """Download a run's artifacts whose names match, each into a directory of its own name."""
+        command = ["gh", "run", "download", str(run_id), "--repo", self.repository]
+        subprocess.run(
+            [*command, "--pattern", pattern, "--dir", str(directory)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
     def _call(self, *arguments, body=None):
         *options, path = arguments
         command = ["gh", "api", *options, f"repos/{self.repository}/{path}"]

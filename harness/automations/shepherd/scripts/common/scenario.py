@@ -95,7 +95,7 @@ class Scenario:
     def report(self):
         """Write report.md, and output whether every target reached its goal."""
         plan = json.loads(PLAN.read_text()) if PLAN.is_file() else {}
-        if not plan or "refused" in plan:
+        if "head" not in plan or "refused" in plan:
             return self._report_no_plan(plan)
         targets = [self.target_type(**target) for target in plan["targets"]]
         results = {target.id: self._result(target) for target in targets}
@@ -147,14 +147,10 @@ class Scenario:
         result = Result.from_json(json.loads(path.read_text()), self.target_type)
         return result if result.target == target else None
 
-    def _checkpoint(self, target):
-        path = RESULTS / "checkpoints" / target.id
-        return path.read_text() if path.is_file() else None
-
     def _row(self, target, result):
         return {
             "Target": target.id,
             "Status": result.status if result else "missing",
             **self.columns(target, result),
-            "Resume from": as_code(self._checkpoint(target)),
+            "Resume from": as_code(ProgressReporter().last_checkpoint(target.id)),
         }

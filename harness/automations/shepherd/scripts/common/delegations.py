@@ -8,20 +8,24 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from pathlib import Path
 
 from common.github_api import GitHubApi
+from common.text import as_code
 
 MAX_CONTINUATIONS = 3
 SHEPHERD = "shepherd.lock.yml"
 EVENTS = Path(__file__).resolve().parents[2] / "workflows/shepherd-events.yml"
 # GitHub lets a run be rerun for 30 days after it was created and an attempt last 35.
-HISTORY = timedelta(days=65)
+RERUN_WINDOW = timedelta(days=30)
+HISTORY = RERUN_WINDOW + timedelta(days=35)
 BOT = "github-actions[bot]"
 # The run-name of every Worker workflow, and of Shepherd, which adds the Worker attempt it was woken for.
 TITLE = re.compile(r"[^#]+ #(\d+) \(((?:comment|run)-\d+)\)(?: resumes (\d+-\d+))?")
@@ -32,6 +36,10 @@ def worker_workflows():
     """The Worker workflow of every scenario: those whose runs shepherd-events.yml listens to."""
     names = re.search(r"^    workflows: \[(.+)\]$", EVENTS.read_text(), re.M)[1]
     return [f"{name.strip()}.yml" for name in names.split(",")]
+
+
+def read_time(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
 class Refused(Exception):
@@ -50,6 +58,7 @@ class Delegation:
     finished: bool
     conclusion: str | None
     by_shepherd: bool
+    created: datetime
     # When this attempt started: a rerun keeps the time the run was created.
     started: datetime
 
@@ -75,7 +84,8 @@ class Delegations:
                     finished=run["status"] == "completed",
                     conclusion=run["conclusion"],
                     by_shepherd=run["actor"]["type"] == "Bot",
-                    started=datetime.fromisoformat(run["run_started_at"].replace("Z", "+00:00")),
+                    created=read_time(run["created_at"]),
+                    started=read_time(run["run_started_at"]),
                 )
             )
         self.all.sort(key=lambda delegation: delegation.id)
@@ -94,13 +104,14 @@ class Delegations:
         if not delegation.finished:
             return "running"
         if self._refused(delegation):
-            return "refused as a repeated or stopped request"
+            return f"refused: {self._refusal(delegation)}"
         if delegation.conclusion == "cancelled":
-            controls = {"pause": "paused", "cancel": "cancelled"}
+            until = (delegation.created + RERUN_WINDOW).strftime("%Y-%m-%d")
+            controls = {"pause": f"paused, can be resumed until {until}", "cancel": "cancelled"}
             return controls.get(self._last_control(delegation), "cancelled by a time limit or on GitHub")
         if delegation.conclusion != "success":
             return "failed"
-        return "goals open" if self._left_goal_open(delegation) else "every goal met"
+        return "every goal met" if self._met_goals(delegation) else "goals open"
 
     def of_request(self, request):
         """The request's delegations, oldest first, without the runs that `admit` refused."""
@@ -133,6 +144,21 @@ class Delegations:
             return 0
         return MAX_CONTINUATIONS + 1 - len(earlier)
 
+    def save_checkpoints(self, request, run_id, directory):
+        """Collect the last checkpoint that any earlier delegation of the request saved for each target."""
+        directory.mkdir(exist_ok=True)
+        for delegation in self.of_request(request):
+            saved = any(name.startswith("result-") for name in self._artifacts(delegation))
+            if delegation.id >= run_id or not saved:
+                continue
+            with tempfile.TemporaryDirectory() as results:
+                try:
+                    self.github.download(delegation.id, "result-*", results)
+                except subprocess.CalledProcessError as error:
+                    print(f"::warning::no checkpoint of run {delegation.id} is used: {error.stderr}")
+                for checkpoint in Path(results).glob("*/checkpoints/*"):
+                    shutil.copy(checkpoint, directory)
+
     def admit_wake(self, continues, run_id):
         """Raises Refused when the Shepherd run `run_id` has nothing to decide about the Worker run `continues`."""
         delegation = self._by_id(continues)
@@ -148,7 +174,7 @@ class Delegations:
             return "it has not finished"
         if not delegation.by_shepherd:
             return "a person dispatched it and decides what follows"
-        if delegation.conclusion == "success" and not self._left_goal_open(delegation):
+        if self._met_goals(delegation):
             return "it met its goals"
         if self.of_request(delegation.request)[-1:] != [delegation]:
             return "it is not the request's latest delegation"
@@ -197,18 +223,25 @@ class Delegations:
         if last == "cancel":
             raise Refused(f"run {run_id} was cancelled, which is final; start a new request")
         if action in ("pause", "cancel"):
-            if action == "pause" and delegation.finished:
-                raise Refused(f"run {run_id} has finished")
+            # A pause of a run that ended keeps Shepherd from continuing it.
+            if action == "pause" and delegation.finished and self._met_goals(delegation):
+                raise Refused(f"run {run_id} has finished and met its goals")
             if not delegation.finished:
                 self.github.send("POST", f"actions/runs/{run_id}/cancel", {})
         else:
             if (action == "resume") != (last == "pause"):
                 raise Refused(f"run {run_id} is {'paused: resume it' if last == 'pause' else 'not paused'}")
-            if not delegation.finished or delegation.conclusion == "success":
+            # A run may succeed with a goal open. Resuming it repeats no finished target and wakes Shepherd again.
+            rerun = "rerun" if delegation.conclusion == "success" else "rerun-failed-jobs"
+            if (
+                not delegation.finished
+                or self._met_goals(delegation)
+                or (action, rerun) == ("retry", "rerun")
+            ):
                 raise Refused(
                     f"run {run_id} has nothing to rerun: {delegation.conclusion or 'it is still running'}"
                 )
-            self.github.send("POST", f"actions/runs/{run_id}/rerun-failed-jobs", {})
+            self.github.send("POST", f"actions/runs/{run_id}/{rerun}", {})
         # The reaction marks the command as applied; _last_control reads it.
         self.github.send("POST", f"issues/comments/{comment['id']}/reactions", {"content": "+1"})
 
@@ -256,8 +289,17 @@ class Delegations:
         refusals = [name for name in self._artifacts(delegation) if name.startswith("refused-")]
         return delegation.finished and len(refusals) == delegation.attempt
 
-    def _left_goal_open(self, delegation):
-        return f"goals-open-{delegation.attempt}" in self._artifacts(delegation)
+    def _refusal(self, delegation):
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                self.github.download(delegation.id, f"refused-{delegation.attempt}", directory)
+                return as_code(next(Path(directory).glob("*/refused.txt")).read_text())
+            except (subprocess.CalledProcessError, StopIteration):
+                return "see the run's summary"
+
+    def _met_goals(self, delegation):
+        left_open = f"goals-open-{delegation.attempt}" in self._artifacts(delegation)
+        return delegation.conclusion == "success" and not left_open
 
     def _artifacts(self, delegation):
         if delegation.id not in self._artifact_names:
@@ -328,10 +370,13 @@ def main():
         except Refused as reason:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
                 summary.write(f"Refused: {reason}.\n")
-            # The caller decides how its run ends; actions/plan first marks it as no delegation.
+            # The caller decides how its run ends; actions/plan first marks it as no delegation, with the reason.
+            Path("refused.txt").write_text(str(reason))
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 output.write("refused=true\n")
             sys.exit(0 if arguments.by == "worker" else f"Refused: {reason}")
+        if arguments.by == "worker":
+            delegations.save_checkpoints(arguments.request, run_id, Path("checkpoints"))
         print(left)
 
 

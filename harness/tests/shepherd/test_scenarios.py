@@ -133,6 +133,31 @@ def test_a_request_is_handed_to_shepherd_with_the_person_who_asked(
     assert context["item_type"] == item_type and context["item_number"] == "42"
 
 
+PLAN = yaml.safe_load((SHEPHERD / "actions/plan/action.yml").read_text())["runs"]["steps"]
+
+
+@pytest.mark.parametrize("continues, refused", [("", False), ("10", True)])
+def test_planning_keeps_the_inputs_and_marks_a_refused_request(tmp_path, continues, refused):
+    environment = {
+        "INPUTS": json.dumps({"targets": "[]"}),
+        "GITHUB_WORKFLOW": "example",
+        "GITHUB_REPOSITORY": "o/r",
+        "GITHUB_RUN_ID": "20",
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "PYTHONPATH": str(SHEPHERD / "scripts"),
+        "ISSUE": "",
+        "REQUEST": "comment-7",
+        "CONTINUES": continues,
+    }
+    script = "\n".join(step["run"] for step in PLAN[:2])
+    code, _ = bash(script, tmp_path, {"api": '[{"workflow_runs": []}]'}, **environment)
+    assert code == 0
+    assert json.loads((tmp_path / "plan.json").read_text()) == {"targets": "[]", "workflow": "example"}
+    assert (tmp_path / "refused.txt").exists() == refused
+    assert ((tmp_path / "output").exists() and "refused=true" in (tmp_path / "output").read_text()) == refused
+
+
 GUARD = FRONTMATTER["safe-outputs"]["steps"][0]["run"]
 TRUSTED = {
     "TRUSTED_ISSUE": "42",

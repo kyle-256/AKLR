@@ -31,6 +31,7 @@ class GitHub:
                 "status": "completed" if conclusion else "in_progress",
                 "conclusion": conclusion,
                 "actor": {"type": "Bot"},
+                "created_at": "2026-12-01T00:00:00Z",
                 "run_started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
         )

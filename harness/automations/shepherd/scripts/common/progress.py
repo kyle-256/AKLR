@@ -10,7 +10,7 @@ and continue where an earlier attempt or the run this one continues left a targe
 
 The lines go to the file named by SHEPHERD_PROGRESS. publish.cjs watches it, saves each change and has the dashboard
 redrawn, so a script needs no credentials. Checkpoints are also kept with the results, in SHEPHERD_CHECKPOINTS, which
-actions/run saves and restores. Without the variables, as in a local run, reporting does nothing. Results are
+actions/run saves; those of earlier runs of the request are in SHEPHERD_EARLIER_CHECKPOINTS. Without the variables, as in a local run, reporting does nothing. Results are
 kept by Scenario.record.
 """
 
@@ -42,8 +42,11 @@ class ProgressReporter:
 
     def last_checkpoint(self, target_id):
         """What the target was last said to be resumable from, or None. The script checks that it can still be used."""
-        saved = Path(os.environ.get("SHEPHERD_CHECKPOINTS", ""), target_id)
-        return saved.read_text() if saved.is_file() else None
+        for variable in ("SHEPHERD_CHECKPOINTS", "SHEPHERD_EARLIER_CHECKPOINTS"):
+            directory = os.environ.get(variable)
+            if directory and Path(directory, target_id).is_file():
+                return Path(directory, target_id).read_text()
+        return None
 
     def _append(self, event):
         path = os.environ.get("SHEPHERD_PROGRESS")

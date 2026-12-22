@@ -12,16 +12,25 @@ async function run(t, command, {client, gap = 0, minutes = 1, issue = '42', disp
   t.after(() => fs.rmSync(directory, {recursive: true}));
   const events = [];
   const messages = [];
-  const store = {uploadArtifact: async (name, [file]) => { events.push([name, fs.readFileSync(file, 'utf8')]); }};
+  const working = process.cwd();
+  process.chdir(directory);
+  const store = {
+    deleteArtifact: async name => { throw Object.assign(new Error(name), {name: 'ArtifactNotFoundError'}); },
+    uploadArtifact: async (name, files) => { events.push([name, files.map(file => fs.readFileSync(file, 'utf8')).join()]); },
+  };
   const createWorkflowDispatch = async request => {
     events.push(['notify', request.workflow_id, request.ref, request.inputs.issue]);
     await dispatch();
   };
-  await new ProgressPublisher({
-    github: {rest: {actions: {createWorkflowDispatch}}},
-    context: {runAttempt: 2, repo: {owner: 'o', repo: 'r'}},
-    core: {warning: m => messages.push(['warning', m]), setFailed: m => messages.push(['failed', m])},
-  }, {group: '0', issue, directory, client: client === undefined ? store : client, gap, minutes}).run(command);
+  try {
+    await new ProgressPublisher({
+      github: {rest: {actions: {createWorkflowDispatch}}},
+      context: {runAttempt: 2, repo: {owner: 'o', repo: 'r'}},
+      core: {warning: m => messages.push(['warning', m]), setFailed: m => messages.push(['failed', m])},
+    }, {group: '0', issue, directory, client: client === undefined ? store : client, gap, minutes}).run(command);
+  } finally {
+    process.chdir(working);
+  }
   return {events, messages};
 }
 
@@ -86,4 +95,10 @@ test('a script that exceeds its time fails the step, and its children end', asyn
   assert.deepEqual(messages, [['failed', "The Worker's script exceeded 0.01 minutes"]]);
   await new Promise(resolve => setTimeout(resolve, 2000));
   assert.ok(!fs.existsSync(marker));
+});
+
+test('results and checkpoints are saved while the script runs, before they are announced', async t => {
+  const {events} = await run(t, `python3 "${REPORTER}" checkpoint gemm-a round-7; sleep 0.5; kill -9 $$`);
+  assert.deepEqual(events.map(([name]) => name), ['result-0', 'progress-2-0-1', 'notify']);
+  assert.equal(events[0][1], 'round-7');
 });
