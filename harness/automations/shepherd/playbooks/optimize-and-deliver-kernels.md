@@ -30,8 +30,8 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
   a kernel share the name.
 - `starting_kernel`: the kernel to start from, a `kernel.py` or a directory with one, as a path in this repository. It
   must pass AKLR on every Point of the schema. A plain GEMM, with no inputs but `a`, `b` and `bias`, needs none. Every
-  other schema does: when the request names none, ask for it, and propose the nearest ones that
-  `python harness/scripts/kernel_book/advise.py <the schema's json>` lists. `backend` must be its language. A HIP kernel
+  other schema does: when the request names none, ask for it, and propose the nearest kernels under
+  `harness/scripts/kernel_book/sources/` or already delivered for the op. `backend` must be its language. A HIP kernel
   cannot be one.
 - `backend`: `flydsl` (default), `triton`, `gluon` or `tlx`.
 - `ranks`: an integer from 1 to 8, the GPUs the schema's kernel runs on. Default 1. A node has 8.
