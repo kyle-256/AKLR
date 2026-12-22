@@ -1,5 +1,4 @@
 name: kernel-campaign
-# "<name> #<issue> (<request>)" is every Worker workflow's title: delegations.cjs reads the request from it.
 run-name: "Kernel campaign #${{ inputs.issue || '0' }} (${{ inputs.request || format('run-{0}', github.run_id) }})"
 
 on:
@@ -17,13 +16,20 @@ on:
         type: string
         default: 'false'
       request:
-        description: The request this campaign serves, comment-<id> or run-<id> (empty for a request of its own)
+        description: Where the request is written, comment-<id> or run-<id> (Shepherd fills it in)
+        type: string
+      reason:
+        description: Why this run was delegated, kept in the report
         type: string
       continues:
-        description: The latest Worker run of the same request, which this one continues (empty for the first)
+        description: The run of the same request this one continues (empty for the first)
         type: string
+      round:
+        description: How many runs of the request came before (Shepherd fills it in)
+        type: string
+        default: '0'
       aw_context:
-        description: The calling run, filled in by gh-aw when the Orchestrator dispatches
+        description: The calling run, filled in by gh-aw when Shepherd dispatches
         type: string
 
 permissions: {}
@@ -36,11 +42,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read
       contents: read
-      issues: read
     outputs:
-      request: ${{ steps.plan.outputs.request }}
       matrix: ${{ steps.plan.outputs.matrix }}
       image: ${{ steps.plan.outputs.image }}
     steps:
@@ -49,17 +52,18 @@ jobs:
           persist-credentials: false
       - id: plan
         env:
-          ISSUE: ${{ inputs.issue }}
-          TARGETS: ${{ inputs.targets }}
-          DELIVER: ${{ inputs.deliver }}
-          REQUEST: ${{ inputs.request || format('run-{0}', github.run_id) }}
-          CONTINUES: ${{ inputs.continues }}
-          AW_CONTEXT: ${{ inputs.aw_context }}
+          INPUTS: ${{ toJSON(inputs) }}
         run: |
           python3 "$SCRIPTS/kernel_scenario.py" plan
           image=$(jq -er '.aiter_image | select(test("^[a-zA-Z0-9./_:-]+@sha256:[0-9a-f]{64}$"))' stack.json)
           echo "image=$image" >> "$GITHUB_OUTPUT"
-      - uses: ./harness/automations/shepherd/actions/preflight
+      # The plan is saved before any GPU is taken.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: plan
+          path: plan.json
+          if-no-files-found: error
+          overwrite: true
 
   worker:
     needs: plan
@@ -67,75 +71,32 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: aklr-gpu-mi355x
-    env:
-      GROUP_TARGETS: ${{ toJSON(matrix.targets) }}
-      REQUEST: ${{ needs.plan.outputs.request }}
     container:
       image: ${{ needs.plan.outputs.image }}
     timeout-minutes: 60
+    env:
+      GROUP_TARGETS: ${{ toJSON(matrix.targets) }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - if: github.run_attempt != '1'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          # download-artifact v8 flattens a single match. Include the saved plan so every
-          # result retains its source attempt and group in the enclosing directory.
-          pattern: '{plan-${{ github.run_id }}-*,result-${{ github.run_id }}-*-${{ matrix.group }}}'
-          path: artifacts
       - name: Run the test Worker on disjoint devices
         uses: ./harness/automations/shepherd/actions/run
         with:
           run: python3 "$SCRIPTS/kernel_worker.py" run
           group: ${{ matrix.group }}
-          targets: ${{ toJSON(matrix.targets) }}
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: result-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
-          path: results/*.json
-          if-no-files-found: warn
 
-  report:
-    needs: [plan, worker]
-    # A paused or cancelled run reports too: what finished before it stopped is kept.
-    if: always() && needs.plan.result == 'success'
+  # Draws the targets' progress on the thread while the workers run, without a model.
+  dashboard:
+    needs: plan
+    if: inputs.issue != ''
+    continue-on-error: true
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 90
     permissions:
-      contents: read
-    outputs:
-      issue: ${{ steps.summary.outputs.issue }}
-      deliver: ${{ steps.summary.outputs.deliver }}
-      artifact: ${{ steps.summary.outputs.artifact }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: '{plan,result}-${{ github.run_id }}-*'
-          path: artifacts
-      - id: summary
-        run: python3 "$SCRIPTS/kernel_scenario.py" report --artifacts artifacts --report report.md
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: ${{ steps.summary.outputs.artifact }}
-          path: report.md
-          if-no-files-found: error
-      - if: steps.summary.outputs.complete != 'true'
-        run: exit 1
-
-  # Artifacts expire and the dashboard shows a week; the thread keeps each run's conclusion.
-  record:
-    needs: report
-    if: always() && needs.report.outputs.issue != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
+      actions: read
       contents: read
       issues: write
       pull-requests: write
@@ -143,14 +104,55 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: ./harness/automations/shepherd/actions/record
-        with:
-          artifact: ${{ needs.report.outputs.artifact }}
-          issue: ${{ needs.report.outputs.issue }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ inputs.issue }}
+          PYTHONPATH: harness/automations/shepherd/scripts
+        run: python3 -m common.dashboard --issue "$ISSUE"
 
+  finish:
+    needs: [plan, worker, dashboard]
+    # A paused or cancelled run reports too: what finished before it stopped is kept.
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      achieved: ${{ steps.finish.outputs.achieved }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: finish
+        uses: ./harness/automations/shepherd/actions/finish
+        with:
+          scenario: harness/automations/shepherd/scripts/kernel/kernel_scenario.py
+
+  # Not for a paused or cancelled run: a person stopped it. Only a job's condition can tell.
+  wake:
+    needs: finish
+    if: "!cancelled() && needs.finish.outputs.achieved == 'false'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./harness/automations/shepherd/actions/wake
+
+  # Only a person may authorize delivery.
   deliver:
-    needs: [report, worker]
-    if: needs.report.outputs.deliver == 'true' && inputs.deliver == 'true'
+    needs: finish
+    if: needs.finish.outputs.achieved == 'true' && inputs.deliver == 'true' && !endsWith(github.actor, '[bot]')
     concurrency: kernel-report-${{ github.run_id }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -162,7 +164,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: ${{ needs.report.outputs.artifact }}
+          name: report
           path: evidence
       - id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510

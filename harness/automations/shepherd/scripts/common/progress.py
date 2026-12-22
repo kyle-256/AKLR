@@ -1,7 +1,7 @@
 """Progress of a running Worker, one JSON line per event.
 
-The lines go to the file named by SHEPHERD_PROGRESS, which actions/run sets and turns into snapshots. Without it, as
-in a local run, reporting does nothing. The file only feeds the dashboard: results are kept by ResultRecorder.
+The lines go to the file named by SHEPHERD_PROGRESS, which actions/run publishes for dashboard.py. Without it, as in a
+local run, reporting does nothing. Results are kept by Scenario.record.
 """
 
 import json
@@ -17,8 +17,8 @@ class ProgressReporter:
         self._append({"target": target_id, "stage": name})
 
     def report(self, target_id, status):
-        """The target ended with this status. ResultRecorder calls it."""
-        self._append({"target": target_id, "status": status})
+        """The target ended with this status. Scenario.record calls it."""
+        self._append({"target": target_id, "stage": status})
 
     def checkpoint(self, target_id, reference):
         """The target can be resumed from this artifact, branch or commit."""
@@ -28,7 +28,7 @@ class ProgressReporter:
         path = os.environ.get("SHEPHERD_PROGRESS")
         if not path:
             return
-        event["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        event["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         # One short write in append mode, so that lines of concurrent processes do not mix.
         with open(path, "a") as log:
             log.write(json.dumps(event) + "\n")

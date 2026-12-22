@@ -1,0 +1,46 @@
+name: Shepherd finish
+description: >-
+  End a Worker run: report every target from the saved plan and results and keep the conclusion on the thread. Needs a
+  checkout, actions read, issues write and pull-requests write.
+inputs:
+  scenario:
+    description: The scenario's script, whose report command writes report.md
+    required: true
+outputs:
+  achieved:
+    description: Whether every target reached its goal
+    value: ${{ steps.report.outputs.achieved }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: plan
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: result-*
+        path: results
+        merge-multiple: true
+    - id: report
+      shell: bash
+      env:
+        SCENARIO: ${{ inputs.scenario }}
+      run: |
+        python3 "$SCENARIO" report
+        cat report.md >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: report
+        path: report.md
+        overwrite: true
+    # Artifacts expire; the thread keeps the conclusion of every attempt.
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ACHIEVED: ${{ steps.report.outputs.achieved }}
+        PYTHONPATH: harness/automations/shepherd/scripts
+      run: |
+        issue=$(jq -r '.issue // ""' plan.json)
+        [[ -n $issue ]] || exit 0
+        gh issue comment "$issue" --body-file report.md
+        python3 -m common.dashboard --issue "$issue" --status "$([[ $ACHIEVED == true ]] && echo 'every goal met' || echo 'goals open')"

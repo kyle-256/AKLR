@@ -1,4 +1,4 @@
-"""The shared Worker code, driven by a scenario that only declares a target field and a report column."""
+"""The shared code, driven by a scenario that only declares a target field and a report column."""
 
 import importlib
 import json
@@ -9,21 +9,19 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
-worker = importlib.import_module("common.worker")
-Outcome = worker.Outcome
-
-HEAD = "a" * 40
+contract = importlib.import_module("common.contract")
+scenario = importlib.import_module("common.scenario")
+Outcome = contract.Outcome
 
 
 @dataclass(frozen=True, kw_only=True)
-class ExampleTarget(worker.Target):
+class ExampleTarget(contract.Target):
     model: str
 
 
-class ExampleScenario(worker.Scenario):
-    name = "example"
+class ExampleScenario(scenario.Scenario):
+    title = "Example report"
     workflow = "example-worker"
-    report_title = "Example report"
     target_type = ExampleTarget
 
     def columns(self, target, result):
@@ -33,106 +31,108 @@ class ExampleScenario(worker.Scenario):
 @pytest.fixture
 def job(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    environment = {
-        "TARGETS": '[{"id": "one", "model": "m"}, {"id": "two", "model": "m"}]',
-        "REQUEST": "comment-77",
-        "AW_CONTEXT": "",
-        "CONTINUES": "",
-        "ISSUE": "7",
-        "DELIVER": "false",
-        "GITHUB_SHA": HEAD,
-        "GITHUB_RUN_ID": "456",
-        "GITHUB_RUN_ATTEMPT": "1",
-        "GITHUB_OUTPUT": str(tmp_path / "output"),
-        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
-    }
-    for name, value in environment.items():
-        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setenv("GITHUB_RUN_ID", "456")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.setenv("SHEPHERD_PROGRESS", str(tmp_path / "events.jsonl"))
     return tmp_path
+
+
+def dispatch(monkeypatch, targets, **inputs):
+    monkeypatch.setenv("INPUTS", json.dumps({"issue": "7", "targets": json.dumps(targets), **inputs}))
+    ExampleScenario().main(["plan"])
 
 
 def outputs(job):
     text = (job / "output").read_text()
     (job / "output").unlink()
-    return dict(line.split("=", 1) for line in text.splitlines())
+    return {name: json.loads(value) for name, value in (line.split("=", 1) for line in text.splitlines())}
 
 
-def upload(job, name, source):
-    (job / "artifacts").mkdir(exist_ok=True)
-    (job / source).rename(job / "artifacts" / name)
+def report(job):
+    ExampleScenario().main(["report"])
+    return outputs(job)["achieved"], (job / "report.md").read_text()
 
 
 def test_a_scenario_plans_runs_resumes_and_reports(job, monkeypatch):
-    scenario = ExampleScenario()
-    assert scenario.main(["plan"]) == 0
-    planned = outputs(job)
-    assert planned["request"] == "comment-77"
-    jobs = json.loads(planned["matrix"])["include"]
-    assert [(job["group"], [target["id"] for target in job["targets"]]) for job in jobs] == [
+    dispatch(monkeypatch, [{"id": "one", "model": "m"}, {"id": "two", "model": "m"}], reason="two\nlines")
+    jobs = outputs(job)["matrix"]["include"]
+    assert [(entry["group"], [target["id"] for target in entry["targets"]]) for entry in jobs] == [
         (0, ["one"]),
         (1, ["two"]),
     ]
-    (job / "plan").mkdir()
-    (job / "plan.json").rename(job / "plan/plan.json")
-    upload(job, "plan-456-1", "plan")
-    [one], [two] = (scenario.planned_targets(entry["targets"]) for entry in jobs)
+    assert json.loads((job / "plan.json").read_text())["issue"] == "7"
+    worker = ExampleScenario()
+    targets = []
+    for entry in jobs:
+        monkeypatch.setenv("GROUP_TARGETS", json.dumps(entry["targets"]))
+        targets += worker.job_targets()
+    one, two = targets
 
-    first = worker.ResultRecorder.from_environment()
-    first.record(one, Outcome.SUCCESS, goal_met=False, details={"throughput": 1500})
-    upload(job, "result-456-1-0", "results")
-    first.record(two, Outcome.INTERRUPTED)
-    upload(job, "result-456-1-1", "results")
+    worker.record(one, Outcome.SUCCESS, goal_met=True, details={"throughput": 1500})
+    worker.record(two, Outcome.INTERRUPTED)
+    assert [worker.finished(target) for target in targets] == [True, False]
+    achieved, text = report(job)
+    assert not achieved
+    assert "- Why: two lines\n" in text
+    assert "| Target | Status | Throughput |\n| --- | --- | --- |\n| one | success | 1500 |\n" in text
+    assert "| two | interrupted | - |\n" in text
+    assert 'gh workflow run example-worker.yml -f issue=7 -f targets=\'[{"id":"one","model":"m"}' in text
 
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
-    second = worker.ResultRecorder.from_environment()
-    assert [second.finished_before(target) for target in (one, two)] == [True, False]
-    second.record(two, Outcome.SUCCESS, goal_met=True)
-    upload(job, "result-456-2-1", "results")
+    worker.record(two, Outcome.SUCCESS, goal_met=False)
+    achieved, text = report(job)
+    assert (achieved, "| two | unmet | - |\n" in text) == (False, True)
+    worker.record(two, Outcome.SUCCESS, goal_met=True)
+    assert report(job)[0]
 
-    assert scenario.main(["report"]) == 0
-    assert outputs(job) == {
-        "issue": "7",
-        "deliver": "false",
-        "complete": "true",
-        "status": "unmet",
-        "artifact": "report-456-2-unmet",
-    }
-    report = (job / "report.md").read_text()
-    assert "| Target | Status | Attempt | Group | Throughput | Next step |\n" in report
-    assert "| one | unmet | 1 | 0 | 1500 | finished without meeting its goal, needs a decision |\n" in report
-    assert "| two | success | 2 | 1 | - | done |\n" in report
-    assert "gh workflow run example-worker.yml -f issue=7" in report
+    events = [json.loads(line) for line in (job / "events.jsonl").read_text().splitlines()]
+    assert [(event["target"], event["stage"]) for event in events][:3] == [
+        ("one", "success"),
+        ("two", "interrupted"),
+        ("two", "unmet"),
+    ]
+
+
+def test_a_result_saved_for_another_plan_does_not_count(job, monkeypatch):
+    dispatch(monkeypatch, [{"id": "one", "model": "new"}])
+    ExampleScenario().record(ExampleTarget(id="one", model="old"), Outcome.SUCCESS, goal_met=True)
+    assert not ExampleScenario().finished(ExampleTarget(id="one", model="new"))
+    outputs(job)
+    achieved, text = report(job)
+    assert (achieved, "| one | missing | - |\n" in text) == (False, True)
 
 
 @pytest.mark.parametrize(
-    "target, error",
+    "targets, error",
     [
-        ({"id": "one"}, "must state"),
-        ({"id": "one", "model": "m", "group": 0}, "may only state"),
-        ({"id": "one", "model": "m", "other": 1}, "may only state"),
+        ([], "1 to 64"),
+        ({"id": "one"}, "1 to 64"),
+        ([{"id": f"t{index}", "model": "m"} for index in range(65)], "1 to 64"),
+        (["one"], "must state"),
+        ([{"id": "one"}], "must state"),
+        ([{"id": "one", "model": "m", "group": 0}], "must state"),
+        ([{"id": "../one", "model": "m"}], "slug"),
+        ([{"id": "one", "model": "m"}] * 2, "unique"),
     ],
 )
-def test_a_request_states_exactly_the_fields_the_scenario_declares(target, error):
-    with pytest.raises(worker.ContractError, match=error):
-        ExampleScenario().requested_targets([target])
+def test_a_plan_outside_the_contract_stops_before_any_resource(job, monkeypatch, targets, error):
+    with pytest.raises(SystemExit, match=error):
+        dispatch(monkeypatch, targets)
+    assert not (job / "plan.json").exists()
 
 
 @pytest.mark.parametrize(
     "outcome, goal_met", [(Outcome.SUCCESS, None), (Outcome.SUCCESS, "yes"), (Outcome.FAILURE, False)]
 )
 def test_exactly_a_success_says_whether_it_met_its_goal(job, outcome, goal_met):
-    recorder = worker.ResultRecorder.from_environment()
-    with pytest.raises(worker.ContractError, match="goal_met"):
-        recorder.record(ExampleTarget(id="one", model="m"), outcome, goal_met)
+    with pytest.raises(contract.ContractError, match="goal_met"):
+        ExampleScenario().record(ExampleTarget(id="one", model="m"), outcome, goal_met)
     assert not (job / "results").exists()
 
 
-def test_a_result_survives_json_and_nothing_else_is_accepted(job):
-    target = ExampleTarget(id="one", model="m")
-    recorder = worker.ResultRecorder.from_environment()
-    result = recorder.record(target, Outcome.SUCCESS, goal_met=True, details={"throughput": 1})
-    data = json.loads((job / "results/one.json").read_text())
-    assert worker.Result.from_json(data, ExampleTarget) == result
-    for change in ({"details": "fast"}, {"outcome": "passed"}, {"note": "trust me"}):
-        with pytest.raises(worker.ContractError):
-            worker.Result.from_json({**data, **change}, ExampleTarget)
+def test_reporting_progress_outside_a_worker_job_does_nothing(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SHEPHERD_PROGRESS", raising=False)
+    importlib.import_module("common.progress").ProgressReporter().stage("one", "benchmarking")
+    assert list(tmp_path.iterdir()) == []

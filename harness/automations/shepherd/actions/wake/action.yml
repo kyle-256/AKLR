@@ -1,0 +1,27 @@
+name: Shepherd wake
+description: >-
+  Dispatch Shepherd for a Worker run that it delegated and that left a goal open. gh-aw's workflow_run trigger cannot
+  see whether a successful run met its goals and carries no request. Needs a checkout, actions write and issues read.
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: plan
+    # aw_context is gh-aw's own record of the caller. It is empty when a person dispatched the run, who then decides.
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        max_rounds=3
+        [[ -n $(jq -r '.aw_context // ""' plan.json) ]] || exit 0
+        issue=$(jq -r '.issue // ""' plan.json)
+        [[ -z $issue || $(gh issue view "$issue" --json state --jq .state) == OPEN ]] || exit 0
+        round=$(jq -r '.round | tonumber? // 0' plan.json)
+        if ((round >= max_rounds)); then
+          echo "Shepherd already continued this request $max_rounds times: a person decides." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        jq --arg run "$GITHUB_RUN_ID" --arg round "$((round + 1))" \
+          '{issue, request, aw_context, resume_run: $run, round: $round}' plan.json |
+          gh workflow run shepherd.lock.yml --ref main --json

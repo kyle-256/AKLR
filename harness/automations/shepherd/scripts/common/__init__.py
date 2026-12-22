@@ -1,1 +1,1 @@
-"""Capabilities every AKLR automation shares. README.md lists them and which scenario uses which."""
+"""What gh-aw and Actions do not know about AKLR's automations. README.md says what is here and why."""

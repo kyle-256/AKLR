@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from common.worker import ContractError, Outcome, Scenario, Target, planned
+from common.contract import Outcome, Target, planned, require
+from common.scenario import Scenario
 
 NODE_DEVICES = 8
 TEST_OUTCOMES = (*(outcome.value for outcome in Outcome), "unmet")
@@ -23,17 +24,19 @@ class KernelTarget(Target):
 
     def check(self):
         super().check()
-        if type(self.ranks) is not int or not 1 <= self.ranks <= NODE_DEVICES:
-            raise ContractError(
-                f"target {self.id} ranks must be an integer from 1 to {NODE_DEVICES}: {self.ranks!r}"
-            )
-        if self.outcome not in TEST_OUTCOMES:
-            raise ContractError(f"target {self.id} outcome must be one of {TEST_OUTCOMES}: {self.outcome!r}")
+        require(
+            type(self.ranks) is int and 1 <= self.ranks <= NODE_DEVICES,
+            f"target {self.id} ranks must be an integer from 1 to {NODE_DEVICES}: {self.ranks!r}",
+        )
+        require(
+            self.outcome in TEST_OUTCOMES,
+            f"target {self.id} outcome must be one of {TEST_OUTCOMES}: {self.outcome!r}",
+        )
 
 
 class KernelScenario(Scenario):
-    name = "kernel"
-    report_title = "Kernel campaign report (simulation)"
+    title = "Kernel campaign report (simulation)"
+    workflow = "kernel-campaign"
     notice = (
         "Simulation only: a test worker stood in for each kernel job on a real GPU runner. "
         "No kernel was validated."
@@ -53,27 +56,9 @@ class KernelScenario(Scenario):
             used_devices += target.ranks
         return arranged
 
-    def check(self, targets):
-        super().check(targets)
-        used_devices = set()
-        for target in targets:
-            devices = target.devices
-            if (
-                not isinstance(devices, list)
-                or len(devices) != target.ranks
-                or any(type(device) is not int or not 0 <= device < NODE_DEVICES for device in devices)
-            ):
-                raise ContractError(
-                    f"target {target.id} devices must be {target.ranks} node device indexes: {devices!r}"
-                )
-            for device in devices:
-                if (target.group, device) in used_devices:
-                    raise ContractError(f"targets of a group must not share devices: {devices}")
-                used_devices.add((target.group, device))
-
     def columns(self, target, result):
         return {"Ranks": target.ranks, "Devices": ",".join(map(str, target.devices))}
 
 
 if __name__ == "__main__":
-    sys.exit(KernelScenario().main())
+    KernelScenario().main()

@@ -1,11 +1,11 @@
-"""Reading GitHub from Python, through the `gh` command every runner has."""
+"""GitHub from Python, through the `gh` command every hosted runner has."""
 
 import json
 import subprocess
 
 
 class GitHubApi:
-    """Reads one repository. Paths are relative to it, like `commits/main`."""
+    """One repository. Paths are relative to it, like `commits/main`."""
 
     def __init__(self, repository):
         self.repository = repository
@@ -18,7 +18,11 @@ class GitHubApi:
         pages = self._call("--paginate", "--slurp", path)
         return [item for page in pages for item in (page[key] if key else page)]
 
-    def _call(self, *arguments):
+    def send(self, method, path, body):
+        return self._call("--method", method, "--input", "-", path, body=body)
+
+    def _call(self, *arguments, body=None):
         *options, path = arguments
         command = ["gh", "api", *options, f"repos/{self.repository}/{path}"]
-        return json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout)
+        done = subprocess.run(command, input=json.dumps(body), capture_output=True, text=True, check=True)
+        return json.loads(done.stdout)

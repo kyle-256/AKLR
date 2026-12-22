@@ -6,11 +6,13 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from common.worker import Outcome, ProgressReporter, ResultRecorder, read_json_variable
+from common.contract import Outcome
+from common.progress import ProgressReporter
 from kernel.kernel_scenario import NODE_DEVICES, KernelScenario, KernelTarget
 
 INTERRUPTED_EXIT = 75
@@ -39,19 +41,18 @@ def check_device_variables():
 
 
 def run():
-    targets = KernelScenario().planned_targets(read_json_variable("GROUP_TARGETS"))
+    scenario = KernelScenario()
     check_device_variables()
-    recorder = ResultRecorder.from_environment()
     pending = []
-    for target in targets:
-        if recorder.finished_before(target):
-            print(f"{target.id}: finished in an earlier attempt, whose artifact keeps its result", flush=True)
+    for target in scenario.job_targets():
+        if scenario.finished(target):
+            print(f"{target.id}: finished in an earlier attempt", flush=True)
         else:
             pending.append(target)
 
     processes = [
         subprocess.Popen(
-            [*TARGET_COMMAND, json.dumps(target.to_json())],
+            [*TARGET_COMMAND, json.dumps(asdict(target))],
             env=dict(os.environ, HIP_VISIBLE_DEVICES=",".join(map(str, target.devices))),
         )
         for target in pending
@@ -63,7 +64,7 @@ def run():
         for ended in as_completed(waiting):
             target = waiting[ended]
             outcome, goal_met = EXIT_RESULTS.get(ended.result(), (Outcome.FAILURE, None))
-            recorder.record(target, outcome, goal_met)
+            scenario.record(target, outcome, goal_met)
             print(f"{target.id}: {outcome.value}", flush=True)
             outcomes.append(outcome)
     return 0 if all(outcome.finished for outcome in outcomes) else 1
@@ -97,7 +98,7 @@ def worker_exit_code(outcome, attempt):
 
 
 def run_target(raw_target):
-    target = KernelTarget.from_json(json.loads(raw_target))
+    target = KernelTarget(**json.loads(raw_target))
     progress = ProgressReporter()
     progress.stage(target.id, "preparing the GPUs")
     try:

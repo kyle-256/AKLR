@@ -41,18 +41,13 @@ call `noop` with the same explanation.
 
 ## Dispatch
 
-Use `ledger_append` once on `shepherd-decisions` with operation `append`. Record the request,
-the planning run ID, the issue if present, and the reason for the decision to delegate or ask for clarification.
-Keep this history separate from the authoritative plan in the agent output artifact. Only a
-successful `push_ledger_changes` confirms that the decision has been recorded across runs.
-
 When the plan is complete, call `kernel_campaign` once, with no `ref` and with exactly these string
 inputs: `request` is the supplied request, unchanged, `issue` is the supplied issue number or an empty string,
-`continues` is the Worker run to resume or an empty string, `targets` is the plan as
+`continues` is the Worker run to resume or an empty string, `round` is the supplied round,
+`reason` is one sentence on why you delegate this plan, `targets` is the plan as
 compact JSON, `deliver` is `"false"`. Only a maintainer dispatching `kernel-campaign` directly may
 authorize delivery. Post no comment after a dispatch: the campaign reports its own progress and
-records its conclusion on the issue. A request has one campaign at a time: a second
-dispatch is refused unless it continues the latest one after it ended.
+records its conclusion on the issue. A request has one campaign at a time.
 
 ## Recovery and delivery
 
