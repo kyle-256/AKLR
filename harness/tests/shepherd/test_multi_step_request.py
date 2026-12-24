@@ -267,6 +267,20 @@ def test_a_paused_request_starts_no_next_step(github):
 
 
 def test_a_next_step_that_was_refused_is_not_started_again(github):
+    failed = github.delegate("round")
+    for _ in range(3):
+        github.end(failed, "failure")
+        github.wake()
+        last, failed = failed, github.dispatch("round", continues=failed)
+        github.plan(failed)
+    a = github.delegate("a", continues=last, then=NEXT)
+    github.end(a)
+    # Shepherd asked a person after the third failure in a row of the step.
+    assert github.wake() == [] and not github.plan(next_step(github))
+    assert github.wake() == [] and github.running() == []
+
+
+def test_a_target_that_failed_too_often_does_not_hold_up_the_next_step(github):
     a, b = github.delegate("a", then=NEXT), github.delegate("b", then=NEXT)
     github.end(a)
     for _ in range(3):
@@ -274,9 +288,7 @@ def test_a_next_step_that_was_refused_is_not_started_again(github):
         github.wake()
         b = github.dispatch("b", continues=b, then=NEXT)
         github.plan(b)
-    # Shepherd asked a person after the third failure in a row.
-    assert github.wake() == [] and not github.plan(next_step(github))
-    assert github.wake() == [] and github.running() == []
+    assert github.wake() == [] and github.plan(next_step(github))
 
 
 def test_the_next_step_waits_for_a_paused_run(github):
@@ -366,7 +378,7 @@ def left(github, continues):
     return Delegation(github).admit(REQUEST, 42, str(continues), 999)
 
 
-def test_only_failures_in_a_row_stop_a_request_of_several_steps(github):
+def test_only_failures_in_a_row_stop_a_target_of_a_request(github):
     run = github.delegate("round-0")
     for round in range(1, 6):
         previous = run
@@ -375,22 +387,16 @@ def test_only_failures_in_a_row_stop_a_request_of_several_steps(github):
         assert github.wake() == [run] and left(github, run) == 3
         run = github.delegate(f"round-{round}", continues=run)
 
-    early, late = (github.delegate(id, continues=previous) for id in ("early", "late"))
-    github.end(late, "failure")
-    github.end(run, "failure")
-    github.wake()
-    assert left(github, run) == 1
-    # What counts is the order in which the runs ended.
-    github.end(early)
-    github.wake()
-    assert left(github, early) == 3
-
+    failed = github.delegate("a", continues=previous)
     for expected in (2, 1, 0):
-        failed = github.delegate(f"failing-{expected}", continues=early)
         github.end(failed, "failure")
         # Shepherd is woken for the last one too, to ask a person.
         assert github.wake() == [failed] and left(github, failed) == expected
-    assert "only a person" in refusal(github, "more", continues=early)
+        if expected:
+            failed = github.delegate("a", continues=failed)
+    assert "only a person" in refusal(github, "a", continues=failed)
+    # The others go on.
+    github.delegate("b", continues=failed)
 
 
 def test_shepherd_reads_every_worker_of_the_request(github, tmp_path):

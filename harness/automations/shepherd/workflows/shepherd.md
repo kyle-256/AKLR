@@ -218,8 +218,8 @@ When a Worker run to resume is named, that run ended with a goal still open, or 
 data, `/tmp/gh-aw/agent/evidence/`. `runs.md` says how every Worker run of the request stands, also those still running
 or refused. The directory named by a run's id holds its saved `plan.json`, its `report.md` and in `results/` the result of
 each target. Keep the scenario of the request: a plan's `workflow` is its Worker. `/tmp/gh-aw/agent/continuations_left`
-says how often the request may still be continued or, for a request of several steps, how many more runs in a row may
-fail. It is 0 as well when the run was cancelled without a command, by a time limit or on GitHub's page.
+says how often the request may still be continued or, for a request of several steps, how many more runs in a row of
+the targets of the run to resume may fail. The other targets go on when these have none left. It is 0 as well when the run was cancelled without a command, by a time limit or on GitHub's page.
 
 Several runs may have ended since you last decided, and each of them wakes you once. Decide on all of them now. When an
 earlier decision already covers the run, dispatch nothing and say so with `noop`.

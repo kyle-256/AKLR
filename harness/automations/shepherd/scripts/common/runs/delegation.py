@@ -17,7 +17,7 @@ from common.runs.command import last_applied_action, last_request_action
 from common.runs.worker_run import Refused, WorkerRuns, recent_runs
 
 SHEPHERD_WORKFLOW = "shepherd.lock.yml"
-# Of a request of several steps, the failures in a row.
+# Of a request of several steps, the failures in a row of one target: runs at once fail for reasons of their own.
 MAX_CONTINUATIONS = 3
 WAKE_PERIOD = timedelta(days=7)
 
@@ -49,7 +49,9 @@ class Delegation:
         others = [run for run in request.runs if run.id != run_id]
         if is_step or request.has_steps:
             continued = self._check_step(request_id, others, continues, targets)
-            left = MAX_CONTINUATIONS - request.failures_in_a_row
+            if targets is None:
+                targets = continued.target_ids if continued else set()
+            left = MAX_CONTINUATIONS - request.failures_in_a_row(targets)
         else:
             earlier = [run for run in others if run.id < run_id]
             continued = self._check_only_run(request_id, earlier, continues)

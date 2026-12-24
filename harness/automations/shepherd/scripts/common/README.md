@@ -39,8 +39,8 @@ Worker opts in to being one step of a larger request, which Shepherd continues a
 A step may name the one that follows it in the input `then`, `{"workflow": ..., "targets": [...]}`. When its goals are met
 and no other run of the request is working or waiting for Shepherd, `delegation.py` starts that step without Shepherd.
 
-Steps with different targets run at once. Only 3 failed runs in a row stop the request, to ask a person. A goal left open
-is no failure. `/shepherd pause|resume|cancel <request>`, with the request as the dashboard shows it, acts on all its runs.
+Steps with different targets run at once. Only 3 failed runs in a row of one target stop that target, to ask a person. The others go
+on. A goal left open is no failure. `/shepherd pause|resume|cancel <request>`, with the request as the dashboard shows it, acts on all its runs.
 
 Fixed processes (releases, stack upgrades) use only `github.py`. Kernel and inference optimization
 use everything. Kernel retirement is not implemented yet.

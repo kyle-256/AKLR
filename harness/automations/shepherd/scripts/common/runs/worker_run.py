@@ -128,10 +128,16 @@ class Request:
         ]
         return later[-1] if later else None
 
-    @property
-    def failures_in_a_row(self):
-        """How many of the runs that ended last failed. A goal left open is no failure, and a cancelled run neither."""
-        ended = [run for run in self.runs if run.is_finished and run.conclusion != "cancelled"]
+    def failures_in_a_row(self, target_ids):
+        """How many of the runs with one of the targets that ended last failed.
+
+        A goal left open is no failure, and a cancelled run neither.
+        """
+        ended = [
+            run
+            for run in self.runs
+            if run.target_ids & target_ids and run.is_finished and run.conclusion != "cancelled"
+        ]
         newest_first = sorted(ended, key=lambda run: run.ended_at, reverse=True)
         return len(list(takewhile(lambda run: run.conclusion != "success", newest_first)))
 
