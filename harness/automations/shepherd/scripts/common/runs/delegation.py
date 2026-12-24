@@ -165,7 +165,7 @@ class Delegation:
         """Why Shepherd has nothing to decide about the run, or None."""
         if not run.is_finished:
             return "it has not finished"
-        if not run.dispatched_by_shepherd:
+        if not (run.dispatched_by_shepherd or run.is_step):
             return "a person dispatched it and decides what follows"
         if run.was_denied:
             return "it was denied admission"

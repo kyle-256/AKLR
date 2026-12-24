@@ -300,6 +300,16 @@ def test_a_cancelled_run_holds_up_only_its_own_targets(github):
     github.delegate("b", continues=a)
 
 
+def test_a_step_that_a_person_dispatched_is_continued_like_the_others(github):
+    a, b = github.delegate("a", then=NEXT), github.delegate("b", then=NEXT)
+    for id in (a, b):
+        github.runs[id]["actor"] = {"type": "User"}
+    github.end(a, met=False)
+    assert github.wake() == [a] and next_step(github) is None
+    github.end(b)
+    assert github.wake() == [] and next_step(github)
+
+
 def test_a_paused_request_starts_no_next_step(github):
     a = github.delegate("a", then=NEXT)
     github.end(a)
