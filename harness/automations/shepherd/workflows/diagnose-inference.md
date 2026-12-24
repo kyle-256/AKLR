@@ -123,8 +123,8 @@ Read `harness/skills/diagnose-inference/SKILL.md` in full and follow it.
 - Metric to improve: `${{ inputs.metric }}`
 - `traces/traces/`: the engine's traces of every rank, one of prefill steps (`prefill-*`) and one of decode steps
   (`decode-*`), with `graph_capture_profile/` for the replayed graphs
-- `traces/manifest.json`: what was captured, and `traces/measured.json`: the metrics and their noise, measured without
-  the profiler
+- `traces/manifest.json`: what was captured, and `traces/measured.json`: what was measured without the profiler, `baseline`
+  with the metrics of the first round, `total_gain` of the traced version over it, and the noise
 - `traces/previous_hotspots.json`: the diagnosis of the round before, if there was one
 - `benchmarks/e2e_perf/recipes/<family>/<hardware>/<engine>/serving.<model>.json`: how the workload is served
 - TraceLens: the checkout `TraceLens/` with its skill `analysis-orchestrator`, installed in `venv/`

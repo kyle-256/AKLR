@@ -236,7 +236,10 @@ class Round:
         """What the diagnosis reads beside the traces."""
         if TRACES.is_dir():
             names = ("metric", "goal", "noise", "gain", "total_gain", "baseline")
-            measured = {name: details[name] for name in names if name in details}
+            # Only the first round measures the baseline itself. The gains of the others are over it.
+            first_round = self.state["rounds"][0] if self.state["rounds"] else {}
+            facts = {**first_round, **details}
+            measured = {name: facts[name] for name in names if name in facts}
             (TRACES / "measured.json").write_text(json.dumps(measured, indent=2))
             if self.state["diagnosis"]:
                 (TRACES / "previous_hotspots.json").write_text(json.dumps(self.state["diagnosis"], indent=2))

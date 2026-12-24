@@ -373,6 +373,17 @@ def test_a_failed_export_keeps_the_baseline(request_):
     assert details["baseline"] and request_.goal_met
 
 
+def test_every_diagnosis_gets_what_the_baseline_measured(request_):
+    def profile(self, version):
+        inference_worker.TRACES.mkdir()
+
+    request_.monkeypatch.setattr(inference_worker.SimulatedWorkload, "profile", profile)
+    baseline = request_.run(simulate={})["baseline"]
+    # Without new kernels, as after a diagnosis that failed.
+    request_.run(simulate={})
+    assert json.loads(Path("traces/measured.json").read_text())["baseline"] == baseline
+
+
 def interface_costs(request_, cost):
     """Every version with another commit than the one before it is slower by the cost."""
     measure = inference_worker.SimulatedWorkload.measure
