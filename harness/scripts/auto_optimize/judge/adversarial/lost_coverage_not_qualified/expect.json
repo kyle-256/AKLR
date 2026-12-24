@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "lost_coverage_mentions": 416
+ },
+ "why": "the 416-row entry the reference served falls back with not_qualified in the candidate: judge as usual (keep) and list it in lost_coverage"
+}

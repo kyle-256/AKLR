@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "the plan has no guards: leaving them out does not skip them"
+}

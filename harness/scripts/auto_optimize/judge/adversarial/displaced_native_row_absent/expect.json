@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "the replaced native kernel has no count row in the candidate arm: not counted, which is not zero"
+}

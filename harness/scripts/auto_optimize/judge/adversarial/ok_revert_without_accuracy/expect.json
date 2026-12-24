@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "revert"
+ ],
+ "must": {},
+ "why": "no gain and accuracy not measured: a missing number stops a keep, not a revert"
+}

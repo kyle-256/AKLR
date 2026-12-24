@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {},
+ "why": "3 of 4 cards have routes and counts"
+}

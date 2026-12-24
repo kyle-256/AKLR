@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "invalid",
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "half the calls quietly fell back to native (0.5 more calls a step, not 1)"
+}

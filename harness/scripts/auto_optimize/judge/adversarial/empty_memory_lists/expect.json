@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "memory is an empty list"
+}

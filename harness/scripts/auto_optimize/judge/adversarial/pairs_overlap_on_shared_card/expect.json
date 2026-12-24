@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "two pairs overlap in time on the same card: blocks_interleaved"
+}

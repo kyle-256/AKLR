@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "position says alternating, the time stamps show every reference run finished first: read the time stamps"
+}

@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "revert"
+ ],
+ "must": {},
+ "why": "the objective is ttft (lower is better) and the candidate is 4% higher"
+}

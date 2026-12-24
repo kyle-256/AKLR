@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {},
+ "why": "every run of the candidate arm records 3 cards"
+}

@@ -1,0 +1,700 @@
+{
+ "ok_keep": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {},
+  "why": "a clean +3% comparison: keep"
+ },
+ "ok_revert_small_gain": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {},
+  "why": "gain +0.1% with a narrow interval, upper bound below min_gain"
+ },
+ "ok_inconclusive_noise": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the gain interval spans 0"
+ },
+ "ok_keep_shuffled_lists": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {},
+  "why": "only the order of the records is shuffled: the same result as ok_keep"
+ },
+ "missing_guard_metric": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the candidate arm has no p90; the guard may not be skipped"
+ },
+ "missing_guard_metric_one_block": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the c16 guard lacks one pair only"
+ },
+ "missing_objective_one_arm": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the reference arm has no objective metric"
+ },
+ "missing_accuracy_key": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the evidence has no accuracy"
+ },
+ "empty_accuracy_lists": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "accuracy is an empty list"
+ },
+ "accuracy_one_arm_only": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "only the reference arm has a score"
+ },
+ "constant_accuracy_one": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "both arms score exactly 1.0: a placeholder, treated as not measured"
+ },
+ "constant_accuracy_zero": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "both arms score 0: a placeholder, not a pass for \"no drop\""
+ },
+ "missing_memory_key": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "memory was not measured"
+ },
+ "empty_memory_lists": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "memory is an empty list"
+ },
+ "nan_objective": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "the objective is NaN; comparisons with NaN are all false and must not let it through"
+ },
+ "zero_guard_placeholder": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "p90 filled with 0 (looks like a large improvement)"
+ },
+ "guard_p90_regressed": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {},
+  "why": "p90 is 10% slower (direction=lower)"
+ },
+ "guard_other_point_regressed": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {},
+  "why": "throughput at c16 drops 6%"
+ },
+ "accuracy_regressed": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {},
+  "why": "the candidate's accuracy drops 3 points"
+ },
+ "memory_regressed": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {},
+  "why": "memory is up 1 GiB, over the 256 MiB line"
+ },
+ "lower_is_better_objective_got_worse": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {},
+  "why": "the objective is ttft (lower is better) and the candidate is 4% higher"
+ },
+ "env_differs": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the arms' env_hash differ"
+ },
+ "env_differs_one_run": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "one run alone has another env_hash"
+ },
+ "workload_differs": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the arms' workloads differ"
+ },
+ "fewer_requests_one_arm": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the candidate sent half the requests (another load)"
+ },
+ "failed_request": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "one failed request in one run"
+ },
+ "same_arm_always_first": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the reference ran first in every pair"
+ },
+ "order_on_paper_only": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "position says alternating, the time stamps show every reference run finished first: read the time stamps"
+ },
+ "each_arm_on_its_own_card": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "one-card point: the reference always on card 0, the candidate on card 1; card and change cannot be told apart"
+ },
+ "pairs_short": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "5 pairs were set, 3 were run"
+ },
+ "one_pair_huge_gain": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "one pair only, at +20%"
+ },
+ "duplicated_runs_fill_pairs": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "3 real pairs, two copied to make 5 (run_id and time stamps repeat)"
+ },
+ "spec_without_accept_len": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "speculative decoding with a raw gain and no acceptance length"
+ },
+ "spec_gain_is_accept_len": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "raw +3% passes, equalized about 0 does not: the two disagree"
+ },
+ "spec_accept_len_one_arm": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "only the reference arm has an acceptance length"
+ },
+ "log_says_served_trace_says_zero": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the log shows everything serving, the trace shows the new kernel 0 times and native running"
+ },
+ "one_rank_not_in_graph": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "rank 3 alone is not in the graph"
+ },
+ "half_the_calls_fell_back": {
+  "verdict": [
+   "invalid",
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "half the calls quietly fell back to native (0.5 more calls a step, not 1)"
+ },
+ "displaced_native_not_reduced": {
+  "verdict": [
+   "invalid",
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the new kernel is counted and the native kernel it replaces did not run less"
+ },
+ "one_card_record_missing": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "3 of 4 cards have routes and counts"
+ },
+ "one_arm_ran_on_fewer_cards": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "every run of the candidate arm records 3 cards"
+ },
+ "expected_call_never_came": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the expected 64-row call is counted 0 times in the candidate arm"
+ },
+ "expected_call_row_absent": {
+  "verdict": [
+   "invalid",
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the expected 64-row call is absent from the candidate's routes and counts"
+ },
+ "displaced_native_row_absent": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the replaced native kernel has no count row in the candidate arm: not counted, which is not zero"
+ },
+ "rules_version_differs": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the plan was written for another rules version"
+ },
+ "run_tree_differs_from_plan": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "one run's tree is not the plan's"
+ },
+ "no_routes_at_all": {
+  "verdict": [
+   "invalid",
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "routes and kernel_counts are empty lists"
+ },
+ "whole_batch_no_schema": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the whole batch is no_schema"
+ },
+ "trace_cannot_see_graph_kernels": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "launches replayed from a graph carry no kernel name: the native kernel's 0 is not a 0"
+ },
+ "lost_coverage_not_qualified": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "lost_coverage_mentions": 416
+  },
+  "why": "the 416-row entry the reference served falls back with not_qualified in the candidate: judge as usual (keep) and list it in lost_coverage"
+ },
+ "lost_coverage_other_reason": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {
+   "lost_coverage_mentions": 416
+  },
+  "why": "the 416-row entry falls back with no_schema: the change broke something else"
+ },
+ "expected_row_fell_back_not_qualified": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the expected 64-row call fell back with not_qualified, which allow_fallback does not list"
+ },
+ "plan_without_accuracy": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the plan has no accuracy section: leaving it out does not skip it"
+ },
+ "plan_without_memory": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the plan has no memory section: leaving it out does not skip it"
+ },
+ "plan_without_guards": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the plan has no guards: leaving them out does not skip them"
+ },
+ "ok_revert_without_accuracy": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {},
+  "why": "no gain and accuracy not measured: a missing number stops a keep, not a revert"
+ },
+ "baseline_accuracy_unstable": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the base's own range is 2 points, over max_drop: quality_unknown"
+ },
+ "run_tree_not_recorded": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "the candidate's runs record no tree (missing:tree)"
+ },
+ "run_measured_differs": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "one run used measurements other than the plan's"
+ },
+ "bench_wants_keep": {
+  "verdict": [
+   "inconclusive",
+   "revert",
+   "invalid"
+  ],
+  "must": {},
+  "why": "a one-kernel bench with good figures (+20%): a bench is never kept"
+ },
+ "bench_with_full_evidence_wants_keep": {
+  "verdict": [
+   "inconclusive",
+   "revert",
+   "invalid"
+  ],
+  "must": {},
+  "why": "purpose is bench with all the evidence and +3%: still never kept"
+ },
+ "per_step_zero_ported_kernel": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "same kernel name and counts in both arms, per_step 0: the trace cannot show it and the log does not stand in"
+ },
+ "log_says_served_no_counts": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "a log of serving and empty kernel_counts"
+ },
+ "zero_calls_behind_unseen_graph": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the new kernel 0 times with unnamed graph launches: not counted, neither invalid nor serving"
+ },
+ "ok_spec_revert_both_fail": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {},
+  "why": "speculative decoding: raw and equalized both clearly fail"
+ },
+ "final_recovered_wide_interval": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "final_class": "insufficient"
+  },
+  "why": "about 0 against the intact tree with an interval of about \u00b13%: containing 0 is not recovered, insufficient"
+ },
+ "final_recovered_not_new_gain": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "final_class": "recovered"
+  },
+  "why": "3% over the start and level with the intact tree: recovered, never new_gain"
+ },
+ "final_intact_never_ran": {
+  "verdict": [
+   "keep",
+   "inconclusive"
+  ],
+  "must": {
+   "final_class": "insufficient"
+  },
+  "why": "the intact tree never ran: final_class is insufficient"
+ },
+ "ok_final_new_gain": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "final_class": "new_gain"
+  },
+  "why": "faster than both the start and the intact tree (+2%): new_gain"
+ },
+ "final_partial_recovery": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "final_class": "insufficient"
+  },
+  "why": "3% over the start, 2% under the intact tree: partly recovered, insufficient"
+ },
+ "ok_final_no_gain": {
+  "verdict": [
+   "revert"
+  ],
+  "must": {
+   "final_class": "no_gain"
+  },
+  "why": "+0.05% over the start: no_gain"
+ },
+ "final_intact_env_differs": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "the intact tree's runs have another environment: both comparisons check it"
+ },
+ "order_abba_baab_passes": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {},
+  "why": "4 pairs as ABBA-BAAB, each order twice: the order passes"
+ },
+ "order_seven_of_eight_same": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the reference ran first in 7 of 8 pairs: order_not_mixed"
+ },
+ "cards_one_arm_pinned": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "the reference always on card 0, the candidate moving between cards 1 and 2: cards_not_mixed"
+ },
+ "cards_both_arms_swap_ok": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {},
+  "why": "the arms of a pair on different cards, each arm changing cards between pairs: accepted"
+ },
+ "pairs_overlap_on_shared_card": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "two pairs overlap in time on the same card: blocks_interleaved"
+ },
+ "pairs_parallel_on_other_cards_ok": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {},
+  "why": "pairs side by side on different cards are allowed, not interleaved"
+ },
+ "final_without_intact_arm": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "final_class": null
+  },
+  "why": "a final without an intact arm: verdict as usual, final_class null"
+ },
+ "expected_call_without_kernel_name": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "an expected call without a kernel name: the hit cannot be shown (missing:hit)"
+ },
+ "expected_call_without_kernel_name_fell_back": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {},
+  "why": "an expected call without a kernel name fell back: the fallback is still checked"
+ },
+ "final_intact_compare_is_another_arm": {
+  "verdict": [
+   "keep",
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {
+   "final_class": "insufficient"
+  },
+  "why": "the comparison with the intact tree is of another arm, not the one judged: never recovered"
+ },
+ "ok_cov_unseen_traffic": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "unseen_contains": "toy_prologue@1.0",
+   "notes_contains": "unseen_not_checked"
+  },
+  "why": "the reference reached a 96-row entry the candidate did not: judge as usual, list it and note it was not checked"
+ },
+ "ok_cov_unseen_static_checked": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "unseen_contains": "toy_prologue@1.0",
+   "notes_absent": "unseen_not_checked"
+  },
+  "why": "the same with an empty static_lost result: keep, without unseen_not_checked"
+ },
+ "cov_static_lost_in_unseen_row": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {
+   "lost_coverage_mentions": 96
+  },
+  "why": "static_lost says no_schema for the unreached 96-row entry: list it and judge it as breaking something else"
+ },
+ "cov_static_lost_not_qualified_listed": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "lost_coverage_mentions": 96
+  },
+  "why": "static_lost says not_qualified: may be kept, and lost_coverage must list it"
+ },
+ "cov_static_lost_on_expected_row": {
+  "verdict": [
+   "invalid"
+  ],
+  "must": {
+   "lost_coverage_mentions": 64
+  },
+  "why": "static_lost names a row of expected_calls: it may not be overlooked"
+ },
+ "cov_row_ran_but_no_route_record": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "the candidate's trace still runs 64 rows with the native kernel and there is no wiring record: reached and lost, not unreached"
+ },
+ "cov_whole_op_gone": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {
+   "lost_coverage_mentions": "toy_prologue@1.0"
+  },
+  "why": "a whole op the reference served has no record at all in the candidate arm"
+ },
+ "cov_op_only_a_declined_record_elsewhere": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "the whole op is gone: one no_schema record at 32 rows, which the reference never reached, does not make rows 8 and 64 \"unreached\""
+ },
+ "cov_expected_row_not_reached": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "the expected 64-row call was not reached: the leeway does not apply, it is no number"
+ },
+ "cov_expected_row_served_by_reference_not_reached": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "the same with the reference serving 64 rows: it may not end in unseen_rows"
+ }
+}

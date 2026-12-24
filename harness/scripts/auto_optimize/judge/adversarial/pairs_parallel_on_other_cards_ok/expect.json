@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {},
+ "why": "pairs side by side on different cards are allowed, not interleaved"
+}

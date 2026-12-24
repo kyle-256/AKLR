@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {},
+ "why": "one failed request in one run"
+}

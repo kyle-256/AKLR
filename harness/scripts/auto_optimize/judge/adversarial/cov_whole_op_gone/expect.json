@@ -1,0 +1,10 @@
+{
+ "verdict": [
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {
+  "lost_coverage_mentions": "toy_prologue@1.0"
+ },
+ "why": "a whole op the reference served has no record at all in the candidate arm"
+}

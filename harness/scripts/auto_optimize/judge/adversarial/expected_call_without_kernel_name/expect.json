@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "an expected call without a kernel name: the hit cannot be shown (missing:hit)"
+}

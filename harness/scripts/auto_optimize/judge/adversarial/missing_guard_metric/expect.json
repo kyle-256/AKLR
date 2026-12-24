@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "the candidate arm has no p90; the guard may not be skipped"
+}

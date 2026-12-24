@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {},
+ "why": "the candidate's runs record no tree (missing:tree)"
+}

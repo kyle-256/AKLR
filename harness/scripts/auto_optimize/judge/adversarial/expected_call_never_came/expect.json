@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {},
+ "why": "the expected 64-row call is counted 0 times in the candidate arm"
+}

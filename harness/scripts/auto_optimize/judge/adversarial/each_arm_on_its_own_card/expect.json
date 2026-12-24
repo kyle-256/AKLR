@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "one-card point: the reference always on card 0, the candidate on card 1; card and change cannot be told apart"
+}

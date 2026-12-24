@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {},
+ "why": "the expected 64-row call fell back with not_qualified, which allow_fallback does not list"
+}

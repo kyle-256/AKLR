@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "the reference always on card 0, the candidate moving between cards 1 and 2: cards_not_mixed"
+}

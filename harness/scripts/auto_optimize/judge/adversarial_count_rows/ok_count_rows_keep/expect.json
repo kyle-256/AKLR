@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "notes_contains": "count_rows_mapped"
+ },
+ "why": "wiring records by integer rows and the trace by speculative step names convert: keep"
+}

@@ -1,0 +1,10 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "unseen_contains": "toy_prologue@1.0",
+  "notes_contains": "unseen_not_checked"
+ },
+ "why": "the reference reached a 96-row entry the candidate did not: judge as usual, list it and note it was not checked"
+}

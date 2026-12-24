@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "final_class": null
+ },
+ "why": "a final without an intact arm: verdict as usual, final_class null"
+}

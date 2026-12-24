@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "final_class": "recovered"
+ },
+ "why": "3% over the start and level with the intact tree: recovered, never new_gain"
+}

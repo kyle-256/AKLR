@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {},
+ "why": "the candidate's trace still runs 64 rows with the native kernel and there is no wiring record: reached and lost, not unreached"
+}

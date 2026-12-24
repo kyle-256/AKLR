@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {},
+ "why": "an expected call without a kernel name fell back: the fallback is still checked"
+}

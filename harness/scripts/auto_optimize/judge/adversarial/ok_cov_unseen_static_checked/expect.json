@@ -1,0 +1,10 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "unseen_contains": "toy_prologue@1.0",
+  "notes_absent": "unseen_not_checked"
+ },
+ "why": "the same with an empty static_lost result: keep, without unseen_not_checked"
+}

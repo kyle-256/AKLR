@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {},
+ "why": "4 pairs as ABBA-BAAB, each order twice: the order passes"
+}

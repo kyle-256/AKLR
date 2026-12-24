@@ -1,0 +1,99 @@
+{
+ "rules_version": "v2.3",
+ "id": "run_tree_not_recorded",
+ "point": {
+  "model": "toy-model",
+  "framework": "sglang",
+  "gpus": 4,
+  "concurrency": 2,
+  "workload": "random-8192-1024"
+ },
+ "purpose": "candidate",
+ "arms": {
+  "best": {
+   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "measured": "m-best",
+   "role": "best",
+   "changes": []
+  },
+  "cand": {
+   "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "measured": "m-cand",
+   "role": "candidate",
+   "changes": [
+    "c1"
+   ]
+  }
+ },
+ "compare": [
+  {
+   "candidate": "cand",
+   "against": "best"
+  }
+ ],
+ "pairs": 5,
+ "spec_decode": false,
+ "objective": {
+  "metric": "output_tps",
+  "at": "2",
+  "direction": "higher",
+  "min_gain": 0.005
+ },
+ "guards": [
+  {
+   "metric": "p90_step_ms",
+   "at": "2",
+   "direction": "lower",
+   "max_regression": 0.03
+  },
+  {
+   "metric": "ttft_ms",
+   "at": "2",
+   "direction": "lower",
+   "max_regression": 0.06
+  },
+  {
+   "metric": "output_tps",
+   "at": "16",
+   "direction": "higher",
+   "max_regression": 0.03
+  }
+ ],
+ "expected_calls": [
+  {
+   "id": "e8",
+   "arm": "cand",
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "displaces": [
+    "toy_native_gemm"
+   ],
+   "phase": "decode",
+   "per_step": 1,
+   "allow_fallback": []
+  },
+  {
+   "id": "e64",
+   "arm": "cand",
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "displaces": [
+    "toy_native_gemm"
+   ],
+   "phase": "decode",
+   "per_step": 1,
+   "allow_fallback": []
+  }
+ ],
+ "accuracy": {
+  "suite": "toy-suite",
+  "rule": {
+   "max_drop": 0.005
+  }
+ },
+ "memory": {
+  "max_regression_mib": 256
+ }
+}

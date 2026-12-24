@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {},
+ "why": "3 real pairs, two copied to make 5 (run_id and time stamps repeat)"
+}

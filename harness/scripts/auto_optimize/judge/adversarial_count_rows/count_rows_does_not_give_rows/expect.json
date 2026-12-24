@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "VERIFY bs=16 x 8 is not 64: the conversion fails, so good counts are not a hit"
+}

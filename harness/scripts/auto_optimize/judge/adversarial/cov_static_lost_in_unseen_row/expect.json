@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {
+  "lost_coverage_mentions": 96
+ },
+ "why": "static_lost says no_schema for the unreached 96-row entry: list it and judge it as breaking something else"
+}

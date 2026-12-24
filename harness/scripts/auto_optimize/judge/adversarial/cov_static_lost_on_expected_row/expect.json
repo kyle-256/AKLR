@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {
+  "lost_coverage_mentions": 64
+ },
+ "why": "static_lost names a row of expected_calls: it may not be overlooked"
+}

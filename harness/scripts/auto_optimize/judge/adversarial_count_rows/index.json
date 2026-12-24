@@ -1,0 +1,33 @@
+{
+ "ok_count_rows_keep": {
+  "verdict": [
+   "keep"
+  ],
+  "must": {
+   "notes_contains": "count_rows_mapped"
+  },
+  "why": "wiring records by integer rows and the trace by speculative step names convert: keep"
+ },
+ "count_rows_does_not_give_rows": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "VERIFY bs=16 x 8 is not 64: the conversion fails, so good counts are not a hit"
+ },
+ "count_rows_without_tokens": {
+  "verdict": [
+   "inconclusive"
+  ],
+  "must": {},
+  "why": "count_rows without tokens_per_request: the conversion cannot be checked"
+ },
+ "count_rows_borrows_another_row": {
+  "verdict": [
+   "inconclusive",
+   "invalid"
+  ],
+  "must": {},
+  "why": "count_rows set to another row count (an integer), borrowing that row's calls as a hit"
+ }
+}

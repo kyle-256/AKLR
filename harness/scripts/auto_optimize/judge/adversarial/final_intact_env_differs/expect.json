@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {},
+ "why": "the intact tree's runs have another environment: both comparisons check it"
+}

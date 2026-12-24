@@ -1,0 +1,10 @@
+{
+ "verdict": [
+  "keep",
+  "inconclusive"
+ ],
+ "must": {
+  "final_class": "insufficient"
+ },
+ "why": "the intact tree never ran: final_class is insufficient"
+}

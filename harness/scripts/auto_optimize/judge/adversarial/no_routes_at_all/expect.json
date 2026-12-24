@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "invalid",
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "routes and kernel_counts are empty lists"
+}

@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "invalid"
+ ],
+ "must": {},
+ "why": "the log shows everything serving, the trace shows the new kernel 0 times and native running"
+}

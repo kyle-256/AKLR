@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {},
+ "why": "the arms of a pair on different cards, each arm changing cards between pairs: accepted"
+}

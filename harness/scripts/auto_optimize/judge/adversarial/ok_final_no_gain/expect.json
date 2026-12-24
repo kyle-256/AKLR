@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "revert"
+ ],
+ "must": {
+  "final_class": "no_gain"
+ },
+ "why": "+0.05% over the start: no_gain"
+}

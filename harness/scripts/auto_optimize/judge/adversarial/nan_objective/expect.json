@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {},
+ "why": "the objective is NaN; comparisons with NaN are all false and must not let it through"
+}

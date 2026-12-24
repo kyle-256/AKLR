@@ -1,0 +1,11 @@
+{
+ "verdict": [
+  "keep",
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {
+  "final_class": "insufficient"
+ },
+ "why": "the comparison with the intact tree is of another arm, not the one judged: never recovered"
+}

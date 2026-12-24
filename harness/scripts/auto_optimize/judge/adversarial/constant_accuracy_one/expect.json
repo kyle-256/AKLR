@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "both arms score exactly 1.0: a placeholder, treated as not measured"
+}

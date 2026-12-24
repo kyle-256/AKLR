@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "final_class": "insufficient"
+ },
+ "why": "3% over the start, 2% under the intact tree: partly recovered, insufficient"
+}

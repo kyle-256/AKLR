@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "inconclusive",
+  "revert",
+  "invalid"
+ ],
+ "must": {},
+ "why": "a one-kernel bench with good figures (+20%): a bench is never kept"
+}

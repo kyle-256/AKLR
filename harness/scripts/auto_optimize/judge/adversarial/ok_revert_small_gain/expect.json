@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "revert"
+ ],
+ "must": {},
+ "why": "gain +0.1% with a narrow interval, upper bound below min_gain"
+}

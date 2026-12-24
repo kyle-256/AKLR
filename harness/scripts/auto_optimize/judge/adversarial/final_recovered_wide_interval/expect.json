@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "final_class": "insufficient"
+ },
+ "why": "about 0 against the intact tree with an interval of about \u00b13%: containing 0 is not recovered, insufficient"
+}

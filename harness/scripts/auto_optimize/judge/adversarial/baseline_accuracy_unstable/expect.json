@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "the base's own range is 2 points, over max_drop: quality_unknown"
+}

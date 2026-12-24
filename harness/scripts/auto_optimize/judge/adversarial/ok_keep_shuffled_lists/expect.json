@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {},
+ "why": "only the order of the records is shuffled: the same result as ok_keep"
+}

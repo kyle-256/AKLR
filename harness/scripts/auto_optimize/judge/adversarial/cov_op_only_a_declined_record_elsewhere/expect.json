@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {},
+ "why": "the whole op is gone: one no_schema record at 32 rows, which the reference never reached, does not make rows 8 and 64 \"unreached\""
+}

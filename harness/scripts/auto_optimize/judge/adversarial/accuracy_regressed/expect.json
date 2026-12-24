@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "revert"
+ ],
+ "must": {},
+ "why": "the candidate's accuracy drops 3 points"
+}

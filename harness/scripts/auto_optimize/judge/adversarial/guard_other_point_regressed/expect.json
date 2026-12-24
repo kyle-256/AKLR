@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "revert"
+ ],
+ "must": {},
+ "why": "throughput at c16 drops 6%"
+}

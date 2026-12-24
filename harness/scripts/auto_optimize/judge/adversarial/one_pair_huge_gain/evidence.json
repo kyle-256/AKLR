@@ -1,0 +1,542 @@
+{
+ "runs": [
+  {
+   "run_id": "r-0-best",
+   "arm": "best",
+   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "measured": "m-best",
+   "block": 0,
+   "position": 0,
+   "started_at": "2026-12-24T08:00:00Z",
+   "ended_at": "2026-12-24T08:08:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 100.0,
+     "p90_step_ms": 10.0,
+     "ttft_ms": 50.0
+    },
+    "16": {
+     "output_tps": 400.0
+    }
+   }
+  },
+  {
+   "run_id": "r-0-cand",
+   "arm": "cand",
+   "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "measured": "m-cand",
+   "block": 0,
+   "position": 1,
+   "started_at": "2026-12-24T08:10:00Z",
+   "ended_at": "2026-12-24T08:18:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 120.12,
+     "p90_step_ms": 8.32501,
+     "ttft_ms": 41.62504
+    },
+    "16": {
+     "output_tps": 400.4
+    }
+   }
+  }
+ ],
+ "n_ranks": 4,
+ "routes": [
+  {
+   "arm": "cand",
+   "rank": 0,
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "served": true,
+   "reason": ""
+  },
+  {
+   "arm": "best",
+   "rank": 0,
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "served": false,
+   "reason": "not_measured"
+  },
+  {
+   "arm": "cand",
+   "rank": 0,
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "served": true,
+   "reason": ""
+  },
+  {
+   "arm": "best",
+   "rank": 0,
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "served": false,
+   "reason": "not_measured"
+  },
+  {
+   "arm": "cand",
+   "rank": 1,
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "served": true,
+   "reason": ""
+  },
+  {
+   "arm": "best",
+   "rank": 1,
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "served": false,
+   "reason": "not_measured"
+  },
+  {
+   "arm": "cand",
+   "rank": 1,
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "served": true,
+   "reason": ""
+  },
+  {
+   "arm": "best",
+   "rank": 1,
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "served": false,
+   "reason": "not_measured"
+  },
+  {
+   "arm": "cand",
+   "rank": 2,
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "served": true,
+   "reason": ""
+  },
+  {
+   "arm": "best",
+   "rank": 2,
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "served": false,
+   "reason": "not_measured"
+  },
+  {
+   "arm": "cand",
+   "rank": 2,
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "served": true,
+   "reason": ""
+  },
+  {
+   "arm": "best",
+   "rank": 2,
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "served": false,
+   "reason": "not_measured"
+  },
+  {
+   "arm": "cand",
+   "rank": 3,
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "served": true,
+   "reason": ""
+  },
+  {
+   "arm": "best",
+   "rank": 3,
+   "op": "toy_experts@1.0",
+   "rows": 8,
+   "served": false,
+   "reason": "not_measured"
+  },
+  {
+   "arm": "cand",
+   "rank": 3,
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "served": true,
+   "reason": ""
+  },
+  {
+   "arm": "best",
+   "rank": 3,
+   "op": "toy_experts@1.0",
+   "rows": 64,
+   "served": false,
+   "reason": "not_measured"
+  }
+ ],
+ "kernel_counts": [
+  {
+   "arm": "cand",
+   "rank": 0,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 0,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_native_gemm",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 0,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_native_gemm",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 0,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 0,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 0,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_native_gemm",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 0,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_native_gemm",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 0,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 1,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 1,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_native_gemm",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 1,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_native_gemm",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 1,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 1,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 1,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_native_gemm",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 1,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_native_gemm",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 1,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 2,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 2,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_native_gemm",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 2,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_native_gemm",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 2,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 2,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 2,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_native_gemm",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 2,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_native_gemm",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 2,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 3,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 3,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_native_gemm",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 3,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_native_gemm",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 3,
+   "phase": "decode",
+   "rows": 8,
+   "kernel": "toy_experts_kernel",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 3,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 3,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_native_gemm",
+   "calls": 200,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "cand",
+   "rank": 3,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_native_gemm",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  },
+  {
+   "arm": "best",
+   "rank": 3,
+   "phase": "decode",
+   "rows": 64,
+   "kernel": "toy_experts_kernel",
+   "calls": 0,
+   "steps": 200,
+   "graph_launches_without_kernels": 0
+  }
+ ],
+ "accuracy": {
+  "best": [
+   0.912,
+   0.915,
+   0.913
+  ],
+  "cand": [
+   0.913,
+   0.914,
+   0.912
+  ]
+ },
+ "memory": {
+  "best": [
+   30010,
+   30014
+  ],
+  "cand": [
+   30020,
+   30018
+  ]
+ },
+ "sources": [
+  "synthetic"
+ ]
+}

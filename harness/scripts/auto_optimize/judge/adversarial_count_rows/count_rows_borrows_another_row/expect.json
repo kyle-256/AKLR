@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {},
+ "why": "count_rows set to another row count (an integer), borrowing that row's calls as a hit"
+}

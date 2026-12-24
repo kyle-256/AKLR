@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "same kernel name and counts in both arms, per_step 0: the trace cannot show it and the log does not stand in"
+}

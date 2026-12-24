@@ -1,0 +1,332 @@
+{
+ "runs": [
+  {
+   "run_id": "r-0-best",
+   "arm": "best",
+   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "measured": "m-best",
+   "block": 0,
+   "position": 0,
+   "started_at": "2026-12-24T08:00:00Z",
+   "ended_at": "2026-12-24T08:08:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 100.0,
+     "p90_step_ms": 10.0,
+     "ttft_ms": 50.0
+    },
+    "16": {
+     "output_tps": 400.0
+    }
+   }
+  },
+  {
+   "run_id": "r-0-cand",
+   "arm": "cand",
+   "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "measured": "m-cand",
+   "block": 0,
+   "position": 1,
+   "started_at": "2026-12-24T08:10:00Z",
+   "ended_at": "2026-12-24T08:18:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 120.12,
+     "p90_step_ms": 8.32501,
+     "ttft_ms": 41.62504
+    },
+    "16": {
+     "output_tps": 400.4
+    }
+   }
+  },
+  {
+   "run_id": "r-1-cand",
+   "arm": "cand",
+   "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "measured": "m-cand",
+   "block": 1,
+   "position": 0,
+   "started_at": "2026-12-24T08:20:00Z",
+   "ended_at": "2026-12-24T08:28:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 120.36,
+     "p90_step_ms": 8.30841,
+     "ttft_ms": 41.54204
+    },
+    "16": {
+     "output_tps": 401.2
+    }
+   }
+  },
+  {
+   "run_id": "r-1-best",
+   "arm": "best",
+   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "measured": "m-best",
+   "block": 1,
+   "position": 1,
+   "started_at": "2026-12-24T08:30:00Z",
+   "ended_at": "2026-12-24T08:38:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 100.1997,
+     "p90_step_ms": 9.98007,
+     "ttft_ms": 49.90035
+    },
+    "16": {
+     "output_tps": 400.7988
+    }
+   }
+  },
+  {
+   "run_id": "r-2-best",
+   "arm": "best",
+   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "measured": "m-best",
+   "block": 2,
+   "position": 0,
+   "started_at": "2026-12-24T08:40:00Z",
+   "ended_at": "2026-12-24T08:48:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 99.8998,
+     "p90_step_ms": 10.01003,
+     "ttft_ms": 50.05015
+    },
+    "16": {
+     "output_tps": 399.5992
+    }
+   }
+  },
+  {
+   "run_id": "r-2-cand",
+   "arm": "cand",
+   "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "measured": "m-cand",
+   "block": 2,
+   "position": 1,
+   "started_at": "2026-12-24T08:50:00Z",
+   "ended_at": "2026-12-24T08:58:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 119.6402,
+     "p90_step_ms": 8.35839,
+     "ttft_ms": 41.79196
+    },
+    "16": {
+     "output_tps": 398.8008
+    }
+   }
+  },
+  {
+   "run_id": "r-3-cand",
+   "arm": "cand",
+   "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "measured": "m-cand",
+   "block": 3,
+   "position": 0,
+   "started_at": "2026-12-24T09:00:00Z",
+   "ended_at": "2026-12-24T09:08:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 120.2401,
+     "p90_step_ms": 8.31669,
+     "ttft_ms": 41.58346
+    },
+    "16": {
+     "output_tps": 400.8004
+    }
+   }
+  },
+  {
+   "run_id": "r-3-best",
+   "arm": "best",
+   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "measured": "m-best",
+   "block": 3,
+   "position": 1,
+   "started_at": "2026-12-24T09:10:00Z",
+   "ended_at": "2026-12-24T09:18:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 100.1,
+     "p90_step_ms": 9.99001,
+     "ttft_ms": 49.95005
+    },
+    "16": {
+     "output_tps": 400.4
+    }
+   }
+  },
+  {
+   "run_id": "r-4-best",
+   "arm": "best",
+   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "measured": "m-best",
+   "block": 4,
+   "position": 0,
+   "started_at": "2026-12-24T09:20:00Z",
+   "ended_at": "2026-12-24T09:28:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 99.8001,
+     "p90_step_ms": 10.02003,
+     "ttft_ms": 50.10015
+    },
+    "16": {
+     "output_tps": 399.2004
+    }
+   }
+  },
+  {
+   "run_id": "r-4-cand",
+   "arm": "cand",
+   "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "measured": "m-cand",
+   "block": 4,
+   "position": 1,
+   "started_at": "2026-12-24T09:30:00Z",
+   "ended_at": "2026-12-24T09:38:00Z",
+   "cards": [
+    "node1:0",
+    "node1:1",
+    "node1:2",
+    "node1:3"
+   ],
+   "env_hash": "env-1",
+   "workload_hash": "load-1",
+   "requests": 60,
+   "errors": 0,
+   "metrics": {
+    "2": {
+     "output_tps": 119.88,
+     "p90_step_ms": 8.34168,
+     "ttft_ms": 41.70838
+    },
+    "16": {
+     "output_tps": 399.6
+    }
+   }
+  }
+ ],
+ "n_ranks": 4,
+ "routes": [],
+ "kernel_counts": [],
+ "accuracy": {
+  "best": [
+   0.912,
+   0.915,
+   0.913
+  ],
+  "cand": [
+   0.913,
+   0.914,
+   0.912
+  ]
+ },
+ "memory": {
+  "best": [
+   30010,
+   30014
+  ],
+  "cand": [
+   30020,
+   30018
+  ]
+ },
+ "sources": [
+  "synthetic"
+ ]
+}

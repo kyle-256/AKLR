@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "count_rows without tokens_per_request: the conversion cannot be checked"
+}

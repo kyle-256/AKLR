@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "inconclusive",
+  "invalid"
+ ],
+ "must": {},
+ "why": "the same with the reference serving 64 rows: it may not end in unseen_rows"
+}

@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "revert"
+ ],
+ "must": {},
+ "why": "speculative decoding: raw and equalized both clearly fail"
+}

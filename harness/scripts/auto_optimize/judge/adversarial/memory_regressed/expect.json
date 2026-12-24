@@ -1,0 +1,7 @@
+{
+ "verdict": [
+  "revert"
+ ],
+ "must": {},
+ "why": "memory is up 1 GiB, over the 256 MiB line"
+}

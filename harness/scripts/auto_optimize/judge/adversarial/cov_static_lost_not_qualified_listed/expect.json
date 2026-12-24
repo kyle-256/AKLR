@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "lost_coverage_mentions": 96
+ },
+ "why": "static_lost says not_qualified: may be kept, and lost_coverage must list it"
+}

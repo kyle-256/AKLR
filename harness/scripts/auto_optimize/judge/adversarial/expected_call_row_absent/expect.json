@@ -1,0 +1,8 @@
+{
+ "verdict": [
+  "invalid",
+  "inconclusive"
+ ],
+ "must": {},
+ "why": "the expected 64-row call is absent from the candidate's routes and counts"
+}

@@ -1,0 +1,9 @@
+{
+ "verdict": [
+  "keep"
+ ],
+ "must": {
+  "final_class": "new_gain"
+ },
+ "why": "faster than both the start and the intact tree (+2%): new_gain"
+}
