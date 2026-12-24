@@ -67,9 +67,9 @@ class WorkerRun:
 
     @property
     def target_ids(self):
-        targets = self.plan.get("targets")
+        targets = self.plan.get("targets", [])
         # A plan that was not accepted still holds the text it was given.
-        return {target["id"] for target in targets} if isinstance(targets, list) else set()
+        return target_ids(targets if isinstance(targets, str) else json.dumps(targets))
 
     @property
     def next_step(self):
@@ -189,6 +189,14 @@ class WorkerRuns:
             for run in self.all
             if run.id < run_id and (run.issue == issue if issue else run.request == request)
         ]
+
+
+def target_ids(targets):
+    """The ids in the targets a Worker was given as JSON. Invalid targets have none: the plan's check refuses them."""
+    try:
+        return {target["id"] for target in json.loads(targets)}
+    except (ValueError, TypeError, KeyError):
+        return set()
 
 
 def worker_workflows():

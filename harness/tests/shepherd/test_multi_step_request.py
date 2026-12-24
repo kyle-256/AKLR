@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shephe
 from common.github import BOT, GitHubError
 from common.progress.evidence import save_evidence
 from common.runs.command import RunCommand
-from common.runs.delegation import Delegation, target_ids
-from common.runs.worker_run import Refused, WorkerRuns
+from common.runs.delegation import Delegation
+from common.runs.worker_run import Refused, WorkerRuns, target_ids
 
 REQUEST = "comment-7"
 WORKERS = ("kernel-campaign.yml", "inference-campaign.yml")
@@ -71,14 +71,14 @@ class GitHub:
         self.artifacts[id]["report"] = {"report.md": f"report of {id}"}
         self._end(run, conclusion)
 
-    def wake(self):
-        """The wake job: the Worker runs that Shepherd was woken for."""
+    def wake(self, conclusion="success"):
+        """The wake job: the Worker runs that Shepherd was woken for, and how Shepherd then ended."""
         last_id = self.last_id
         assert Delegation(self).wake_shepherd() == []
         woken = [run for id, run in self.runs.items() if id > last_id and run["path"] == "shepherd.lock.yml"]
         for run in woken:
             Delegation(self).check_wake(run["resumes"], run["id"])
-            self._end(run, "success")
+            self._end(run, conclusion)
         return [int(run["resumes"]) for run in woken]
 
     def say(self, text):
@@ -257,6 +257,47 @@ def test_shepherd_decides_when_it_was_deciding_on_the_request_already(github):
     shepherd.update(status="in_progress", conclusion=None)
     github.end(a)
     assert github.wake() == [a] and next_step(github) is None
+
+
+def test_shepherd_is_woken_again_when_it_failed_itself(github):
+    a, b = github.delegate("a", then=NEXT), github.delegate("b", then=NEXT)
+    github.end(a)
+    github.end(b, "failure")
+    assert github.wake("failure") == [b]
+    assert github.wake("failure") == [b] and next_step(github) is None
+    assert github.wake() == [b]
+    # Its answer counts from now on.
+    github.delegate("b", continues=b, then=NEXT)
+    assert github.wake() == [] and next_step(github) is None
+
+
+def test_a_shepherd_that_keeps_failing_is_not_woken_for_ever(github):
+    a = github.delegate("a")
+    github.end(a)
+    assert [github.wake("failure") for _ in range(4)] == [[a], [a], [a], []]
+
+
+def test_a_plan_that_is_refused_every_time_uses_up_the_attempts_of_its_targets(github):
+    first = github.delegate("round")
+    github.end(first)
+    github.wake()
+    failed = github.delegate("a", continues=first)
+    for expected in (2, 1, 0):
+        plan = {"targets": json.dumps([{"id": "a"}]), "refused": "no such schema"}
+        github.artifacts[failed]["plan"] = {"plan.json": json.dumps(plan)}
+        github.end(failed, "failure")
+        github.wake()
+        assert left(github, failed) == expected
+        if expected:
+            failed = github.delegate("a", continues=failed)
+
+
+def test_a_cancelled_run_holds_up_only_its_own_targets(github):
+    a = github.delegate("a")
+    github.end(a, "cancelled")
+    assert github.wake() == [a] and left(github, a) == 0
+    assert "only a person" in refusal(github, "a", continues=a)
+    github.delegate("b", continues=a)
 
 
 def test_a_paused_request_starts_no_next_step(github):

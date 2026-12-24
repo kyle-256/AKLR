@@ -58,8 +58,12 @@ def job(monkeypatch, tmp_path):
     return tmp_path
 
 
-def run(monkeypatch, exported, failing=None, baseline_finding="not_faster", **changes):
-    """Run the worker, whose workload exports the given schemas. Returns the saved result."""
+def run(monkeypatch, exported, failing=None, baseline_findings=("not_faster",), skipped=None, **changes):
+    """Run the worker, whose workload exports the given schemas. Returns the saved result.
+
+    Each validation of the baseline has the next of the findings. None is one that ends without a report.
+    """
+    remaining_findings = list(baseline_findings)
     commands = []
     run_program = subprocess.run
 
@@ -69,11 +73,15 @@ def run(monkeypatch, exported, failing=None, baseline_finding="not_faster", **ch
         commands.append("baseline")
         kernel = json.loads(Path("version", command[-1]).read_text())["kernel"]["sources"][0]["content"]
         assert '"moe_gate@1.0"' in kernel
+        finding = remaining_findings.pop(0)
+        if finding is None:
+            return subprocess.CompletedProcess(command, 7)
         report = Path(command[command.index("--out") + 1])
         report.mkdir(parents=True)
         bench = {
             "findings": [{"code": "no_qualifying_workload", "detail": "none was faster"}],
-            "demotions": [{"code": baseline_finding, "detail": "got FileStore"}],
+            "demotions": [{"code": finding, "detail": "got FileStore"}],
+            "skipped_schemas": skipped or {},
         }
         (report / "report.json").write_text(json.dumps({"validators": [bench]}))
 
@@ -126,9 +134,20 @@ def test_a_fix_of_an_interface_counts_with_the_schema_it_has(job, monkeypatch):
 
 @pytest.mark.parametrize("finding", ["candidate_raised", "platform_fault"])
 def test_an_interface_whose_baseline_cannot_run_is_not_kept(job, monkeypatch, finding):
-    code, result, _ = run(monkeypatch, [SCHEMA], baseline_finding=finding)
+    code, result, _ = run(monkeypatch, [SCHEMA], baseline_findings=[finding] * 2)
     assert code == 0 and result["goal_met"] is False and "FileStore" in result["details"]["reason"]
     assert not Path("results/commit.patch").exists()
+
+
+def test_a_fault_of_the_machine_does_not_refuse_an_interface(job, monkeypatch):
+    _, result, commands = run(monkeypatch, [SCHEMA], baseline_findings=["platform_fault", "not_faster"])
+    assert result["goal_met"] and commands.count("baseline") == 2
+
+
+def test_a_validation_that_skips_the_schema_or_reports_nothing_keeps_no_interface(job, monkeypatch):
+    findings = [None, "not_faster"]
+    _, result, _ = run(monkeypatch, [SCHEMA], baseline_findings=findings, skipped={"s": "needs MI400"})
+    assert result["goal_met"] is False and "needs MI400" in result["details"]["reason"]
 
 
 def test_an_interface_that_the_workload_does_not_call_is_not_kept(job, monkeypatch):

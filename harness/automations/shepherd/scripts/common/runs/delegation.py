@@ -14,11 +14,13 @@ from pathlib import Path
 
 from common.github import GitHubError, Repository
 from common.runs.command import last_applied_action, last_request_action
-from common.runs.worker_run import Refused, WorkerRuns, recent_runs
+from common.runs.worker_run import Refused, WorkerRuns, recent_runs, target_ids
 
 SHEPHERD_WORKFLOW = "shepherd.lock.yml"
 # Of a request of several steps, the failures in a row of one target: runs at once fail for reasons of their own.
 MAX_CONTINUATIONS = 3
+# How often Shepherd is woken for one Worker attempt when it fails itself.
+MAX_WAKES = 3
 WAKE_PERIOD = timedelta(days=7)
 
 
@@ -27,13 +29,16 @@ class Delegation:
         """`worker_repository` starts Workers, whose end has to start a workflow. By default it is the same one."""
         self.repository = repository
         self.worker_repository = worker_repository or repository
-        # The Shepherd runs that were woken for each Worker attempt.
+        # The Shepherd runs that were woken for each Worker attempt, and those of them that failed.
         self.wakes = defaultdict(list)
+        self.failed_wakes = set()
         # The requests that Shepherd is deciding on.
         self.requests_under_decision = set()
         for title, data in recent_runs(repository, SHEPHERD_WORKFLOW):
             if title["woken_for"]:
                 self.wakes[title["woken_for"]].append(data["id"])
+                if data["conclusion"] == "failure":
+                    self.failed_wakes.add(data["id"])
             if data["status"] != "completed":
                 self.requests_under_decision.add(title["request"])
         # Read last, so that it has what a Shepherd that ended before dispatched.
@@ -60,8 +65,9 @@ class Delegation:
         if stop_reason:
             raise Refused(stop_reason)
         if continued and continued.conclusion == "cancelled":
-            # By a time limit or by a person on GitHub's page, which cannot be told apart.
-            return 0
+            # By a time limit or by a person on GitHub's page, which cannot be told apart. Other targets go on.
+            has_other_targets = is_step and targets and not targets & continued.target_ids
+            return left if has_other_targets else 0
         return left
 
     def _check_only_run(self, request_id, earlier, continues):
@@ -111,7 +117,8 @@ class Delegation:
         settled_reason = self._settled_reason(run)
         if settled_reason:
             raise Refused(f"run {run.id} needs no decision: {settled_reason}")
-        if any(wake < shepherd_run_id for wake in self.wakes[run.attempt_id]):
+        earlier = {wake for wake in self.wakes[run.attempt_id] if wake < shepherd_run_id}
+        if earlier - self.failed_wakes:
             raise Refused(f"Shepherd was already woken for {run.attempt_id}")
 
     def wake_shepherd(self):
@@ -138,14 +145,18 @@ class Delegation:
     def _needs_answer(self, run):
         """Whether the run ended lately and neither Shepherd nor a next step has followed."""
         is_recent = run.attempt_started_at >= datetime.now(timezone.utc) - WAKE_PERIOD
-        return is_recent and not self.wakes[run.attempt_id] and not self._settled_reason(run)
+        wakes = self.wakes[run.attempt_id]
+        was_answered = len(wakes) >= MAX_WAKES or not self.failed_wakes.issuperset(wakes)
+        return is_recent and not was_answered and not self._settled_reason(run)
 
     def _is_last_step(self, run):
         """Whether nothing of the request is running or paused, and Shepherd has no other run to decide on."""
         request = self.runs.of_request(run.request)
+        # First what needs no further call: this is asked for every run that ended while others work.
+        if not all(other.is_finished for other in request.runs):
+            return False
         return all(
-            other.is_finished
-            and (other.names_next_step or not self._needs_answer(other))
+            (other.names_next_step or not self._needs_answer(other))
             and (request.continuation_of(other) or last_applied_action(other) != "pause")
             for other in request.runs
         )
@@ -203,14 +214,6 @@ class Delegation:
 
 def dispatch(repository, workflow, inputs):
     repository.send("POST", f"actions/workflows/{workflow}/dispatches", {"ref": "main", "inputs": inputs})
-
-
-def target_ids(targets):
-    """The ids in the targets a Worker was given as JSON. Invalid targets have none: the plan's check refuses them."""
-    try:
-        return {target["id"] for target in json.loads(targets)}
-    except (ValueError, TypeError, KeyError):
-        return set()
 
 
 def run_admission(delegation, arguments):

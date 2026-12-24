@@ -92,15 +92,25 @@ def check_baseline(schema, report):
         text = re.sub(old, lambda _, new=new: new, text, count=1)
     file = VERSION / Path(schema).with_name("baseline.json")
     file.write_text(text)
-    command = [sys.executable, "-m", "aklr", "validate", "--validators", "bench", "--num-trials", "1"]
     try:
-        subprocess.run([*command, "--out", report.resolve(), file.relative_to(VERSION)], cwd=VERSION)
+        # A fault of the machine is reported like one of the Baseline, but does not repeat.
+        problem = validation_problem(file, report / "first") and validation_problem(file, report / "second")
     finally:
         file.unlink()
+    if problem:
+        raise StepFailed(f"AKLR's validation cannot run the baseline of {schema}: {problem}")
+
+
+def validation_problem(file, report):
+    """Why AKLR's validation could not run the kernel in the schema file, or None."""
+    command = [sys.executable, "-m", "aklr", "validate", "--validators", "bench", "--num-trials", "1"]
+    done = subprocess.run([*command, "--out", report.resolve(), file.relative_to(VERSION)], cwd=VERSION)
+    if not (report / "report.json").is_file():
+        return f"it ended with {done.returncode} and without a report; the job's log has its output"
     (bench,) = json.loads((report / "report.json").read_text())["validators"]
     findings = [*bench["findings"], *bench["demotions"]]
-    if broken := [finding["detail"] for finding in findings if finding["code"] not in JUDGED]:
-        raise StepFailed(f"AKLR's validation cannot run the baseline of {schema}: {broken[0]}")
+    problems = [finding["detail"] for finding in findings if finding["code"] not in JUDGED]
+    return next(iter([*problems, *bench.get("skipped_schemas", {}).values()]), None)
 
 
 def run_git(*arguments):
