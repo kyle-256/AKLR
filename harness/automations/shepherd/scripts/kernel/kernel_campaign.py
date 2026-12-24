@@ -152,18 +152,17 @@ class KernelCampaign:
         start = SchemaFile.find_start(self.target)
         if start is None:
             path = self.agent.clone / self.target.starting_kernel
-            is_file = path.suffix == ".py"
-            files = (
-                self._read_kernel(self.agent, path.parent, path.name)
-                if is_file
-                else self._read_kernel(self.agent, path)
-            )
-            if not files:
+            if path.suffix == ".py":
+                # forge_task wants this name. The kernels of the kernel book have others.
+                files = {"kernel.py": self.agent.read(path)}
+            else:
+                files = self._read_kernel(self.agent, path)
+            if not files.get("kernel.py"):
                 raise CampaignError(f"there is no starting kernel at {self.target.starting_kernel}")
             return files
         return {source["path"]: source["content"] for source in start.kernel["sources"]}
 
-    def _read_kernel(self, sandbox, directory, name="*.py"):
+    def _read_kernel(self, sandbox, directory):
         """The files of the kernel in the directory, by name. A task's workspace has forge_task's driver beside them."""
         find = [
             "find",
@@ -171,7 +170,7 @@ class KernelCampaign:
             "-maxdepth",
             1,
             "-name",
-            name,
+            "*.py",
             "!",
             "-name",
             "driver.py",
