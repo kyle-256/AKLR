@@ -15,6 +15,7 @@ TRACELENS = Path("/tmp/tracelens")
 TRACES = Path("traces")
 NOT_SERVED = 3
 SERVER_LOG_LINES = 200
+LOAD_POLL = "GET /v1/loads"
 
 
 class WorkloadError(RuntimeError):
@@ -190,8 +191,9 @@ def print_last_server_log(out):
     """The end of the newest server's log, without the machine's name: the repository may be public."""
     logs = sorted(out.rglob("server.log"), key=lambda log: log.stat().st_mtime)
     if logs:
-        lines = logs[-1].read_text(errors="replace").splitlines()[-SERVER_LOG_LINES:]
-        print("\n".join(lines).replace(socket.gethostname(), "the machine"), flush=True)
+        # The profile polls the load many times a second, which would hide what the engine said last.
+        lines = [line for line in logs[-1].read_text(errors="replace").splitlines() if LOAD_POLL not in line]
+        print("\n".join(lines[-SERVER_LOG_LINES:]).replace(socket.gethostname(), "the machine"), flush=True)
 
 
 def describe_failure(done, results):
