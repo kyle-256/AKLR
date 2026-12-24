@@ -19,10 +19,22 @@ venv_site=$("$TOOLS/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_p
 echo "import site; site.addsitedir(\"$image_site\")" > "$venv_site/image.pth"
 export PATH=$TOOLS/venv/bin:$PATH AITER_USE_SYSTEM_TRITON=1 GPU_ARCHS=gfx950
 unset PYTHONHOME
-# AKLR serves no kernel that requires a newer toolchain than the installed one. The kernels of an inference request, which
-# has a branch, are therefore written on the AITER and the FlyDSL of the image, as its workload runs. All others are
-# compared with stack.json's AITER, as in CI.
-if [[ -z $CODE_BRANCH ]]; then
+# AKLR serves no kernel that requires a newer toolchain than the installed one. The kernels of an inference request, whose
+# next step is a run of a workload, are therefore written on the AITER and the FlyDSL that this workload runs on. All
+# others are compared with stack.json's AITER, as in CI.
+aiter_source=$(python3 - "$CODE/benchmarks/e2e_perf/recipes" <<'RECIPE'
+import json, os, sys
+from pathlib import Path
+next_step = json.loads(os.environ["NEXT_STEP"] or "null")
+if next_step is None:
+    print("stack")
+else:
+    model, gpu, framework, _ = next_step["targets"][0]["workload"].split("/")
+    (recipe,) = Path(sys.argv[1]).glob(f"*/{gpu}/{framework}/serving.{model}.json")
+    print(json.loads(recipe.read_text()).get("aiter", "image"))
+RECIPE
+)
+if [[ $aiter_source == stack ]]; then
   aiter=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["aiter"])' "$CODE/stack.json")
   retry pip install -q "amd-aiter @ git+https://github.com/ROCm/aiter.git@$aiter"
   python - "$aiter" <<'CHECK'

@@ -35,12 +35,13 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
   e.g. `[{"m":1},{"m":2}]`. Omit it for all Points. Keep it when you continue the target: with other Points it
   starts over, within the same time limit.
 - `starting_kernel`: the kernel to start from, as a path in this repository: a `kernel.py`, a directory with one, or the
-  file of another schema of the op, `.json`, whose kernel has the entry point `kernel.py::run`. The Worker's agent first adapts one written for other sizes. A schema with a kernel starts from that one and needs none, if it is
-  FlyDSL or Triton with the entry point `kernel.py::run`. Nor does a plain GEMM without a kernel, with no inputs but `a`,
-  `b` and `bias`. Every other schema does: when the request names none, choose one as `harness/scripts/forge_task/README.md` § Run a
-  campaign, step 1 says, and name it in `reason`. `advise.py` needs torch: where it cannot run, look under
-  `harness/scripts/kernel_book/sources/` and at the op's delivered kernels. Ask only when you find none. `backend` must
-  be its language. A HIP kernel cannot be one.
+  file of another schema of the op, `.json`, whose kernel has the entry point `kernel.py::run`. The Worker's agent first
+  adapts one written for other sizes, or for a similar op when no kernel of this op has the `backend`. A schema with a
+  kernel starts from that one and needs none, if it is FlyDSL or Triton with the entry point `kernel.py::run`. Nor does
+  a plain GEMM without a kernel, with no inputs but `a`, `b` and `bias`. Every other schema does: when the request names
+  none, choose one as `harness/scripts/forge_task/README.md` § Run a campaign, step 1 says, and name it in `reason`.
+  `advise.py` needs torch: where it cannot run, look under `harness/scripts/kernel_book/sources/` and at the op's
+  delivered kernels. Ask only when you find none. `backend` must be its language. A HIP kernel cannot be one.
 - `backend`: `flydsl` (default), `triton`, `gluon` or `tlx`. To start from a schema's own kernel under `impls/triton/`,
   also one written in Gluon, give `triton` or `tlx`.
 - `ranks`: an integer from 1 to 8, the GPUs the schema's kernel runs on. Default 1. A node has 8. Where the op's
