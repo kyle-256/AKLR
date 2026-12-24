@@ -91,24 +91,34 @@ class WorkloadCli:
     def export_schemas(self, version, language, changed=None):
         """Add to VERSION schemas without a kernel for the called Points that no file has. Returns the Points by path.
 
-        `changed` limits them to the ops with one of these files.
+        `changed` limits them to the ops with one of these files. Their called Points count as well when a schema
+        without a kernel has them already, as after a fix of an interface.
         """
         calls, schemas = self.directory / "calls", self.directory / "schemas"
         self.export_calls(version, calls)
-        run_in_version("export", "aklr", "export", "--from", calls, "--to", schemas, "--language", language)
-        added = {}
+        existing = {} if changed is None else take_empty_schemas(changed)
+        try:
+            run_in_version(
+                "export", "aklr", "export", "--from", calls, "--to", schemas, "--language", language
+            )
+        finally:
+            for path, text in existing.items():
+                (VERSION / path).write_text(text)
+        exported = {}
         for file in sorted(schemas.rglob("*.json")):
             path = file.relative_to(schemas)
             op = find_op(path.parts[0])
             if changed is None or any(Path(name).is_relative_to(op) for name in changed):
-                target = op.parent / path
-                (VERSION / target).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(file, VERSION / target)
-                workloads = json.loads(file.read_text())["workloads"]
-                added[str(target)] = [workload["axes"] for workload in workloads]
-        if added:
+                points = read_points(file.read_text())
+                target = find_schema(existing, path.parent.name, points)
+                if not target:
+                    target = op.parent / path
+                    (VERSION / target).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(file, VERSION / target)
+                exported[str(target)] = points
+        if exported:
             run_in_version("export check", "aklr", "export", "check")
-        return added
+        return exported
 
     def accuracy(self):
         """The verdict of the accuracy benchmark on the accumulated version, `pass` when it holds."""
@@ -185,6 +195,34 @@ def find_op(name):
     if len(found) != 1:
         raise StepFailed(f"{len(found)} directories under aklr/plugins hold the op {name}")
     return found[0].relative_to(VERSION)
+
+
+def take_empty_schemas(changed):
+    """Remove the schemas without a kernel of the ops with a changed file. Returns their texts by path."""
+    texts = {}
+    for file in sorted((VERSION / "aklr/plugins").rglob("impls/**/*.json")):
+        path = file.relative_to(VERSION)
+        op = Path(str(path).split("/impls/")[0])
+        text = file.read_text()
+        if (
+            any(Path(name).is_relative_to(op) for name in changed)
+            and not json.loads(text)["kernel"]["sources"]
+        ):
+            texts[path] = text
+            file.unlink()
+    return texts
+
+
+def find_schema(texts, name, points):
+    """The path of the schema of that name that has all the Points, or None."""
+    for path, text in texts.items():
+        if path.parent.name == name and all(point in read_points(text) for point in points):
+            return path
+    return None
+
+
+def read_points(schema_text):
+    return [workload["axes"] for workload in json.loads(schema_text)["workloads"]]
 
 
 def print_last_server_log(out):

@@ -19,6 +19,7 @@ FIELDS = {
 }
 OP = "aklr/plugins/sglang/layers/moe_gate"
 SCHEMA = "moe_gate/impls/flydsl/moe_gate_n8/0a.json"
+EMPTY_SCHEMA = '{"contract_id": "moe_gate@1.0", "kernel": {"sources": []}, "workloads": [{"axes": {"m": 8}}]}'
 
 
 @pytest.mark.parametrize(
@@ -57,9 +58,26 @@ def job(monkeypatch, tmp_path):
     return tmp_path
 
 
-def run(monkeypatch, exported, failing=None, **changes):
+def run(monkeypatch, exported, failing=None, baseline_finding="not_faster", **changes):
     """Run the worker, whose workload exports the given schemas. Returns the saved result."""
     commands = []
+    run_program = subprocess.run
+
+    def run_validation(command, **options):
+        if "validate" not in command:
+            return run_program(command, **options)
+        commands.append("baseline")
+        kernel = json.loads(Path("version", command[-1]).read_text())["kernel"]["sources"][0]["content"]
+        assert '"moe_gate@1.0"' in kernel
+        report = Path(command[command.index("--out") + 1])
+        report.mkdir(parents=True)
+        bench = {
+            "findings": [{"code": "no_qualifying_workload", "detail": "none was faster"}],
+            "demotions": [{"code": baseline_finding, "detail": "got FileStore"}],
+        }
+        (report / "report.json").write_text(json.dumps({"validators": [bench]}))
+
+    monkeypatch.setattr(plugin_worker.subprocess, "run", run_validation)
 
     def run_in_version(name, *command):
         commands.append(name)
@@ -71,7 +89,7 @@ def run(monkeypatch, exported, failing=None, **changes):
             for path in exported:
                 file = Path(command[command.index("--to") + 1], path)
                 file.parent.mkdir(parents=True)
-                file.write_text('{"workloads": [{"axes": {"m": 8}}]}')
+                file.write_text(EMPTY_SCHEMA)
 
     for module in (plugin_worker, workload_cli):
         monkeypatch.setattr(module, "run_in_version", run_in_version)
@@ -90,11 +108,27 @@ def test_an_interface_that_the_workload_calls_is_kept_with_its_schemas(job, monk
     Path("version/aklr.egg-info").touch()
     code, result, commands = run(monkeypatch, [SCHEMA, "other/impls/flydsl/x/1.json"])
     assert code == 0 and result["goal_met"]
-    assert commands == ["hook tests", "workload", "export", "export check"]
+    assert commands == ["hook tests", "workload", "export", "export check", "baseline"]
     assert result["details"]["schemas"] == {f"{OP.rsplit('/', 1)[0]}/{SCHEMA}": [{"m": 8}]}
     patch = Path("results/commit.patch").read_text()
     assert "contract.py" in patch and "0a.json" in patch and "1.json" not in patch
     assert "egg-info" not in patch
+
+
+def test_a_fix_of_an_interface_counts_with_the_schema_it_has(job, monkeypatch):
+    existing = Path("version", OP, "impls/flydsl/moe_gate_n8/committed.json")
+    existing.parent.mkdir(parents=True)
+    existing.write_text(EMPTY_SCHEMA)
+    _, result, _ = run(monkeypatch, [SCHEMA])
+    assert result["goal_met"] and list(result["details"]["schemas"]) == [str(existing.relative_to("version"))]
+    assert [file.name for file in existing.parent.iterdir()] == ["committed.json"]
+
+
+@pytest.mark.parametrize("finding", ["candidate_raised", "platform_fault"])
+def test_an_interface_whose_baseline_cannot_run_is_not_kept(job, monkeypatch, finding):
+    code, result, _ = run(monkeypatch, [SCHEMA], baseline_finding=finding)
+    assert code == 0 and result["goal_met"] is False and "FileStore" in result["details"]["reason"]
+    assert not Path("results/commit.patch").exists()
 
 
 def test_an_interface_that_the_workload_does_not_call_is_not_kept(job, monkeypatch):

@@ -64,6 +64,8 @@ back:
 - **Baseline:** what this workload runs today for the whole replaced part, as the engine calls it. A slower path makes
   every later speedup false.
 - **Several ranks:** set `ranks` and use `DistOpReference` and `DistOpBaseline`. Every rank must take the same decision.
+  AKLR's validation joins the ranks through a file, and aiter's custom all-reduce needs a `TCPStore`: a baseline that
+  builds it wraps that in `tcp_default_store`, as `aklr/plugins/vllm/models/minimax_m3/tp_store.py` has it.
 - **Test input:** a small Point in the plugin's `SMALL_POINTS`. The kernel, reference and baseline get no unit test.
 
 `aklr/core/runtime/` is not changed for a plugin. Other behavior under `aklr/` is written test-first.

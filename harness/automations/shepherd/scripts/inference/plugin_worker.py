@@ -4,9 +4,11 @@ The agent's code runs here, in a job without secrets. Nothing is committed unles
 """
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -21,6 +23,14 @@ from inference.workload_cli import VersionFailed, WorkloadCli
 AGENT_PATCH = Path("plugin/plugin.patch")
 CALLS = "calls.json"
 ALLOWED = ("aklr/plugins/", "tests/plugins/")
+# AKLR's findings that a kernel's outputs or its speed were judged, so it ran.
+JUDGED = {"wrong_outputs", "numeric_mismatch", "regressed", "not_faster", "no_qualifying_workload"}
+BASELINE_KERNEL = """from aklr.core.contract.registry import ContractRegistry
+
+
+def run(**call):
+    return ContractRegistry.default().get("{contract}").baseline.baseline(**call)
+"""
 
 
 class PluginCheck:
@@ -48,6 +58,9 @@ class PluginCheck:
             raise StepFailed(
                 f"no call reached the new interface with a Point to export; {CALLS} has those that AKLR saw"
             )
+        self._stage("running the baseline")
+        for schema in added:
+            check_baseline(schema, self.directory / "validation" / Path(schema).stem)
         return added
 
     def _stage(self, name):
@@ -58,6 +71,36 @@ class PluginCheck:
         identity = ["-c", "user.name=AKLR shepherd", "-c", "user.email=shepherd@users.noreply.github.com"]
         tree = run_git("write-tree")
         return Version(run_git(*identity, "commit-tree", tree, "-p", "HEAD", "-m", "interface"))
+
+
+def check_baseline(schema, report):
+    """Raise StepFailed when AKLR's validation cannot run the op's Baseline, which every kernel is compared with.
+
+    It validates a kernel that calls the Baseline. Whether that one is accurate or fast says nothing here.
+    """
+    text = (VERSION / schema).read_text()
+    kernel = BASELINE_KERNEL.format(contract=json.loads(text)["contract_id"])
+    # AKLR accepts only its own layout of a schema's text, so everything else stays as it is.
+    sources = textwrap.indent(
+        json.dumps([{"path": "kernel.py", "content": kernel}], indent=2), "    "
+    ).strip()
+    for old, new in {
+        r'"language": "\w+"': '"language": "flydsl"',
+        r'"entry_point": "[^"]+"': '"entry_point": "kernel.py::run"',
+        r'"sources": \[\]': f'"sources": {sources}',
+    }.items():
+        text = re.sub(old, lambda _, new=new: new, text, count=1)
+    file = VERSION / Path(schema).with_name("baseline.json")
+    file.write_text(text)
+    command = [sys.executable, "-m", "aklr", "validate", "--validators", "bench", "--num-trials", "1"]
+    try:
+        subprocess.run([*command, "--out", report.resolve(), file.relative_to(VERSION)], cwd=VERSION)
+    finally:
+        file.unlink()
+    (bench,) = json.loads((report / "report.json").read_text())["validators"]
+    findings = [*bench["findings"], *bench["demotions"]]
+    if broken := [finding["detail"] for finding in findings if finding["code"] not in JUDGED]:
+        raise StepFailed(f"AKLR's validation cannot run the baseline of {schema}: {broken[0]}")
 
 
 def run_git(*arguments):

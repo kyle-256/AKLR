@@ -128,7 +128,8 @@ it needs. Go on with the rest.
 
 `plugin_campaign` takes one target: `id` (`plugin-<hotspot id>`), `workload`, `concurrency`, `hotspot` (the hotspot's object
 from `hotspots.json`, unchanged), `findings` (what earlier tries showed, a text) and `language` (`flydsl` by default, `triton` or `hip`). It commits the interface with its
-schemas only when the workload calls it. When it did not, never start kernel work on it. Read `results/calls.json` of the run,
+schemas only when the workload calls it and AKLR's validation can run its baseline. When it did not, never start kernel work
+on it. A baseline that cannot run is named in `reason` of the results: pass it on in `findings`. Read `results/calls.json` of the run,
 the calls that AKLR's routes and ops saw and how each ended, and try once more with `findings`: one that is absent there was
 never called, so the interface has to attach to another function of the hotspot's `stack`, and `out_of_contract` or another
 reason says what declined it. Where the hotspot has no `stack`, an earlier diagnosis wrote it: say in `findings` that the
