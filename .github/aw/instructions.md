@@ -49,7 +49,7 @@ Actions drives fixed processes, such as releases and stack upgrades, directly. T
 - **Follow-up**: driven by events. The end of a Worker run triggers `shepherd-events.yml`, which wakes Shepherd once if
   a target has not reached its goal. Every run end also checks the runs of the last week for missed events, and the
   schedule every 6 hours is only a fallback. After at most 3 follow-ups Shepherd asks a person to decide. Runs that a
-  person dispatched directly, paused or cancelled do not wake it. A run that was cancelled without a control command (a
+  person paused or cancelled do not wake it, and neither do those that a person dispatched directly, except with `step`. A run that was cancelled without a control command (a
   timeout, or on the GitHub page) wakes Shepherd only to ask a person to decide, and is not followed up automatically.
 - **Stop requests**: `/shepherd cancel <run_id>` or closing the issue. They also work while Shepherd is planning, and
   the Worker checks once more before it takes a GPU.

@@ -43,10 +43,14 @@ Change the kernel in {kernel} until these commands, run from here, both accept i
 {prepare}
 {stress}
 
-The last lines of the first name the Points that failed. Delete {task} before each try. The kernel may have been written
-for other sizes or options of the same op: keep its structure, and change only what the present schema needs. It has to be
-correct on every Point first, and then as fast as it was. Do not change the schema, AKLR or forge_task. The book on
-kernels is harness/skills/kernel-optimization-book/SKILL.md.
+The last lines of the first name the Points that failed. Delete {task} before each try. A kernel that was written for
+other sizes or options of the same op keeps its structure: change only what the present schema needs. One that was written
+for another op is only an example of the language and of a plan: write the kernel of the present schema, whose reference
+says what it computes, and take from the example what fits. The kernel has to be correct on every Point. An optimization
+loop makes it fast afterwards. Do not change the schema, AKLR or forge_task. The book on kernels is
+harness/skills/kernel-optimization-book/SKILL.md.
+
+Nobody reads your questions. Decide yourself, and end only when both commands accept the kernel.
 
 A call that `stress:` says differs from the call alone is a race: often a wait that does not cover a load, a fold that
 polls other workgroups, or scratch memory that two calls share. Find it by changing one wait or one option at a time.
