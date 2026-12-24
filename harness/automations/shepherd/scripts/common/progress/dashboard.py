@@ -16,7 +16,7 @@ from common.runs.command import last_applied_action
 from common.runs.worker_run import WorkerRuns
 
 MARKER = "<!-- aklr-shepherd-dashboard -->"
-MAX_RUNS = 10
+MAX_RUNS = 30
 
 
 def refresh_dashboard(repository, issue):
