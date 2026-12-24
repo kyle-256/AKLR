@@ -129,6 +129,8 @@ jobs:
         # A target that is not simulated has `simulate: null`.
         if: contains(toJSON(matrix.targets.*.simulate), 'null')
         timeout-minutes: 60
+        env:
+          CODE_BRANCH: ${{ inputs.branch }}
         run: bash "$SCRIPTS/install_tools.sh"
       # These three steps are the same in every campaign. They are no local action, because the host of the GPU runner,
       # which looks an action up, has no checkout.

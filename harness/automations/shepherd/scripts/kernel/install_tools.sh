@@ -19,14 +19,19 @@ venv_site=$("$TOOLS/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_p
 echo "import site; site.addsitedir(\"$image_site\")" > "$venv_site/image.pth"
 export PATH=$TOOLS/venv/bin:$PATH AITER_USE_SYSTEM_TRITON=1 GPU_ARCHS=gfx950
 unset PYTHONHOME
-aiter=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["aiter"])' "$CODE/stack.json")
-retry pip install -q "amd-aiter @ git+https://github.com/ROCm/aiter.git@$aiter"
-python - "$aiter" <<'CHECK'
+# AKLR serves no kernel that requires a newer toolchain than the installed one. The kernels of an inference request, which
+# has a branch, are therefore written on the AITER and the FlyDSL of the image, as its workload runs. All others are
+# compared with stack.json's AITER, as in CI.
+if [[ -z $CODE_BRANCH ]]; then
+  aiter=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["aiter"])' "$CODE/stack.json")
+  retry pip install -q "amd-aiter @ git+https://github.com/ROCm/aiter.git@$aiter"
+  python - "$aiter" <<'CHECK'
 import json, sys
 from importlib.metadata import distribution
 installed = json.loads(distribution("amd-aiter").read_text("direct_url.json"))["vcs_info"]["commit_id"]
 assert installed == sys.argv[1], f"AITER is at {installed}"
 CHECK
+fi
 retry pip install -q -e "$AKLR" -e "$AKLR/harness/kernelforge" "ruff==0.15.12"
 [[ $(python -c 'import triton; print(triton.__version__)') == "$image_triton" ]] ||
   { echo "the image's Triton $image_triton changed"; exit 1; }
