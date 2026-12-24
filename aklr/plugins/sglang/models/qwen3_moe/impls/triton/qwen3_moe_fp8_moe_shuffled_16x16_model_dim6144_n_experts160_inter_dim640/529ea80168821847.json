@@ -143,7 +143,7 @@
         "n_tokens": 64
       },
       "accuracy": "passed",
-      "speedup": 1.189,
+      "speedup": 1.175,
       "microseconds": 296.0
     }
   ],
