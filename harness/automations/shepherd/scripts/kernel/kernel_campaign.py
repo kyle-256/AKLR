@@ -461,8 +461,10 @@ class KernelCampaign:
         return None, None
 
     def _restore(self, archive):
+        # As root, tar gives the files their saved owner, which the sandbox may not have.
+        extract = ["tar", "--no-same-owner", "-xzf", "-", "-C", self.agent.directory]
         with open(archive, "rb") as file:
-            process = self.agent.start(["tar", "-xzf", "-", "-C", self.agent.directory], stdin=file)
+            process = self.agent.start(extract, stdin=file)
             if process.wait():
                 raise CampaignError("the saved state could not be restored")
 
