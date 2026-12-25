@@ -346,7 +346,11 @@ class KernelCampaign:
         guides = sorted((TOOLS / "review_guides").glob("*.md")) if is_flydsl else []
         review = [option for guide in guides for option in ("--review-guide", guide)]
         finalize = [*forge, "forge-finalize", *workspace, *AGENT_OPTIONS, *lint, *review]
-        self._step("reviewing", finalize, hours=2.5)
+        if not self._step("reviewing", finalize, hours=2.5, is_required=False):
+            # As when its edits made the kernel slower. The best kernel is then delivered as the loop left it, formatted.
+            self._step("restoring the best kernel", reset, hours=0.05)
+            sources = [self.workspace / name for name in self._read_kernel(self.agent, self.workspace)]
+            self._step("formatting", [*shlex.split(ruff.format("format")), *sources], hours=0.05)
         for name in REVIEW_REPORTS:
             (self.logs / name).write_text(self.agent.read(self.experiments / name))
         # A round of the loop can have brought a race in. The validation measures what is left of the speedup.

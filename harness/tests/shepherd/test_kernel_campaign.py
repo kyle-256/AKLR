@@ -272,10 +272,17 @@ def test_a_loop_that_crashes_twice_without_a_round_is_given_up(campaign):
         campaign(crash, crash).run()
 
 
+def test_a_kernel_whose_review_delivered_nothing_is_formatted_and_delivered(campaign):
+    session = {"rounds": [1.3], "ends": "directions_exhausted"}
+    assert campaign(session, failing="forge-finalize").run().status == "success"
+    after = campaign.commands().split("forge-finalize", 1)[1]
+    assert after.index("ruff format") < after.index("prepare") < after.index("publish")
+
+
 def test_a_retry_after_the_loop_repeats_only_the_later_steps(campaign):
     session = {"rounds": [1.3], "ends": "directions_exhausted"}
-    with pytest.raises(CampaignError, match="reviewing"):
-        campaign(session, failing="forge-finalize").run()
+    with pytest.raises(CampaignError, match="publish"):
+        campaign(session, path="aklr/plugins/aiter/other/impls/flydsl/gemm/1b.json").run()
     assert campaign().run().status == "success"
     assert campaign.commands().count("prepare") == 1 and "loop forge_loop" not in campaign.commands()
 
