@@ -17,7 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 from inference import inference_worker, prepare
 from inference.inference_scenario import InferenceScenario
 from inference.inference_worker import Round
-from inference.version import Candidate, Version
+from inference.version import VERSION, Candidate, Version
 from inference.workload_cli import NotMeasured, NotServed, VersionFailed, WorkloadError
 
 REQUEST = "comment-7"
@@ -128,15 +128,16 @@ class Request:
         self.goal_met = result["goal_met"]
         return result["details"]
 
-    def add_interface(self, path):
+    def add_interface(self, path, text="op\n"):
         """What a plugin run does meanwhile: a commit of its own on the request's branch."""
         checkout = self.directory / "plugin"
         subprocess.run(["git", "clone", "-qb", BRANCH, self.origin, checkout], check=True)
-        (checkout / path).parent.mkdir(parents=True)
-        (checkout / path).write_text("op\n")
+        (checkout / path).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / path).write_text(text)
         git(checkout, "add", ".")
         git(checkout, "commit", "-qm", "op")
         git(checkout, "push", "-q")
+        shutil.rmtree(checkout)
 
     def commit(self):
         script = SCRIPTS / "inference/commit_version.sh"
@@ -579,6 +580,26 @@ def test_the_commit_keeps_what_another_worker_added_meanwhile(request_):
     assert request_.commit().returncode == 0
     assert json.loads(Path("round.json").read_text())["commit"] == measured
     assert git(request_.origin, "rev-parse", BRANCH) == tip
+
+
+def test_ops_that_were_added_at_once_keep_their_points_in_the_shared_list(request_):
+    def list_points(*ops):
+        entries = [f'    Point(\n        op="{op}",\n        axes=4,\n    ),\n' for op in ops]
+        return f"POINTS = (\n{''.join(entries)})\n"
+
+    cases = "tests/plugins/sglang/cases.py"
+    request_.run(simulate={})
+    request_.add_interface(cases, list_points("old"))
+    request_.prepare(simulate={"a": 0.05})
+    assert inference_worker.main() == 0
+    (VERSION / cases).write_text(list_points("old", "mine"))
+    with open("results/commit.patch", "a") as patch:
+        patch.write(git(VERSION, "diff", "--", cases) + "\n")
+    request_.add_interface(cases, list_points("old", "theirs"))
+    done = request_.commit()
+    assert done.returncode == 0, done.stderr
+    merged = git(request_.origin, "show", f"{BRANCH}:{cases}") + "\n"
+    assert merged in (list_points("old", "mine", "theirs"), list_points("old", "theirs", "mine"))
 
 
 def test_a_change_that_conflicts_with_another_worker_is_not_committed(request_):

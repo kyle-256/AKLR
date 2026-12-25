@@ -26,6 +26,10 @@ if [[ -z $commit && -s results/commit.patch ]]; then
   git -C "$checkout" commit --quiet -m "$(jq -er .details.summary "$result")" -m "$mark"
 fi
 commit=${commit:-$(git -C "$checkout" rev-parse HEAD)}
-git -C "$checkout" merge --quiet --no-edit "$tip" >&2
+# Every new op appends its Point to this list. Of those that were added at once all are kept, each in one piece.
+attributes=$(mktemp)
+echo 'tests/plugins/*/cases.py merge=union' > "$attributes"
+git -C "$checkout" -c core.attributesFile="$attributes" -c merge.conflictStyle=diff3 \
+  merge --quiet --no-edit "$tip" >&2
 git -C "$checkout" push --quiet origin "HEAD:refs/heads/$branch"
 jq --arg commit "$commit" '.details + {commit: $commit}' "$result"
