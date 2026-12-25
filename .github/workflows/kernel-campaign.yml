@@ -74,7 +74,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CODE_BRANCH: ${{ inputs.branch }}
           DELIVER: ${{ inputs.deliver }}
-          NEXT_STEP: ${{ inputs.then }}
         run: |
           commit=$(python3 "$SCRIPTS/code_under_work.py")
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -132,6 +131,7 @@ jobs:
         if: contains(toJSON(matrix.targets.*.simulate), 'null')
         timeout-minutes: 60
         env:
+          CODE_BRANCH: ${{ inputs.branch }}
           NEXT_STEP: ${{ inputs.then }}
         run: bash "$SCRIPTS/install_tools.sh"
       # These three steps are the same in every campaign. They are no local action, because the host of the GPU runner,

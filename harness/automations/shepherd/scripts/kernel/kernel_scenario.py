@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from common.github import as_code
 from common.scenario import Outcome, Scenario, Target
+from kernel.aiter_source import aiter_source
 from kernel.schema_file import CODE, SchemaFile
 
 NODE_DEVICES = 8
@@ -156,6 +157,10 @@ class KernelScenario(Scenario):
         if not branch:
             return ""
         return f"The code under work is {as_code(branch)} at {as_code(os.environ['CODE_COMMIT'])}."
+
+    def check_inputs(self, inputs):
+        super().check_inputs(inputs)
+        aiter_source(CODE, inputs.get("branch"), inputs.get("then"))
 
     def group_targets(self, targets):
         """Fill one node after the other, in the order of the targets.

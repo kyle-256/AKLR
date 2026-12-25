@@ -46,8 +46,7 @@ Change the kernel in {kernel} until these commands, run from here, both accept i
 The last lines of the first name the Points that failed. Delete {task} before each try. A kernel that was written for
 other sizes or options of the same op keeps its structure: change only what the present schema needs. One that was written
 for another op is only an example of the language and of a plan: write the kernel of the present schema, whose reference
-says what it computes, and take from the example what fits. The kernel has to be correct on every Point. An optimization
-loop makes it fast afterwards. Do not change the schema, AKLR or forge_task. The book on kernels is
+says what it computes, and take from the example what fits. The kernel has to be correct on every Point. {speed} Do not change the schema, AKLR or forge_task. The book on kernels is
 harness/skills/kernel-optimization-book/SKILL.md.
 
 Nobody reads your questions. Decide yourself, and end only when both commands accept the kernel.
@@ -56,6 +55,8 @@ A call that `stress:` says differs from the call alone is a race: often a wait t
 polls other workgroups, or scratch memory that two calls share. Find it by changing one wait or one option at a time.
 harness/skills/kernel-optimization-book/gemm/datapath.md § 4 and gemm/wait_free_fold.md have those that kernels here had.
 """
+BEFORE_THE_LOOP = "An optimization loop makes it fast afterwards."
+AFTER_THE_LOOP = "It is already optimized, and nothing makes it faster afterwards: keep it as fast as it is."
 AGENT_OPTIONS = ("--model", MODEL, "--agent-timeout-sec", 2700)
 DELIVERED_FILE = re.compile(r"aklr/plugins/[\w/.-]+/impls/\w+/\w+/[0-9a-f]+\.json")
 WHY_THE_LOOP_ENDED = {
@@ -141,7 +142,7 @@ class KernelCampaign:
 
     def _prepare(self, hours_used):
         self._step("checking the model", ["claude", "-p", "reply ok", "--model", MODEL], hours=0.1)
-        start = self._make_correct(self._copy_start())
+        start = self._make_correct(self._copy_start(), BEFORE_THE_LOOP)
         # A fresh clone, because the agent could have changed it.
         self.agent.prepare()
         self._step("preparing", self._write_task(self.agent, start, self.task))
@@ -196,12 +197,14 @@ class KernelCampaign:
 
     # The check of a kernel, before the loop and after it.
 
-    def _make_correct(self, kernel):
+    def _make_correct(self, kernel, speed):
         """The kernel, which the agent first repairs where it is wrong. The checker then holds the task it passed."""
         if self._is_correct(kernel):
             return kernel
         # forge_task wrote the kernel itself where it was given none.
-        kernel = self._repair(kernel or self._read_kernel(self.checker, self.checked_task / "workspace"))
+        kernel = self._repair(
+            kernel or self._read_kernel(self.checker, self.checked_task / "workspace"), speed
+        )
         if not self._is_correct(kernel):
             raise CampaignError("the kernel is still wrong after the agent's repair")
         return kernel
@@ -231,7 +234,7 @@ class KernelCampaign:
             return False
         raise CampaignError(f"{stage} failed")
 
-    def _repair(self, kernel):
+    def _repair(self, kernel, speed):
         task = self.agent.directory / "repair"
         prepare = self._write_task(self.agent, kernel, task)
         directory = self.agent.directory / "starting_kernel"
@@ -240,9 +243,11 @@ class KernelCampaign:
             task=task,
             prepare=shlex.join(map(str, prepare)),
             stress=shlex.join(map(str, stress_command(task))),
+            speed=speed,
         )
         agent = ["claude", "-p", prompt, "--model", MODEL, "--dangerously-skip-permissions"]
-        self._step("repairing the kernel", agent, hours=REPAIR_HOURS)
+        # What it left is checked in any case: it may be done when its time is up.
+        self._step("repairing the kernel", agent, hours=REPAIR_HOURS, is_required=False)
         return self._read_kernel(self.agent, directory)
 
     # Steps 2 to 4.
@@ -343,7 +348,7 @@ class KernelCampaign:
         for name in REVIEW_REPORTS:
             (self.logs / name).write_text(self.agent.read(self.experiments / name))
         # A round of the loop can have brought a race in. The validation measures what is left of the speedup.
-        self._make_correct(self._read_kernel(self.agent, self.workspace))
+        self._make_correct(self._read_kernel(self.agent, self.workspace), AFTER_THE_LOOP)
         if is_flydsl:
             self._distill(forge, workspace)
         return self._publish()

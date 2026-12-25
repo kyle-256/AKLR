@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shephe
 
 from common.scenario import Outcome, Result
 from kernel import kernel_scenario, schema_file
+from kernel.aiter_source import aiter_source
 from kernel.kernel_scenario import KernelScenario, KernelTarget
 
 
@@ -35,6 +36,38 @@ def test_a_target_with_one_gpu_gets_its_own_job_once_there_is_a_runner_for_it(mo
     monkeypatch.setenv("SINGLE_GPU_RUNNER", "aklr-gpu-mi355x-1")
     assert plan(monkeypatch, tmp_path, targets) == [["b", "d"], ["a"], ["c"]]
     assert plan(monkeypatch, tmp_path, targets[:1]) == [["a"]]
+
+
+def write_recipe(root, framework, recipe):
+    path = root / f"benchmarks/e2e_perf/recipes/Org/mi355x/{framework}/serving.model.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(recipe))
+
+
+def next_step(workload):
+    return json.dumps({"workflow": "inference-campaign", "targets": [{"workload": workload}]})
+
+
+def test_the_kernels_of_a_request_are_written_on_the_aiter_of_its_workload(tmp_path):
+    write_recipe(tmp_path, "sglang", {})
+    write_recipe(tmp_path, "vllm", {"aiter": "stack"})
+    branch = "shepherd/inference-1"
+    assert aiter_source(tmp_path, branch, next_step("model/mi355x/sglang/8k1k")) == "image"
+    assert aiter_source(tmp_path, branch, next_step("model/mi355x/vllm/8k1k")) == "stack"
+    assert aiter_source(tmp_path, "", "") == "stack"
+    for step in ("", next_step("other/mi355x/vllm/8k1k"), next_step("model"), '{"targets": []}'):
+        with pytest.raises(ValueError, match="then"):
+            aiter_source(tmp_path, branch, step)
+
+
+def test_a_plan_on_a_branch_without_a_next_step_is_refused_with_the_reason(monkeypatch, tmp_path):
+    targets = json.dumps([{"id": "a", "simulate": "success"}])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("INPUTS", json.dumps({"targets": targets, "branch": "shepherd/inference-1"}))
+    monkeypatch.setenv("GITHUB_SHA", "0" * 40)
+    with pytest.raises(SystemExit):
+        KernelScenario().main(["plan"])
+    assert "needs `then`" in json.loads((tmp_path / "plan.json").read_text())["refused"]
 
 
 def write_schema(

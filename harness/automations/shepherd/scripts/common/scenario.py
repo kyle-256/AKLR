@@ -116,6 +116,10 @@ class Scenario:
         """
         return [[target] for target in targets]
 
+    def check_inputs(self, inputs):
+        """Check the workflow's inputs other than the targets. Raise ValueError to refuse the plan."""
+        check_next_step(inputs.get("then"))
+
     def report_columns(self, target, result):
         """More columns for the target's row in the report, by heading. `result` is None when it has none."""
         return {}
@@ -155,7 +159,7 @@ class Scenario:
         try:
             targets = self._parse_targets(inputs["targets"])
             groups = self.group_targets(targets)
-            check_next_step(inputs.get("then"))
+            self.check_inputs(inputs)
         except ValueError as error:
             PLAN_FILE.write_text(json.dumps({**plan, "refused": str(error)}, indent=2) + "\n")
             sys.exit(f"The plan was refused: {error}")

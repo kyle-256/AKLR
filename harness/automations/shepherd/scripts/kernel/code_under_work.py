@@ -34,6 +34,4 @@ if __name__ == "__main__":
     branch = os.environ["CODE_BRANCH"]
     if branch and os.environ["DELIVER"] == "true":
         sys.exit("The kernels of a work branch are delivered with its inference request, not by this run")
-    if branch and not os.environ["NEXT_STEP"]:
-        sys.exit("A run on a work branch needs `then`: its workload says which AITER the kernels run on")
     print(resolve_commit(Repository(os.environ["GITHUB_REPOSITORY"]), branch, os.environ["GITHUB_SHA"]))
