@@ -42,6 +42,7 @@ Escalate conflicting tradeoffs and changes to the authorized scope.
   none, choose one as `harness/scripts/forge_task/README.md` § Run a campaign, step 1 says, and name it in `reason`.
   `advise.py` needs torch: where it cannot run, look under `harness/scripts/kernel_book/sources/` and at the op's
   delivered kernels. Ask only when you find none. `backend` must be its language. A HIP kernel cannot be one.
+  A kernel that a Worker of this round wrote is not in the branch until the round is measured: it cannot be one yet.
 - `backend`: `flydsl` (default), `triton`, `gluon` or `tlx`. To start from a schema's own kernel under `impls/triton/`,
   also one written in Gluon, give `triton` or `tlx`.
 - `ranks`: an integer from 1 to 8, the GPUs the schema's kernel runs on. Default 1. A node has 8. Where the op's
