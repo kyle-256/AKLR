@@ -255,6 +255,23 @@ def test_an_exported_schema_goes_to_the_op_it_belongs_to(cli, exported):
     assert "workload served" in " ".join(map(str, cli.commands[0]))
 
 
+@pytest.mark.parametrize(
+    ("changed", "route", "is_exported"),
+    [
+        ("aklr/plugins/aiter/provider/moe/api.py", "", True),
+        # A route of another plugin that serves its call with an op that AKLR has already.
+        ("aklr/plugins/sglang/route.py", "from aklr.plugins.aiter.provider.moe.api import moe", True),
+        ("aklr/plugins/sglang/route.py", "from aklr.plugins.aiter.provider.moe_topk.api import topk", False),
+        ("tests/plugins/sglang/test_route.py", "from aklr.plugins.aiter.provider.moe.api import moe", False),
+    ],
+)
+def test_an_interface_exports_only_the_ops_it_serves(cli, exported, changed, route, is_exported):
+    add_op("aklr/plugins/aiter/provider/moe")
+    (VERSION / changed).parent.mkdir(parents=True, exist_ok=True)
+    (VERSION / changed).write_text(route)
+    assert bool(cli.cli.export_schemas(Version("0"), "flydsl", [changed])) == is_exported
+
+
 @pytest.mark.parametrize("ops", [[], ["aklr/plugins/aiter/moe", "aklr/plugins/sglang/moe"]])
 def test_an_exported_schema_without_one_place_is_an_error(cli, exported, ops):
     for op in ops:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -91,12 +92,13 @@ class WorkloadCli:
     def export_schemas(self, version, language, changed=None):
         """Add to VERSION schemas without a kernel for the called Points that no file has. Returns the Points by path.
 
-        `changed` limits them to the ops with one of these files. Their called Points count as well when a schema
-        without a kernel has them already, as after a fix of an interface.
+        `changed` limits them to the ops of an interface's changed files. Their called Points count as well when a
+        schema without a kernel has them already, as after a fix of an interface.
         """
+        ops = None if changed is None else ops_of_interface(changed)
         calls, schemas = self.directory / "calls", self.directory / "schemas"
         self.export_calls(version, calls)
-        existing = {} if changed is None else take_empty_schemas(changed)
+        existing = {} if ops is None else take_empty_schemas(ops)
         try:
             run_in_version(
                 "export", "aklr", "export", "--from", calls, "--to", schemas, "--language", language
@@ -108,7 +110,7 @@ class WorkloadCli:
         for file in sorted(schemas.rglob("*.json")):
             path = file.relative_to(schemas)
             op = find_op(path.parts[0])
-            if changed is None or any(Path(name).is_relative_to(op) for name in changed):
+            if ops is None or op in ops:
                 points = read_points(file.read_text())
                 target = find_schema(existing, path.parent.name, points)
                 if not target:
@@ -197,17 +199,27 @@ def find_op(name):
     return found[0].relative_to(VERSION)
 
 
-def take_empty_schemas(changed):
-    """Remove the schemas without a kernel of the ops with a changed file. Returns their texts by path."""
+def ops_of_interface(changed):
+    """The directories of the ops that the changed files belong to. A route outside an op serves those it imports."""
+    plugins = Path("aklr/plugins")
+    ops = {contract.parent.relative_to(VERSION) for contract in (VERSION / plugins).rglob("contract.py")}
+    found = set()
+    for path in map(Path, changed):
+        own = {op for op in ops if path.is_relative_to(op)}
+        if not own and path.is_relative_to(plugins) and path.suffix == ".py" and (VERSION / path).is_file():
+            text = (VERSION / path).read_text()
+            own = {op for op in ops if re.search(rf"^\s*(from|import) {'[.]'.join(op.parts)}\b", text, re.M)}
+        found |= own
+    return found
+
+
+def take_empty_schemas(ops):
+    """Remove the ops' schemas without a kernel. Returns their texts by path."""
     texts = {}
     for file in sorted((VERSION / "aklr/plugins").rglob("impls/**/*.json")):
         path = file.relative_to(VERSION)
-        op = Path(str(path).split("/impls/")[0])
         text = file.read_text()
-        if (
-            any(Path(name).is_relative_to(op) for name in changed)
-            and not json.loads(text)["kernel"]["sources"]
-        ):
+        if Path(str(path).split("/impls/")[0]) in ops and not json.loads(text)["kernel"]["sources"]:
             texts[path] = text
             file.unlink()
     return texts
