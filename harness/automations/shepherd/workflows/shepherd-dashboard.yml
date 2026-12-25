@@ -13,7 +13,7 @@ on:
 
 permissions: {}
 
-# A waiting refresh may be replaced: each one draws all of the thread's runs.
+# A waiting refresh may be replaced: each one draws the thread's runs as they are by then.
 concurrency: shepherd-dashboard-${{ inputs.issue }}
 
 jobs:
@@ -27,6 +27,8 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      # Changes that come close together are drawn once.
+      - run: sleep 60
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

@@ -134,6 +134,15 @@ def test_every_refresh_draws_all_runs_of_the_thread_in_one_comment():
     ]
 
 
+def test_a_long_thread_shows_every_running_run_and_the_newest_finished_ones():
+    repository = Repository()
+    repository.add_run(1)
+    for id in range(2, 15):
+        repository.add_run(id, conclusion="success")
+    body = repository.draw()
+    assert [id for id in range(1, 15) if f"[Run {id}]" in body] == [1, *range(5, 15)]
+
+
 @pytest.mark.parametrize("conclusion", ["cancelled", "success", "failure"])
 def test_a_paused_run_is_shown_as_paused_however_it_ended(conclusion):
     repository = Repository()

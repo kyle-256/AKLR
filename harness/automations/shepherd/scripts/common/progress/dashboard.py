@@ -1,4 +1,4 @@
-"""One comment per issue or pull request that shows its Worker runs.
+"""One comment per issue or pull request that shows its running and its newest finished Worker runs.
 
 Every refresh draws the whole comment from GitHub's runs and their snapshots, without a model, so a lost or repeated
 notification does no harm.
@@ -16,11 +16,14 @@ from common.runs.command import last_applied_action
 from common.runs.worker_run import WorkerRuns
 
 MARKER = "<!-- aklr-shepherd-dashboard -->"
-MAX_RUNS = 30
+# Every run drawn costs two or three calls of the 1,000 per hour that the workflows of a repository share.
+MAX_FINISHED_RUNS = 10
 
 
 def refresh_dashboard(repository, issue):
-    runs = [run for run in WorkerRuns(repository).all if run.issue == issue][-MAX_RUNS:]
+    runs = [run for run in WorkerRuns(repository).all if run.issue == issue]
+    newest_finished = [run for run in runs if run.is_finished][-MAX_FINISHED_RUNS:]
+    runs = [run for run in runs if not run.is_finished or run in newest_finished]
     body = "\n\n".join([MARKER, "### Shepherd", *map(describe_run, reversed(runs))])
     for comment in repository.list(f"issues/{issue}/comments?per_page=100"):
         if comment["user"]["login"] == BOT and comment["body"].startswith(MARKER):
