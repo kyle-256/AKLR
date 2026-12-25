@@ -16,7 +16,7 @@ from common.runs.command import last_applied_action
 from common.runs.worker_run import WorkerRuns
 
 MARKER = "<!-- aklr-shepherd-dashboard -->"
-# Every run drawn costs two or three calls of the 1,000 per hour that the workflows of a repository share.
+# Every run drawn costs two or three calls of GitHub's hourly limit.
 MAX_FINISHED_RUNS = 10
 
 

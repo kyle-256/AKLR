@@ -52,3 +52,18 @@ def test_a_read_is_tried_again_and_a_change_is_not(monkeypatch):
     with pytest.raises(GitHubError, match="503"):
         Repository("o/r").send("POST", "issues/1/comments", {"body": "x"})
     assert not answers
+
+
+def test_reads_use_the_read_token_and_changes_do_not(monkeypatch):
+    tokens = []
+
+    def run(command, env, **options):
+        tokens.append(env["GH_TOKEN"])
+        return subprocess.CompletedProcess(command, 0, b"{}", b"")
+
+    monkeypatch.setenv("GH_TOKEN", "workflow")
+    monkeypatch.setenv("GH_READ_TOKEN", "app")
+    monkeypatch.setattr(github.subprocess, "run", run)
+    Repository("o/r").get("issues/1")
+    Repository("o/r").send("POST", "issues/1/comments", {"body": "x"})
+    assert tokens == ["app", "workflow"]

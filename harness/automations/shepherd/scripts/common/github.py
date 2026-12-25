@@ -25,6 +25,10 @@ class Repository:
         """With `token` instead of the workflow's own, which starts no workflow when a run that it started ends."""
         self.name = name
         self.environment = {**os.environ, **({"GH_TOKEN": token} if token else {})}
+        # All workflows of a repository share the 1,000 calls per hour of their own token. A job that reads much sets
+        # this to a token of the shepherd App, which has a limit of its own.
+        read_token = os.environ.get("GH_READ_TOKEN")
+        self.read_environment = {**self.environment, **({"GH_TOKEN": read_token} if read_token else {})}
 
     def get(self, path):
         return json.loads(self._read(path))
@@ -64,9 +68,8 @@ class Repository:
     def _run_gh(self, *arguments, body=None):
         *options, path = arguments
         command = ["gh", "api", *options, f"repos/{self.name}/{path}"]
-        done = subprocess.run(
-            command, input=json.dumps(body).encode(), capture_output=True, env=self.environment
-        )
+        environment = self.read_environment if body is None else self.environment
+        done = subprocess.run(command, input=json.dumps(body).encode(), capture_output=True, env=environment)
         if done.returncode != 0:
             raise GitHubError(done.stderr.decode().strip())
         return done.stdout

@@ -113,8 +113,11 @@ jobs:
           client-id: ${{ vars.SHEPHERD_APP_ID }}
           private-key: ${{ secrets.SHEPHERD_APP_PRIVATE_KEY }}
           permission-actions: write
+          permission-issues: read
+          permission-pull-requests: read
       - env:
           WORKER_TOKEN: ${{ steps.app.outputs.token }}
+          GH_READ_TOKEN: ${{ steps.app.outputs.token }}
         run: python3 -m common.runs.delegation wake
 
   dashboard:

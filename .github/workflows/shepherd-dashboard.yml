@@ -21,7 +21,10 @@ jobs:
   refresh:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    environment:
+      name: shepherd
+      deployment: false
     permissions:
       actions: read
       contents: read
@@ -29,13 +32,22 @@ jobs:
       pull-requests: write
     steps:
       # Changes that come close together are drawn once.
-      - run: sleep 60
+      - run: sleep 180
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           sparse-checkout: harness/automations/shepherd
+      - id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        with:
+          client-id: ${{ vars.SHEPHERD_APP_ID }}
+          private-key: ${{ secrets.SHEPHERD_APP_PRIVATE_KEY }}
+          permission-actions: read
+          permission-issues: read
+          permission-pull-requests: read
       - env:
           GH_TOKEN: ${{ github.token }}
+          GH_READ_TOKEN: ${{ steps.app.outputs.token }}
           ISSUE: ${{ inputs.issue }}
           PYTHONPATH: harness/automations/shepherd/scripts
         run: python3 -m common.progress.dashboard --issue "$ISSUE"
