@@ -83,6 +83,8 @@ class KernelCampaign:
             "ANTHROPIC_API_KEY": "none",
             "ANTHROPIC_SMALL_FAST_MODEL": MODEL,
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": MODEL,
+            # A job runs as root, for which Claude skips its permission prompts only in a sandbox.
+            "IS_SANDBOX": "1",
         }
         self.agent = Sandbox(WORK_DIRECTORY / target.id / "agent", {**gpus, **model})
         self.checker = Sandbox(WORK_DIRECTORY / target.id / "checker", gpus)

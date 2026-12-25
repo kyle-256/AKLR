@@ -126,6 +126,8 @@ def campaign(monkeypatch, tmp_path):
     (fake / "python").chmod(0o755)
     (fake / "claude").write_text(
         '#!/bin/sh\necho "claude $*" | head -1 >> "$FAKE/commands"\n'
+        # As root, which the jobs run as.
+        'case "$IS_SANDBOX $*" in " "*--dangerously-skip-permissions*) exit 1 ;; esac\n'
         'case "$*" in *"Change the kernel"*) cp ../starting_kernel/kernel.py "$FAKE/given" && echo repaired > ../starting_kernel/kernel.py\n'
         '[ -e "$FAKE/is_beyond_repair" ] || rm -f "$FAKE/refuses_start" "$FAKE/is_racy" ;; esac\n'
     )
