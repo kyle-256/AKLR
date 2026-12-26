@@ -34,6 +34,27 @@ The example provides a comparison in decode only. Its prefill counterpart stays 
 list. These reports give estimated upper bounds. Verify native and candidate errors for each output and modified
 input on identical inputs before approving reuse, even when the contract has zero tolerance.
 
+## Check an analysis on CPU
+
+The [analysis task](harness/automations/shepherd/scripts/discover/campaign/agent/TASK.md) asks for the evidence
+behind each proposed change. The [checker](harness/automations/shepherd/scripts/discover/campaign/check/README.md)
+compares it with the sampled call and the contract. For a quick test with synthetic inputs, use Python 3.12,
+pytest and PyYAML from the repository root. One package-list check skips until the sample builder is installed.
+
+```sh
+python3 -m pytest -q harness/tests/shepherd/test_discover_check*.py
+```
+
+With CPU Torch and the AKLR dependencies, inspect the contracts the checker can read and run the binding tests.
+Use a trusted checkout for `--tree`. The indexer imports its Python code. No GPU or model service is needed.
+
+```sh
+out=$(mktemp -d)
+python3 harness/automations/shepherd/scripts/discover/campaign/check/contracts_index.py --tree . --out "$out"
+head "$out/contracts.md"
+python3 -m pytest -q harness/automations/shepherd/scripts/discover/campaign/check
+```
+
 ## Where to start
 
 | Task | Code or instructions | Review |
@@ -43,6 +64,7 @@ input on identical inputs before approving reuse, even when the contract has zer
 | Check trace coverage and graph capture matches | [Profile coverage](harness/automations/shepherd/scripts/discover/evidence/COVERAGE.md) | [#178](https://github.com/zhenhuang12/AKLR/pull/178) |
 | Collect route conditions and return decisions | [Optional profiling probe](benchmarks/workload/route_probe/README.md) | [#183](https://github.com/zhenhuang12/AKLR/pull/183) |
 | Check a diagnosis and proposed work against serving evidence | [Analysis instructions](harness/skills/find-aklr-opportunities/SKILL.md) | [#177](https://github.com/zhenhuang12/AKLR/pull/177) |
+| Check an agent's claims against samples and contracts | [Answer checker](harness/automations/shepherd/scripts/discover/campaign/check/README.md) | [#185](https://github.com/zhenhuang12/AKLR/pull/185) |
 | Rank reviewed opportunities and report by phase | [Example and formats](harness/automations/shepherd/scripts/discover/campaign/rank/README.md) | [#182](https://github.com/zhenhuang12/AKLR/pull/182) |
 | Verify candidate routes before timing a change | [Two-version workload measurement](benchmarks/workload/measure.py) | [#180](https://github.com/zhenhuang12/AKLR/pull/180) |
 | Rehearse inference workflow commands | [CPU rehearsals](harness/automations/shepherd/REHEARSAL.md) | [#181](https://github.com/zhenhuang12/AKLR/pull/181) |
