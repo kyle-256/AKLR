@@ -39,7 +39,13 @@ SOURCES = {
         "class Runnable:\n    def __init__(self, fn):\n        self.fn = fn\n\n"
         "    def __call__(self, **call):\n        return self.fn(**call)\n"
     ),
-    DISPATCHER: "def dispatch(call):\n    return None\n",
+    DISPATCHER: (
+        "def dispatch(call):\n    return None\n\n\n"
+        'class FallbackReason(str, Enum):\n    """Why."""\n\n'
+        + "".join(
+            f"    {name.upper()} = {name!r}\n" for name in ("no_schema", "no_workload", "out_of_contract")
+        )
+    ),
     VLLM_SHELL: "def wrapper(*args):\n    return args\n",
     "aklr/plugins/sglang/hook.py": "def around(*args):\n    return args\n",
     ROUTE: (
@@ -65,6 +71,11 @@ SOURCES = {
     ),
 }
 ROWS, HEAD_DIM = 24, 64
+TARGET = "sglang.srt.layers.attention.paged_attention"
+PLUGIN_LINE = (
+    f"W aklr.trace.plugin: [aklr plugin] pid=7 framework=sglang target={TARGET} route=api._paged_attention "
+)
+FALLBACK = PLUGIN_LINE + "result=fallback reason=out_of_contract"
 
 
 def schema(window, *works, **changes):
@@ -168,8 +179,15 @@ def reuse(root):
             "attrs": "window_size, causal: the call's arguments",
             "layout": "the cache's allocation",
         },
-        "declined_by": {"file": ROUTE, "line": 6, "source": "if window != (-1, -1):"},
-        "numerics": {"native": "sums in float32", "aklr": "sums in float32", "same": True},
+        "declined_by": {"file": ROUTE, "line": 6, "source": "if window != (-1, -1):", "trace": FALLBACK},
+        "numerics": {"native": "sums in float32"},
+        "errors": {
+            "native": 1.2e-3,
+            "aklr": 1.1e-3,
+            "metric": "relative_l2",
+            "inputs": "seed 0, the contract's distributions",
+            "source": "a run of both on one card",
+        },
     }
 
 
@@ -510,30 +528,233 @@ def test_a_changed_checkout_holds_the_work(root):
 
 
 @pytest.mark.parametrize(
-    "numerics, reason",
+    "changes, reason",
     [
-        ({"native": "sums in float32", "aklr": "sums in bfloat16", "same": False}, "another precision"),
-        ({"native": "sums in float32", "aklr": "sums in bfloat16", "same": "yes"}, "another precision"),
-        ({"native": "sums in float32", "aklr": "sums in float32"}, "is not compared"),
-        ({"native": "sums in float32", "aklr": "sums in bf16", "same": True}, "another precision"),
+        ({"errors": None}, "Measure the error of both on the same inputs"),
+        ({"errors": {"native": 1e-3, "aklr": 1e-3}}, "Measure the error of both"),
+        ({"errors.native": "small"}, "Measure the error of both"),
+        ({"errors.native": True}, "Measure the error of both"),
+        ({"errors.aklr": float("nan")}, "Measure the error of both"),
+        ({"errors.aklr": -1}, "Measure the error of both"),
+        ({"errors.inputs": " "}, "Measure the error of both"),
+        ({"errors.aklr": 1.3e-3}, "0.0013 is above the native 0.0012"),
         (
-            {"native": "sums in f32, gives bf16", "aklr": "sums in bf16, gives f32", "same": True},
-            "of both sides in one order",
+            {"errors.metric": "SQNR (dB)", "errors.native": 52, "errors.aklr": 31},
+            "smaller for the better kernel",
         ),
         (
-            {"native": "bf16 in, sums in f32", "aklr": "sums in f32 of bf16", "same": True},
-            "of both sides in one order",
+            {"errors.metric": "cosine similarity", "errors.native": 1, "errors.aklr": 0.9},
+            "smaller for the better",
         ),
-        ({"native": "the same", "aklr": "the same", "same": True}, "is not compared"),
-        ({"same": True}, "is not compared"),
-        ("the same", "is not compared"),
-        (None, "is not compared"),
+        ({"errors.metric": "an error"}, "smaller for the better kernel: max_abs"),
+        ({"numerics": {"native": "the same"}}, "native, the precision that has to be kept, is not named"),
+        ({"numerics": None}, "native, the precision that has to be kept, is not named"),
     ],
 )
-def test_another_precision_holds_the_work(root, numerics, reason):
-    entry = reuse(root) | {"numerics": numerics}
+def test_a_kernel_that_exists_is_held_until_its_error_was_compared_with_the_native_one(root, changes, reason):
+    entry = reuse(root)
+    for path, value in changes.items():
+        spoil(entry, path, value)
     section, text = section_of(root, hotspot(handed_back(root)), entry)
     assert section == "Held" and reason in text
+
+
+@pytest.mark.parametrize("same", [True, "yes", None])
+def test_that_an_answer_calls_the_precision_the_same_shows_nothing(root, same):
+    said = {"native": "sums in float32", "aklr": "sums in float32", "same": same}
+    entry = reuse(root) | {"numerics": said, "errors": None}
+    section, text = section_of(root, hotspot(handed_back(root)), entry)
+    assert section == "Held" and "Measure the error of both" in text
+
+
+@pytest.mark.parametrize(
+    "answer, work", [("measure", {}), ("kernel", {"accuracy": "passed", "speedup": 1.01})]
+)
+def test_work_on_a_kernel_may_start_and_has_to_stay_within_the_native_error(root, answer, work):
+    """The measurement and the new kernel are the way to the comparison: they are not held for want of it."""
+    write(root, OPEN, schema([-1, -1], work))
+    commit(root)
+    entry = reuse(root) | {"answer": answer, "accepts": "the contract's ranges hold these sizes"}
+    del entry["errors"]
+    section, text = section_of(root, hotspot(handed_back(root)), entry)
+    assert section == "Ready to start" and "is not above the native kernel's" in text
+
+
+ZERO = "ToleranceBound(absolute_tolerance=0, relative_tolerance=0)"
+
+
+@pytest.mark.parametrize(
+    "inputs, outputs, is_exact",
+    [
+        ("TensorSpec()", f"TensorSpec(error_bounds={ZERO})", True),
+        ("TensorSpec(mutable=False)", "TensorSpec(error_bounds=EXACT)", True),
+        (f"TensorSpec(mutable=True, error_bounds={ZERO})", f"TensorSpec(error_bounds={ZERO})", True),
+        ("TensorSpec()", "TensorSpec()", False),
+        ("TensorSpec(mutable=True)", f"TensorSpec(error_bounds={ZERO})", False),
+        ("TensorSpec(mutable=WRITES)", f"TensorSpec(error_bounds={ZERO})", False),
+        ("TensorSpec(mutable=True, error_bounds=NEAR)", f"TensorSpec(error_bounds={ZERO})", False),
+        ("TensorSpec()", "TensorSpec(error_bounds=SqnrBound(min_sqnr_db=45))", False),
+        ("TensorSpec()", "TensorSpec(error_bounds=NEAR)", False),
+        ("TensorSpec()", "TensorSpec(error_bounds=ToleranceBound(absolute_tolerance=0))", False),
+        (
+            "TensorSpec()",
+            "TensorSpec(error_bounds=ToleranceBound(absolute_tolerance=0, relative_tolerance=STEP))",
+            False,
+        ),
+        ("TensorSpec()", "TensorSpec(error_bounds=IMPORTED)", False),
+        ("TensorSpec()", "TensorSpec(**COMMON)", False),
+        ("TensorSpec()", "_output('made elsewhere')", False),
+        ("_input('made elsewhere')", f"TensorSpec(error_bounds={ZERO})", False),
+    ],
+    ids=[
+        "zero",
+        "a name for zero",
+        "written in place, zero",
+        "an output without a bound",
+        "written in place without a bound",
+        "perhaps written in place",
+        "written in place, near",
+        "a ratio",
+        "a step",
+        "half a bound",
+        "a size by name",
+        "imported",
+        "spread",
+        "an output by a helper",
+        "an input by a helper",
+    ],
+)
+def test_only_a_contract_that_reads_as_exact_needs_no_comparison(root, inputs, outputs, is_exact):
+    names = f"EXACT = {ZERO}\nNEAR = ToleranceBound(absolute_tolerance=1e-3, relative_tolerance=0)\n"
+    tensors = f'    inputs={{"q": {inputs}}},\n    outputs={{"out": {outputs}}},\n'
+    source = SOURCES[f"{OP}/contract.py"].replace("    axes={", f"{tensors}    axes={{")
+    write(root, f"{OP}/contract.py", names + source)
+    commit(root)
+    assert (CONTRACT in opportunities.Checkout(root).exact) == is_exact
+    entry = reuse(root) | {"errors": None}
+    assert section_of(root, hotspot(handed_back(root)), entry)[0] == (
+        "Ready to start" if is_exact else "Held"
+    )
+
+
+@pytest.mark.parametrize(
+    "tensors", ["outputs={**COMMON}, inputs={}", "inputs={}", ""], ids=["spread", "no outputs", "none"]
+)
+def test_a_contract_whose_tensors_are_not_written_out_is_not_exact(root, tensors):
+    """Nor is one whose runs all give the same bytes: they may all be the same distance from the reference."""
+    bitwise = '    compare=CompareSpec(determinism="bitwise"),\n'
+    source = SOURCES[f"{OP}/contract.py"].replace(
+        "    axes={", f"{bitwise}    {tensors or 'attrs={}'},\n    axes={{"
+    )
+    write(root, f"{OP}/contract.py", source)
+    commit(root)
+    assert CONTRACT not in opportunities.Checkout(root).exact
+
+
+OP_LINE = (
+    f"[aklr op] pid=7 contract={CONTRACT} scenario=open point=rows={ROWS},pages=777 result=fallback kernel=- "
+)
+
+
+@pytest.mark.parametrize(
+    "trace, section, reason",
+    [
+        (None, "Held", "does not show that this call took that branch"),
+        (FALLBACK, "Ready to start", "AKLR's log: out_of_contract"),
+        (OP_LINE + "reason=no_workload", "Ready to start", "AKLR's log: no_workload"),
+        (OP_LINE.replace("rows=24", "rows=8") + "reason=no_workload", "Not settled", "another rows"),
+        (
+            OP_LINE.replace(CONTRACT, "norm@1.0") + "reason=no_schema",
+            "Not settled",
+            "of the contract norm@1.0",
+        ),
+        (OP_LINE.replace("pages=777", "pages=7") + "reason=no_workload", "Not settled", "another pages"),
+        (
+            OP_LINE.replace(f"rows={ROWS},pages=777", "-") + "reason=out_of_contract",
+            "Ready to start",
+            "out_of",
+        ),
+        (PLUGIN_LINE + "result=served reason=-", "Not settled", "says result=served, no fallback"),
+        (FALLBACK.replace("fallback", "pending"), "Not settled", "says result=pending, no fallback"),
+        (PLUGIN_LINE + "result=fallback reason=-", "Not settled", "AKLR has no reason '-'"),
+        (PLUGIN_LINE + "result=fallback reason=slow", "Not settled", "AKLR has no reason 'slow'"),
+        (
+            FALLBACK.replace("framework=sglang", "framework=vllm"),
+            "Not settled",
+            "no route on the stack is vllm's for",
+        ),
+        (
+            FALLBACK.replace(TARGET, "sglang.srt.other.f"),
+            "Not settled",
+            "no route on the stack is sglang's for sglang.srt.other.f",
+        ),
+        ("it returned at that line", "Not settled", "is no line of AKLR_TRACE"),
+    ],
+)
+def test_a_cited_line_is_no_proof_of_the_branch_a_call_took(root, trace, section, reason):
+    entry = reuse(root)
+    entry["declined_by"] = {k: v for k, v in entry["declined_by"].items() if k != "trace"} | (
+        {"trace": trace} if trace else {}
+    )
+    got, text = section_of(root, hotspot(handed_back(root)), entry)
+    assert got == section and reason in text
+
+
+def test_a_vllm_route_is_known_by_any_of_the_targets_it_logs(root):
+    """vLLM's hook shell on the stack, and one route for two functions of the engine."""
+    route = "aklr/plugins/vllm/layers/attention/api.py"
+    source = SOURCES[ROUTE].replace("sglang.srt.layers", "vllm.layers").replace("@sglang", "@vllm")
+    write(root, route, source.replace('paged_attention")', 'paged_attention", f"{_TARGET}.other")'))
+    commit(root)
+    site = "vllm/layers/attention.py:40 paged_attention"
+    found = hotspot(
+        [CALLER, frame(root, VLLM_SHELL, "wrapper"), site, "torch/_ops.py:7 __call__"], call_site=site
+    )
+    entry = reuse(root)
+    logged = "[aklr plugin] pid=7 framework=vllm target={} route=api._paged_attention result=fallback reason=no_schema"
+    targets = "vllm.layers.attention.other,vllm.layers.attention.paged_attention"
+    entry["declined_by"] = {
+        "file": route,
+        "line": 6,
+        "source": "if window != (-1, -1):",
+        "trace": logged.format(targets),
+    }
+    assert section_of(root, found, entry)[0] == "Ready to start"
+    entry["declined_by"]["trace"] = logged.format("vllm.layers.attention.other").replace("other", "third")
+    assert section_of(root, found, entry)[0] == "Not settled"
+    del entry["declined_by"]["trace"]
+    assert section_of(root, found, entry)[0] == "Held"
+
+
+@pytest.mark.parametrize(
+    "engine",
+    ["sglang/srt/layers/attention.py:40 paged_attention", "vllm/layers/attention.py:40 paged_attention"],
+)
+@pytest.mark.parametrize(
+    "passes_on",
+    [
+        "torch/utils/_contextlib.py:120 decorate_context",
+        "/opt/venv/lib/python3.12/site-packages/torch/utils/_contextlib.py:120 decorate_context",
+        "/usr/lib/python3.12/site-packages/torch/nn/modules/module.py:1775 _call_impl",
+        "/usr/lib/python3.12/contextlib.py:81 inner",
+        "functools.py:981 __call__",
+        "sglang/srt/plugins/hook_registry.py:386 wrapper",
+        "<built-in method apply of type object>",
+        "nn.Module: Attention_0",
+        "aklr/plugins/sglang/hook.py:1 around",
+        "aklr/core/runtime/_vllm_hook_registry.py:1 wrapper",
+    ],
+)
+def test_a_frame_that_only_passes_the_call_on_shows_neither_caller_nor_launch(root, engine, passes_on):
+    for stack in ([engine, passes_on], [passes_on, engine]):
+        found = hotspot(stack, call_site=engine)
+        assert opportunities.facts_of(found, opportunities.Checkout(root))["outcome"] == "not shown"
+        assert section_of(root, found, reuse(root))[0] == "Not settled"
+    assert not opportunities.gaps_of(
+        hotspot([], call_site=engine),
+        [opportunities.Frame(text) for text in (CALLER, passes_on, engine)],
+        opportunities.Checkout(root),
+    )[1:]
 
 
 @pytest.mark.parametrize(
@@ -626,7 +847,14 @@ def test_the_measurements_of_a_shepherd_branch_take_the_place_of_the_committed_o
 
 
 @pytest.mark.parametrize(
-    "between", [[], ["torch/nn/modules/module.py:1775 _call_impl"], ["<built-in method apply>"]]
+    "between",
+    [
+        [],
+        ["torch/nn/modules/module.py:1775 _call_impl"],
+        ["<built-in method apply>"],
+        ["/usr/lib/python3.12/contextlib.py:81 inner"],
+        ["sglang/srt/plugins/hook_registry.py:386 wrapper"],
+    ],
 )
 def test_a_function_that_only_wraps_an_aiter_call_is_no_place_to_attach(root, between):
     wrapper = "sglang/srt/layers/linear.py:9 gemm"
@@ -660,7 +888,9 @@ def test_a_missing_contract_is_compared_with_those_that_the_call_met(root):
     met_by_stack = hotspot(
         [*dispatched, "sglang/a.py:3 other", "sglang/b.py:4 last"], call_site="sglang/a.py:3 other"
     )
-    entry_there = entry | {"declined_by": {"file": DISPATCHER, "line": 2, "source": "return None"}}
+    logged = OP_LINE + "reason=out_of_contract"
+    declined = {"file": DISPATCHER, "line": 2, "source": "return None", "trace": logged}
+    entry_there = entry | {"declined_by": declined}
     for found, given in ((hotspot(handed_back(root)), entry), (met_by_stack, entry_there)):
         section, text = section_of(root, found, given)
         assert section == "Not settled" and "looked_at" in text and CONTRACT in text

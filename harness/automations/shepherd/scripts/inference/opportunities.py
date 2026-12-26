@@ -6,13 +6,15 @@ python3 opportunities.py check  <hotspots.json> <opportunities.json>  # ends wit
 
 Run it in the checkout that the workload was served from. It needs no torch and no GPU. The draft settles what a stack
 settles and names what is open for the rest. `check` holds the answers to the stacks, the schema files and the cited
-lines. Whether a contract computes what the call computes, in which precision, and whether its conditions admit the call,
-it cannot see: that stays the judgement of who answers.
+lines. Whether a contract computes what the call computes, and whether its conditions admit the call, it cannot see: that
+stays the judgement of who answers. AKLR's validation holds a kernel to its contract's reference and never to the native
+kernel, so the errors of both on the same inputs are asked for here.
 """
 
 import argparse
 import ast
 import json
+import math
 import re
 import subprocess
 import sys
@@ -32,12 +34,32 @@ ANSWERS = {
 }
 ON_A_CONTRACT = ("reuse", "measure", "kernel")
 WORK = (*ON_A_CONTRACT, "contract")
+# What two kernels' errors against one reference may be compared in: each is 0 for no error and grows with it. A ratio in
+# dB or a similarity runs the other way.
+METRICS = {
+    "max_abs": "the largest absolute difference",
+    "mean_abs": "the mean absolute difference",
+    "rmse": "the root of the mean squared difference",
+    "relative_l2": "the norm of the difference over the reference's; an SQNR of d dB is 10 ** (-d / 20)",
+    "max_ulp": "the largest difference in units in the last place",
+    "mismatches": "how many elements differ",
+}
+# The outcomes in which AKLR was asked and did not serve.
+DECLINED = ("handed back", "dispatched without a kernel")
 EVIDENCE = ("stack", "shapes", "dtypes")
 FRAME = re.compile(
     r"(?P<path>\S.*?):(?P<line>0*[1-9]\d*)\s+(?:(?P<class>\w+)\.)?(?P<function><\w+>|[^\s(<]+)(?:\s+\((?P<owner>\w+)\))?.*"
 )
 # What a trace has between the functions, and tells nothing of them.
 BETWEEN = re.compile(r"<built-in .+|nn\.Module: .+")
+# Files whose functions only pass a call on: module calls, decorators, and SGLang's wrapper around a hooked function.
+FORWARDS = re.compile(
+    r"(?:.*/)?(?:torch/nn/modules/module|torch/utils/_contextlib|contextlib|functools|sglang/srt/plugins/hook_registry)\.py"
+)
+# A line of AKLR_TRACE, as `aklr/core/runtime/dispatch/_trace.py` writes it.
+TRACED = re.compile(
+    r".*\[aklr (?P<layer>op|plugin)\] (?P<said>.*\bresult=(?P<result>\w+)\b.*\breason=(?P<reason>\S+)).*"
+)
 CONTRACT = re.compile(r"<api:(?P<contract>\w+@[\w.]+)>.*")
 # Only this call runs a kernel of AKLR's. The dispatcher also answers why it runs none, and vLLM's hook shell lies in the
 # same package.
@@ -105,7 +127,7 @@ class Frame:
     @property
     def is_between(self):
         """It only passes the call on."""
-        return bool(BETWEEN.fullmatch(self.text)) or self.path.endswith("torch/nn/modules/module.py")
+        return bool(BETWEEN.fullmatch(self.text) or FORWARDS.fullmatch(self.path))
 
     @property
     def is_readable(self):
@@ -152,7 +174,7 @@ def outcome_of(stack):
 
 def hooked_functions(stack):
     """The engine's functions that a hook of AKLR stands right around and that ran all the same."""
-    found = []
+    found, stack = [], [frame for frame in stack if not frame.is_between]
     for above, frame in zip(stack, stack[1:]):
         if frame.path.startswith(ENGINES) and (above.is_hook or above.path.startswith("aklr/plugins/")):
             found.append(frame)
@@ -163,7 +185,7 @@ def hooked_functions(stack):
 
 
 def read_routes(root):
-    """[(the engine's function, file, line, whether it only stands around the function)] of the checkout's routes."""
+    """[(framework, its function, file, line, whether it only stands around the function)] of the checkout's routes."""
     found = []
     for path in sorted((root / "aklr/plugins").glob("**/*.py")):
         text = path.read_text()
@@ -180,10 +202,13 @@ def read_routes(root):
         for node in ast.walk(tree):
             for made in getattr(node, "decorator_list", []):
                 if isinstance(made, ast.Call) and ast.unparse(made.func) in ("sglang_route", "vllm_route"):
+                    framework = made.func.id.removesuffix("_route")
                     is_around = "around=True" in map(ast.unparse, made.keywords)
                     for given in made.args:
                         if (target := written(given, names)) and "." in target:
-                            found.append((target, str(path.relative_to(root)), made.lineno, is_around))
+                            found.append(
+                                (framework, target, str(path.relative_to(root)), made.lineno, is_around)
+                            )
     return found
 
 
@@ -245,6 +270,52 @@ def read_any_size(root):
     return found
 
 
+def read_exact(root):
+    """The contracts whose source shows that nothing they write may differ from the reference: every output and every
+    input that is written in place has an error bound that is a literal zero, or a name of the module for one. A tensor
+    or a bound that is made elsewhere is not read, and one that is missing is not shown: both count as allowing an
+    error. That two runs give the same bytes (`determinism`) says nothing of it."""
+    found = set()
+    for path in sorted((root / "aklr/plugins").glob("**/contract.py")):
+        tree = ast.parse(path.read_text())
+        named = {
+            node.targets[0].id: node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+        }
+
+        def is_zero(bound, named=named):
+            bound = named.get(getattr(bound, "id", None), bound)
+            if not isinstance(bound, ast.Call) or ast.unparse(bound.func) != "ToleranceBound" or bound.args:
+                return False
+            sizes = {word.arg: getattr(word.value, "value", None) for word in bound.keywords}
+            names = {"absolute_tolerance", "relative_tolerance"}
+            return set(sizes) == names and all(type(v) in (int, float) and v == 0 for v in sizes.values())
+
+        def is_exact(tensor, is_written, named=named):
+            tensor = named.get(getattr(tensor, "id", None), tensor)
+            if not isinstance(tensor, ast.Call) or ast.unparse(tensor.func) != "TensorSpec" or tensor.args:
+                return False
+            given = {word.arg: word.value for word in tensor.keywords}
+            mutable = given.get("mutable")
+            is_read_only = mutable is None or getattr(mutable, "value", None) is False
+            if None in given or (is_written or not is_read_only) and "error_bounds" not in given:
+                return False
+            return "error_bounds" not in given or is_zero(given["error_bounds"])
+
+        for node in ast.walk(tree):
+            given = {word.arg: word.value for word in getattr(node, "keywords", [])}
+            contract, inputs, outputs = (given.get(name) for name in ("contract_id", "inputs", "outputs"))
+            if isinstance(contract, ast.Constant) and all(
+                isinstance(held, ast.Dict)
+                and None not in held.keys
+                and all(is_exact(tensor, held is outputs) for tensor in held.values)
+                for held in (inputs, outputs)
+            ):
+                found.add(contract.value)
+    return found
+
+
 def min_speedup(root):
     """The speedup from which AKLR serves a kernel."""
     for node in ast.parse((root / "aklr/core/platform/env.py").read_text()).body:
@@ -253,12 +324,12 @@ def min_speedup(root):
     raise SystemExit("aklr/core/platform/env.py has no DEFAULT_MIN_SPEEDUP")
 
 
-def read_dtypes(root):
-    """The names of AKLR's dtypes."""
-    for node in ast.parse((root / "aklr/core/contract/semantics/_dtypes.py").read_text()).body:
-        if isinstance(node, ast.ClassDef) and node.name == "DType":
+def read_enum(root, file, name):
+    """The values of an enum of AKLR's."""
+    for node in ast.parse((root / file).read_text()).body:
+        if isinstance(node, ast.ClassDef) and node.name == name:
             return {made.value.value for made in node.body if isinstance(made, ast.Assign)}
-    raise SystemExit("aklr/core/contract/semantics/_dtypes.py has no DType")
+    raise SystemExit(f"{file} has no {name}")
 
 
 def own_file(root, name):
@@ -295,8 +366,9 @@ class Checkout:
     def __init__(self, root):
         self.root = root
         self.routes, self.schemas = read_routes(root), read_schemas(root)
-        self.any_size = read_any_size(root)
-        self.dtypes = read_dtypes(root)
+        self.any_size, self.exact = read_any_size(root), read_exact(root)
+        self.dtypes = read_enum(root, "aklr/core/contract/semantics/_dtypes.py", "DType")
+        self.reasons = read_enum(root, "aklr/core/runtime/dispatch/_dispatcher.py", "FallbackReason")
         self.bar, self.head = min_speedup(root), head_of(root)
 
     def is_served_by(self, version):
@@ -436,7 +508,7 @@ def gaps_of(hotspot, stack, checkout):
         found.append(f"the stack has an entry that is no `path:line function`: {strange[0]!r}")
     elif stack and not any(Frame(hotspot["call_site"]).is_same(frame) for frame in stack):
         found.append(f"the call site {hotspot['call_site']} is not on the stack")
-    if stack and len([frame for frame in stack if not frame.is_between]) < 2:
+    if stack and len([frame for frame in stack if not (frame.is_between or frame.is_hook)]) < 2:
         found.append("the stack is one function: neither who calls it nor what launches the kernel is shown")
     if stack and stack[-1].is_hook:
         found.append("the stack ends in a hook of AKLR: the function that launches the kernel is missing")
@@ -451,16 +523,13 @@ def facts_of(hotspot, checkout):
     outcome, gaps, open_ = outcome_of(stack), gaps_of(hotspot, stack, checkout), []
     site = Frame(hotspot["call_site"])
     routes = [
-        {"target": target, "file": file, "line": line}
-        for target, file, line, is_around in checkout.routes
+        {"framework": framework, "target": target, "file": file, "line": line}
+        for framework, target, file, line, is_around in checkout.routes
         if any(frame.is_target(target) for frame in stack) and (site.is_target(target) or not is_around)
     ]
-    engine = [n for n, frame in enumerate(stack) if frame.path.startswith(ENGINES)]
-    under = (
-        next((f for f in stack[engine[-1] + 1 :] if f.path and not f.path.startswith("torch/")), None)
-        if engine
-        else None
-    )
+    engine = [n for n, f in enumerate(stack) if f.path.startswith(ENGINES) and not f.is_between]
+    below = stack[engine[-1] + 1 :] if engine else []
+    under = next((f for f in below if f.path and not f.is_between and not f.path.startswith("torch/")), None)
     calls_aiter = under is not None and under.path.startswith("aiter/")
     contracts = sorted({m["contract"] for frame in stack if (m := CONTRACT.match(frame.text))})
     if outcome == "handed back":
@@ -550,11 +619,45 @@ def check_decline(entry, hotspot, facts, checkout):
     )
 
 
+def traced(entry, facts, checkout):
+    """Why AKLR's own log says it did not serve this call, or None: `declined_by.trace` is that line of AKLR_TRACE. A line
+    of the source shows where a call can be handed back, and never that this one was."""
+    said = table_of(entry, "declined_by").get("trace")
+    if said is None:
+        return None
+    line = TRACED.fullmatch(str(said).strip())
+    need(line, "declined_by.trace is no line of AKLR_TRACE: `[aklr op] ... result=... reason=...`")
+    need(line["result"] == "fallback", f"declined_by.trace says result={line['result']}, no fallback")
+    need(line["reason"] in checkout.reasons, f"declined_by.trace: AKLR has no reason {line['reason']!r}")
+    words = dict(re.findall(r"(\w+)=(\S+)", line["said"]))
+    if line["layer"] == "op":
+        met = (
+            [entry["contract"]]
+            if entry.get("contract")
+            else [*table_of(entry, "looked_at"), *facts["contracts"]]
+        )
+        need(words.get("contract") in met, f"declined_by.trace is of the contract {words.get('contract')}")
+        axes = table_of(table_of(entry, "call"), "axes")
+        asked = dict(re.findall(r"(\w+)=(-?\d+)(?=,|$)", words.get("point", "")))
+        other = sorted(name for name in asked if name in axes and str(axes[name]) != asked[name])
+        need(not other, f"declined_by.trace is of a call with another {', '.join(other)}")
+    else:
+        # the vLLM plugin writes every target of the route, joined
+        asked = {(words.get("framework"), target) for target in words.get("target", "").split(",")}
+        hooked = {(route["framework"], route["target"]) for route in facts["routes"]}
+        need(
+            asked & hooked,
+            f"declined_by.trace: no route on the stack is {words.get('framework')}'s for {words.get('target')}",
+        )
+    return line["reason"]
+
+
 def check_work(entry, hotspot, facts, checkout):
     for name in ("contract", "schema"):
         need(entry.get(name) is None or is_text(entry[name]), f"{name} is a name")
-    if facts["outcome"] in ("handed back", "dispatched without a kernel"):
+    if facts["outcome"] in DECLINED:
         check_decline(entry, hotspot, facts, checkout)
+        traced(entry, facts, checkout)
     if entry["answer"] == "contract":
         looked = entry.get("looked_at")
         need(
@@ -643,6 +746,41 @@ def unmet(schema, versions):
     return found
 
 
+def errors_against(entry):
+    """Why a kernel that exists may not take the native one's place: both errors on the same inputs, or their absence.
+    That the answer calls the two the same shows nothing."""
+    said = table_of(entry, "errors")
+    sizes = [said.get(side) for side in ("native", "aklr")]
+    if not all(type(size) in (int, float) and math.isfinite(size) and size >= 0 for size in sizes) or not all(
+        is_text(said.get(name)) for name in ("metric", "inputs", "source")
+    ):
+        return [
+            "errors: AKLR's validation compares the kernel with its reference and not with the native one. Measure the "
+            "error of both on the same inputs, and give native, aklr, metric, inputs and source"
+        ]
+    if said["metric"] not in METRICS:
+        return [f"errors.metric is one that is smaller for the better kernel: {', '.join(METRICS)}"]
+    if sizes[1] > sizes[0]:
+        return [
+            f"another precision: the kernel's error {sizes[1]:g} is above the native {sizes[0]:g} ({said['metric']})"
+        ]
+    return []
+
+
+def notes_on(entry, facts, checkout):
+    """What a reader of the answer has to know beside it: what AKLR's log said of the call, and what the work has to show
+    before its kernel may serve."""
+    found = []
+    if facts["outcome"] in DECLINED and (reason := traced(entry, facts, checkout)):
+        found.append(f"AKLR's log: {reason}. The cited line is a reading of the source")
+    if entry["answer"] != "reuse" and entry.get("contract") not in checkout.exact:
+        found.append(
+            "Condition: on the same inputs the kernel's measured error is not above the native kernel's. Passing the "
+            "contract's error bounds alone is not enough: they are against its reference"
+        )
+    return found
+
+
 def holds_of(entry, hotspot, facts, versions, checkout, missing):
     """Why an answer that holds starts no work yet."""
     found = []
@@ -669,19 +807,15 @@ def holds_of(entry, hotspot, facts, versions, checkout, missing):
         found.append("the checkout's AKLR is no commit: whether the workload was served from it is not shown")
     elif "aklr" not in absent and not checkout.is_served_by(versions["aklr"]):
         found.append(f"AKLR {versions['aklr']} served the workload: the checkout is not shown to be the same")
-    numerics = table_of(entry, "numerics")
-    sides = [formats_in(str(numerics.get(side) or "")) for side in ("native", "aklr")]
-    if entry["answer"] == "contract":
-        if not sides[0]:
-            found.append("numerics: native, the precision that a new contract has to keep, is not named")
-    elif not all(sides) or "same" not in numerics:
-        found.append("numerics: the precision of the sums and roundings on both sides is not compared")
-    elif numerics["same"] is True and sides[0] != sides[1] and set(sides[0]) == set(sides[1]):
+    if not formats_in(str(table_of(entry, "numerics").get("native") or "")):
+        found.append("numerics: native, the precision that has to be kept, is not named")
+    if entry["answer"] == "reuse" and entry["contract"] not in checkout.exact:
+        found += errors_against(entry)
+    if facts["outcome"] in DECLINED and not traced(entry, facts, checkout):
         found.append(
-            "numerics: name the formats of both sides in one order, first of the sums, then of what is rounded"
+            "declined_by: a line of the source does not show that this call took that branch. Run the workload once with "
+            "AKLR_TRACE=all and give the logged line as declined_by.trace"
         )
-    elif numerics["same"] is not True or sides[0] != sides[1]:
-        found.append(f"another precision: native {numerics['native']}; AKLR {numerics['aklr']}")
     if entry["answer"] in ("reuse", "measure"):
         found += unmet(checkout.schemas[entry["contract"]][entry["schema"]], versions)
     if facts["outcome"] == "no frame of AKLR" and facts["routes"]:
@@ -698,7 +832,8 @@ def holds_of(entry, hotspot, facts, versions, checkout, missing):
 
 
 def read_answers(path, found, checkout, missing=""):
-    """[(hotspot, facts, entry, mismatch, holds)] in the diagnosis's order; an entry without an answer stays open."""
+    """[(hotspot, facts, entry, mismatch, holds, notes)] in the diagnosis's order; an entry without an answer stays
+    open."""
     given = json.loads(path.read_text()) if path else {"opportunities": []}
     entries = given.get("opportunities") if isinstance(given, dict) else None
     if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
@@ -710,15 +845,16 @@ def read_answers(path, found, checkout, missing=""):
     rows = []
     for hotspot in found:
         entry, facts = by_id.get(hotspot["id"]) or {}, facts_of(hotspot, checkout)
-        mismatch, holds = None, []
+        mismatch, holds, notes = None, [], []
         if entry.get("answer") is not None:
             try:
                 check_answer(entry, hotspot, facts, checkout)
                 if entry["answer"] in WORK:
                     holds = holds_of(entry, hotspot, facts, table_of(given, "versions"), checkout, missing)
+                    notes = notes_on(entry, facts, checkout)
             except Mismatch as error:
                 mismatch = str(error)
-        rows.append((hotspot, facts, entry, mismatch, holds))
+        rows.append((hotspot, facts, entry, mismatch, holds, notes))
     return rows
 
 
@@ -743,7 +879,7 @@ def draft(found, checkout):
 def report(rows):
     """The list for people: what to start, what waits for what, and what is not settled."""
     ready, held, open_, done = [], [], [], []
-    for hotspot, facts, entry, mismatch, holds in rows:
+    for hotspot, facts, entry, mismatch, holds, notes in rows:
         tensors = "; ".join(f"{name} {', '.join(map(str, hotspot[name]))}" for name in ("shapes", "dtypes"))
         head = (
             f"**{hotspot['id']}**, `{hotspot['call_site']}`\n"
@@ -758,7 +894,8 @@ def report(rows):
             what = f"{ANSWERS[answer]}. {entry['why']}" + (
                 f" (`{entry['contract']}`)" if entry.get("contract") else ""
             )
-            (held if holds else ready).append(f"- {head}{what}" + "".join(f"\n  - {why}" for why in holds))
+            said = "".join(f"\n  - {note}" for note in [*notes, *holds])
+            (held if holds else ready).append(f"- {head}{what}{said}")
         elif answer in ("served", "waiting") or (answer is None and facts["outcome"] == "served"):
             contracts = ", ".join(f"`{name}`" for name in facts["contracts"])
             done.append(f"- {head}{ANSWERS[answer or 'served']}" + (f", {contracts}" if contracts else ""))
@@ -803,9 +940,9 @@ def main(argv=None):
     if arguments.command == "report":
         print((f"The diagnosis is not complete: {missing}\n\n" if missing else "") + report(rows))
         return
-    if wrong := [f"{hotspot['id']}: {mismatch}" for hotspot, _, _, mismatch, _ in rows if mismatch]:
+    if wrong := [f"{hotspot['id']}: {mismatch}" for hotspot, _, _, mismatch, *_ in rows if mismatch]:
         sys.exit("\n".join(wrong))
-    answered = sum(entry.get("answer") is not None for _, _, entry, _, _ in rows)
+    answered = sum(entry.get("answer") is not None for _, _, entry, *_ in rows)
     print(f"{answered} answers hold, {len(rows) - answered} hotspots are open")
 
 

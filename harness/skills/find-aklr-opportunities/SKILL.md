@@ -40,10 +40,10 @@ kernel's `requires` names), and for each open hotspot an `answer` with `why`:
 
 | `answer` | When | Give |
 |---|---|---|
-| `reuse` | A qualified kernel has the call's Point | `contract`, `schema`, `call`, `seen_in`, `numerics` |
-| `measure` | The kernel of the Point has no measurement | the same |
-| `kernel` | A contract admits the call, and no qualified kernel has its Point | the same without `schema`, and `accepts`: how the contract's ranges and conditions admit it |
-| `contract` | No contract computes this | `looked_at`: the nearest contracts, with those on the stack and of its routes, each with why it is another; `numerics` with `native` |
+| `reuse` | A qualified kernel has the call's Point | `contract`, `schema`, `call`, `seen_in`, `numerics`, `errors` |
+| `measure` | The kernel of the Point has no measurement | the same without `errors` |
+| `kernel` | A contract admits the call, and no qualified kernel has its Point | the same without `schema` and `errors`, and `accepts`: how the contract's ranges and conditions admit it |
+| `contract` | No contract computes this | `looked_at`: the nearest contracts, with those on the stack and of its routes, each with why it is another; `numerics` |
 | `waiting` | The time is a wait | `waits_for`: what for, and what shows it |
 | `unknown` | Anything else | `missing`: the evidence that would settle it |
 
@@ -53,9 +53,20 @@ kernel's `requires` names), and for each open hotspot an `answer` with `why`:
   kernels qualifies. `seen_in` says for `axes`, `attrs`, `dtypes` and `layout` where each value was seen that the hotspot
   does not show. A schema is not such a place.
 - **`declined_by`:** for a call that was handed back or dispatched, `file`, `line` and `source` (the whole line) of AKLR's
-  line that declines it. Check its condition against this call, not against the function in general.
-- **`numerics`:** `native` and `aklr` name the format in which each side sums and then those it rounds to, with the lines
-  read, and `same` says whether they agree. A float32 sum is not a bfloat16 sum of the same shapes.
+  line that declines it. Check its condition against this call, not against the function in general. The line shows where a
+  call can be handed back, not that this one was: `trace` is the line that a run with `AKLR_TRACE=all` logged for it,
+  `[aklr op] ...` or `[aklr plugin] ...` with `result=fallback`. Without it the answer is held. A line of the plugin names
+  the route and no sizes, and the log has each distinct call once: see that it is this call's.
+- **`numerics`:** `native` names the format in which the native side sums and then those it rounds to, with the lines read:
+  the precision that has to be kept.
+- **`errors`:** AKLR's validation holds a kernel to the error bounds of its contract, against a reference. It never compares
+  with the native kernel, so a kernel that passes can still be less exact than what it replaces, and `determinism` only
+  says that two runs give the same bytes. For a kernel that exists give the error of both on the same inputs: `native`,
+  `aklr`, `metric`, `inputs` (seed and distribution) and `source`. `metric` is one of `max_abs`, `mean_abs`, `rmse`,
+  `relative_l2`, `max_ulp` and `mismatches`, which all grow with the error. An SQNR of d dB is a `relative_l2` of
+  10 ** (-d / 20). A `reuse` without them is held. A `measure` or `kernel` may start, on the condition in the report: the
+  kernel's error on the same inputs is not above the native one's. Only a contract whose source shows every bound as zero
+  is exempt.
 - **`attach`:** when the function only wraps one AITER call, what else it does. A route does not replace such a function:
   see step 2 of [`add-aklr-plugin`](../add-aklr-plugin/SKILL.md).
 
@@ -78,8 +89,12 @@ kernel's `requires` names), and for each open hotspot an `answer` with `why`:
     "dtypes": "cu_seqlens_q: <engine file>:<line>",
     "layout": "<engine file>:<line>, the cache's allocation"
   },
-  "declined_by": {"file": "aklr/plugins/...", "line": 88, "source": "if window != (-1, -1):"},
-  "numerics": {"native": "...", "aklr": "...", "same": true}
+  "declined_by": {
+    "file": "aklr/plugins/...", "line": 88, "source": "if window != (-1, -1):",
+    "trace": "[aklr op] pid=7 contract=unified_attention@1.0 scenario=... point=total_q=24,batch=3,... result=fallback kernel=- reason=no_workload"
+  },
+  "numerics": {"native": "sums in float32, rounds to bfloat16 (<file>:<line>)"},
+  "errors": {"native": 0.0012, "aklr": 0.0011, "metric": "relative_l2", "inputs": "seed 0, ...", "source": "..."}
 }
 ```
 
@@ -92,7 +107,8 @@ python3 $script report hotspots.json opportunities.json --checkout <served check
 
 `check` ends with 1 and names each answer that the evidence contradicts or does not carry. Correct the answer, not the
 evidence. The report puts an answer under "Ready to start" only when nothing holds it: a diagnosis that is not
-complete, a hypothesis, another version, an unmet requirement of the kernel, another precision, a missing place to attach.
+complete, a hypothesis, another version, an unmet requirement of the kernel, a larger error than the native kernel's or
+none compared, a cited line without AKLR's log, a missing place to attach.
 
 The program sees neither whether a contract computes what the call computes nor an input that the call passes and no answer
 mentions, and it takes your word for the precision and for what was seen where. Have someone who did not write the answers
