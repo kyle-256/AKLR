@@ -530,6 +530,20 @@ def test_what_waits_for_a_sample_on_another_aiter_is_counted_apart(world):
     assert "wait for nothing but" not in world(held("Q3", "incomplete"))[1]
 
 
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_the_report_says_where_a_takeover_attaches(world, elsewhere):
+    at = {"how": "a route", "at": "m.M.apply", "in": "aklr/plugins/sglang/"} | (
+        {"elsewhere": True} if elsewhere else {}
+    )
+    _, text = world(question("Q2", ["h2"], one={"attach": at}))
+    assert (
+        "**Where it attaches** (read from the sources): a route on `m.M.apply`, in `aklr/plugins/sglang/`"
+        in text
+    )
+    assert ("What is said above of a change in AITER is not part of this work" in text) is elsewhere
+    assert "Where it attaches" not in world(question("Q2", ["h2"]))[1]
+
+
 def test_what_a_takeover_makes_unnecessary_counts_toward_its_bound(world):
     """h3 launches at the floor: alone there is nothing to gain. The same call also stands for h2's launches."""
     alone = question("Q3", ["h3"], ready="needs_points")
