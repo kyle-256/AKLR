@@ -20,8 +20,10 @@ import os
 import subprocess
 from pathlib import Path
 
-# a repository's own configuration may name programs for git to run: not while it is only being read
-QUIET = ("-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# a repository's own configuration may name programs for git to run: not while it is only being read. Nor may its
+# replace refs show another commit, tree or file under the id of the one that is asked for
+QUIET = ("--no-replace-objects", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
+         "-c", "core.hooksPath=/dev/null")  # fmt: skip
 # what a source directory is read or built from
 SOURCE = {".py", ".pyi", ".json", ".toml", ".txt", ".yaml", ".yml", ".cfg", ".ini", ".csv", ".c", ".cc", ".cpp",
           ".cu", ".cuh", ".h", ".hpp", ".hip", ".s", ".mlir", ".sh"}  # fmt: skip
@@ -35,9 +37,17 @@ class Unknown(Exception):
     """git does not say what a directory holds."""
 
 
+def environment() -> dict:
+    """This process's, without what would point git at another repository, index or object store (GIT_DIR and others,
+    as a git hook sets them)."""
+    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+
+
 def _run(at: Path, *args: str) -> bytes:
     try:
-        done = subprocess.run(["git", *QUIET, "-C", str(at), *args], capture_output=True, timeout=600)
+        done = subprocess.run(
+            ["git", *QUIET, "-C", str(at), *args], capture_output=True, timeout=600, env=environment()
+        )
     except (OSError, subprocess.SubprocessError) as error:
         raise Unknown(f"git {args[0]} did not run in {at}: {type(error).__name__}") from None
     if done.returncode != 0:
