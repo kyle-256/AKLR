@@ -704,6 +704,68 @@ def test_a_source_that_differs_from_its_commit_neither_passes_nor_blames_a_depen
         preflight.verify(clean, request)
 
 
+def another(root, path):
+    """(the ids of HEAD, its tree and the file at `path`; those of a later commit that changes the file), at the first."""
+
+    def ids():
+        return [git(root, "rev-parse", name) for name in ("HEAD", "HEAD^{tree}", f"HEAD:{path}")]
+
+    first = ids()
+    append(root, path)
+    git(root, "commit", "-qam", "another")
+    second = ids()
+    git(root, "reset", "-q", "--hard", first[0])
+    return first, second
+
+
+@pytest.mark.parametrize("name, path", [("aiter", OP), ("aklr", SELECTOR)])
+@pytest.mark.parametrize("what", [0, 1, 2], ids=["commit", "tree", "file"])
+def test_what_git_shows_in_the_place_of_a_commit_is_not_that_commit(request_of, tmp_path, name, path, what):
+    """`git replace`: HEAD keeps its id, and what is checked out under it is another's."""
+    request, root = request_of(), tmp_path / name
+    clean = preflight.evaluate(request)
+    assert clean["verdict"] == "pass", clean["why"]
+    first, second = another(root, path)
+    git(root, "replace", first[what], second[what])
+    git(root, "rm", "-q", "-r", "--cached", ".")
+    git(root, "reset", "-q", "--hard", "HEAD")
+    assert git(root, "rev-parse", "HEAD") == first[0] and "# changed" in (root / path).read_text()
+    assert what == 2 or not git(root, "status", "--porcelain")  # git itself sees no change of the first two
+    doc = preflight.evaluate(request)
+    assert doc["verdict"] == "blocked", doc["why"]
+    label = "aklr" if name == "aklr" else "aiter image"
+    assert doc["checkouts"][label]["state"] == "changed", doc["checkouts"][label]
+    assert "upstream" not in [fix["code"] for fix in doc["fixes"]]
+    with pytest.raises(preflight.PreflightError):
+        preflight.verify(clean, request)
+
+
+@pytest.mark.parametrize("name, path", [("aiter", OP), ("aklr", SELECTOR)])
+def test_a_commit_whose_own_files_are_there_is_it_whatever_git_would_show(request_of, tmp_path, name, path):
+    """The same replace refs over a checkout that holds what its commit holds: that is what is read."""
+    request, root = request_of(), tmp_path / name
+    clean = preflight.evaluate(request)
+    first, second = another(root, path)
+    for old, new in zip(first, second):
+        git(root, "replace", old, new)
+    doc = preflight.evaluate(request)
+    assert doc["verdict"] == "pass", doc["why"]
+    assert preflight.verify(clean, request)
+
+
+def test_the_environment_of_a_git_hook_does_not_name_the_checkout(request_of, tmp_path, monkeypatch):
+    request = request_of()
+    other = tmp_path / "other"
+    other.mkdir()
+    git(other, "init", "-q")
+    for name, value in (("GIT_DIR", ".git"), ("GIT_WORK_TREE", "."), ("GIT_INDEX_FILE", ".git/none")):
+        monkeypatch.setenv(name, str(other / value))
+    # nor where the check fetches a source itself: this would have written to that other repository
+    assert preflight.git(tmp_path / "aklr", "rev-parse", "HEAD") == request["aklr_commit"]
+    doc = preflight.evaluate(request)
+    assert doc["verdict"] == "pass", doc["why"]
+
+
 def build_leftovers(root):
     put(root, ".git/info/exclude", "_version.py\n*.so\nbuild/\n*.egg-info/\n.venv/\n")
     package = "aiter" if (root / "aiter").is_dir() else "aklr"

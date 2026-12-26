@@ -163,6 +163,7 @@ def git(directory: Path, *args: str) -> str | None:
             capture_output=True,
             text=True,
             timeout=600,
+            env=checkout.environment(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
