@@ -2766,6 +2766,29 @@ def in_aiter(pack, answer):
         return False
 
 
+# what a text says of a change in AITER by: a module or a file of it, or the decorator that opens a function
+IN_AITER = re.compile(r"(?<![\w./])aiter[./]\w|@_?route\b")
+
+
+def attached_at(pack, answer):
+    """Where in AKLR's tree the takeover is made, by the sources alone: {"how", "at", "in"}, and ``elsewhere`` where the
+    answer's own words also describe a change in AITER, which no takeover may wait for. None where a rule is in the way."""
+    if answer.get("plugin_rule") != "ok":
+        return None
+    if way := answer.get("interface"):
+        return {"how": "a selector", "at": way["target"], "in": "aklr/plugins/aiter/provider/"}
+    targets = hooked_targets(pack, answer)
+    package = targets[0][1]
+    out = {"at": ", ".join(target for target, _ in targets), "in": f"aklr/plugins/{package}/"}
+    route = (answer.get("takeover") or {}).get("route")
+    if answer["verdict"] != "route_missing" and isinstance(route, dict) and route.get("file"):
+        out |= {"how": "the route that is there", "in": f"{route['file']}:{route.get('line')}"}
+    else:
+        out["how"] = "a route"
+    said = str((answer.get("takeover") or {}).get("change") or "")
+    return out | ({"elsewhere": True} if IN_AITER.search(said) else {})
+
+
 def every_one_usable(points, what):
     """``points`` are (values not sampled, status): each combination of values needs a usable point of its own."""
     by = {}
@@ -3545,6 +3568,8 @@ def check(pack, answers):
             answer = ruled(pack, answer) | {"route_there": hangs_there(pack, answer)}
             if way := through_interface(pack, answer):
                 answer["interface"] = way
+            if at := attached_at(pack, answer):
+                answer["attach"] = at
             answer = dispatched_as(answer)
         out.append(answer)
     verdicts = {i: a["verdict"] for a in out for i in a.get("covers") or [] if isinstance(i, str)}

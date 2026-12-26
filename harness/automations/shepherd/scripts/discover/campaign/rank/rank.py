@@ -490,6 +490,16 @@ def details(question, which, times):
         out.append(
             f"- **How AKLR takes it**: contract {code(takeover.get('contract'))}. {plain(takeover.get('change'))}"
         )
+        if at := one.get("attach"):
+            out.append(
+                f"- **Where it attaches** (read from the sources): {at['how']} on {code(at['at'])}, in {code(at['in'])}; "
+                "nothing in AITER or in the framework is changed"
+                + (
+                    ". What is said above of a change in AITER is not part of this work"
+                    if at.get("elsewhere")
+                    else ""
+                )
+            )
         if one.get("interface"):
             way = one["interface"]
             todo = "; ".join(way["needs"]) or "it was on when the sample was taken"
