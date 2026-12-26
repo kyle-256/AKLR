@@ -103,6 +103,11 @@ class Frame:
         return bool(HOOK.fullmatch(self.path))
 
     @property
+    def is_between(self):
+        """It only passes the call on."""
+        return bool(BETWEEN.fullmatch(self.text)) or self.path.endswith("torch/nn/modules/module.py")
+
+    @property
     def is_readable(self):
         """It names a place. One of AKLR's is written from `aklr/` on, or nothing can be said of it."""
         if not self.path:
@@ -248,6 +253,14 @@ def min_speedup(root):
     raise SystemExit("aklr/core/platform/env.py has no DEFAULT_MIN_SPEEDUP")
 
 
+def read_dtypes(root):
+    """The names of AKLR's dtypes."""
+    for node in ast.parse((root / "aklr/core/contract/semantics/_dtypes.py").read_text()).body:
+        if isinstance(node, ast.ClassDef) and node.name == "DType":
+            return {made.value.value for made in node.body if isinstance(made, ast.Assign)}
+    raise SystemExit("aklr/core/contract/semantics/_dtypes.py has no DType")
+
+
 def own_file(root, name):
     """The path of a file of the checkout's `aklr/`, or None: a stack and an answer may name any path."""
     path, own = (root / name).resolve(), (root / "aklr").resolve()
@@ -283,12 +296,7 @@ class Checkout:
         self.root = root
         self.routes, self.schemas = read_routes(root), read_schemas(root)
         self.any_size = read_any_size(root)
-        self.dtypes = {
-            tensor["dtype"]
-            for schemas in self.schemas.values()
-            for schema in schemas.values()
-            for tensor in (*schema["inputs"].values(), *schema["outputs"].values())
-        }
+        self.dtypes = read_dtypes(root)
         self.bar, self.head = min_speedup(root), head_of(root)
 
     def is_served_by(self, version):
@@ -380,7 +388,7 @@ def read_call(call, contract, checkout):
         elif key[0] == "attrs":
             need(type(value) in map(type, theirs), f"{what} is {value!r}, and the schemas have {theirs[0]!r}")
         elif key[0] == "dtypes":
-            need(value in checkout.dtypes, f"{what}: no schema has a dtype {value!r}")
+            need(value in checkout.dtypes, f"{what}: AKLR has no dtype {value!r}")
         else:
             sources = "".join(checkout.contract_source(file) for file in schemas)
             is_layout = value in theirs or f'"{value}"' in sources
@@ -428,7 +436,7 @@ def gaps_of(hotspot, stack, checkout):
         found.append(f"the stack has an entry that is no `path:line function`: {strange[0]!r}")
     elif stack and not any(Frame(hotspot["call_site"]).is_same(frame) for frame in stack):
         found.append(f"the call site {hotspot['call_site']} is not on the stack")
-    if len(stack) == 1:
+    if stack and len([frame for frame in stack if not frame.is_between]) < 2:
         found.append("the stack is one function: neither who calls it nor what launches the kernel is shown")
     if stack and stack[-1].is_hook:
         found.append("the stack ends in a hook of AKLR: the function that launches the kernel is missing")
@@ -602,6 +610,13 @@ def check_work(entry, hotspot, facts, checkout):
     need(is_text(entry.get("accepts")), "accepts: how the contract's ranges and conditions admit this call")
 
 
+def is_explained(text, passed, checkout):
+    """A dtype of the diagnosis is one of the call's. `uint8 (e8m0)` stores a float8_e8m0: a note may name the format."""
+    words = re.findall(r"\w+", text)
+    parts = {part for dtype in passed for part in (dtype, *dtype.split("_")[1:])}
+    return not set(words) & checkout.dtypes or any(word.startswith(part) for word in words for part in parts)
+
+
 def unmet(schema, versions):
     """What the schema's kernel requires and the served stack does not show to have."""
     wants = schema["kernel"].get("requires") or {}
@@ -628,11 +643,13 @@ def unmet(schema, versions):
     return found
 
 
-def holds_of(entry, hotspot, facts, versions, checkout):
+def holds_of(entry, hotspot, facts, versions, checkout, missing):
     """Why an answer that holds starts no work yet."""
     found = []
     if hotspot["confidence"] != "confirmed":
         found.append("the diagnosis is a hypothesis")
+    if missing:
+        found.append(f"the diagnosis is not complete: {missing}")
     if not hotspot["max_gain"]:
         found.append("the diagnosis sees nothing to gain")
     passed = [value for value in ((entry.get("call") or {}).get("dtypes") or {}).values() if value]
@@ -641,6 +658,10 @@ def holds_of(entry, hotspot, facts, versions, checkout):
             f"the diagnosis shows {len(hotspot['shapes'])} tensors and the call names {len(passed)}: does the contract take "
             "all that the engine passes?"
         )
+    if passed and (
+        strange := [text for text in hotspot["dtypes"] if not is_explained(text, passed, checkout)]
+    ):
+        found.append(f"the diagnosis shows a tensor of {strange[0]}, and the call has none")
     absent = [n for n in ("aklr", "engine", "aiter") if not VERSION.fullmatch(str(versions.get(n)))]
     if absent:
         found.append(f"the served version of {', '.join(absent)} is not given")
@@ -655,6 +676,10 @@ def holds_of(entry, hotspot, facts, versions, checkout):
             found.append("numerics: native, the precision that a new contract has to keep, is not named")
     elif not all(sides) or "same" not in numerics:
         found.append("numerics: the precision of the sums and roundings on both sides is not compared")
+    elif numerics["same"] is True and sides[0] != sides[1] and set(sides[0]) == set(sides[1]):
+        found.append(
+            "numerics: name the formats of both sides in one order, first of the sums, then of what is rounded"
+        )
     elif numerics["same"] is not True or sides[0] != sides[1]:
         found.append(f"another precision: native {numerics['native']}; AKLR {numerics['aklr']}")
     if entry["answer"] in ("reuse", "measure"):
@@ -672,7 +697,7 @@ def holds_of(entry, hotspot, facts, versions, checkout):
     return found
 
 
-def read_answers(path, found, checkout):
+def read_answers(path, found, checkout, missing=""):
     """[(hotspot, facts, entry, mismatch, holds)] in the diagnosis's order; an entry without an answer stays open."""
     given = json.loads(path.read_text()) if path else {"opportunities": []}
     entries = given.get("opportunities") if isinstance(given, dict) else None
@@ -690,7 +715,7 @@ def read_answers(path, found, checkout):
             try:
                 check_answer(entry, hotspot, facts, checkout)
                 if entry["answer"] in WORK:
-                    holds = holds_of(entry, hotspot, facts, table_of(given, "versions"), checkout)
+                    holds = holds_of(entry, hotspot, facts, table_of(given, "versions"), checkout, missing)
             except Mismatch as error:
                 mismatch = str(error)
         rows.append((hotspot, facts, entry, mismatch, holds))
@@ -772,9 +797,11 @@ def main(argv=None):
     if arguments.command == "draft":
         print(json.dumps(draft(found, checkout), indent=2))
         return
-    rows = read_answers(arguments.opportunities, found, checkout)
+    diagnosis = json.loads(arguments.hotspots.read_text())
+    missing = "" if diagnosis["complete"] else diagnosis["missing"]
+    rows = read_answers(arguments.opportunities, found, checkout, missing)
     if arguments.command == "report":
-        print(report(rows))
+        print((f"The diagnosis is not complete: {missing}\n\n" if missing else "") + report(rows))
         return
     if wrong := [f"{hotspot['id']}: {mismatch}" for hotspot, _, _, mismatch, _ in rows if mismatch]:
         sys.exit("\n".join(wrong))

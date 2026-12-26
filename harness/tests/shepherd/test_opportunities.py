@@ -28,6 +28,13 @@ OPEN, WINDOW = f"{OP}/impls/triton/open.json", f"{OP}/impls/triton/window.json"
 CONTRACT = "paged_attention@1.0"
 SOURCES = {
     "aklr/core/platform/env.py": "DEFAULT_MIN_SPEEDUP = 1.05\n",
+    "aklr/core/contract/semantics/_dtypes.py": (
+        'class DType(str, Enum):\n    """A dtype."""\n\n'
+        + "".join(
+            f"    {name.upper()} = {name!r}\n"
+            for name in ("float32", "float16", "bfloat16", "float8_e8m0", "int32")
+        )
+    ),
     RUNNABLE: (
         "class Runnable:\n    def __init__(self, fn):\n        self.fn = fn\n\n"
         "    def __call__(self, **call):\n        return self.fn(**call)\n"
@@ -226,6 +233,8 @@ def test_only_a_call_of_the_runnable_is_served(root, path, function, outcome):
         ({"stack": [ENGINE, f"{VLLM_SHELL}:1 wrapper"]}, "the stack ends in a hook"),
         ({"stack": [CALLER, AITER]}, "is not on the stack"),
         ({"stack": [ENGINE]}, "the stack is one function"),
+        ({"stack": [ENGINE, "nn.Module: Linear_0"]}, "the stack is one function"),
+        ({"stack": [ENGINE, "torch/nn/modules/module.py:1775 _call_impl"]}, "the stack is one function"),
         ({"stack": [ENGINE, "aklr.core.runtime.builder.runnable:5 __call__"]}, "is no `path:line function`"),
         ({"call_site": "sglang/srt/layers/attention.py:41 paged_attention"}, "is not on the stack"),
         ({"call_site": "sglang/srt/layers/attention.py:40 other"}, "is not on the stack"),
@@ -300,7 +309,7 @@ def spoil(entry, path, value):
         ("call.attrs.causal", "true", "attrs causal is 'true', and the schemas have True"),
         ("call.dtypes.q", None, "leaves out dtypes q"),
         ("call.dtypes.q", "float32", "another Point"),
-        ("call.dtypes.q", "bf16", "no schema has a dtype 'bf16'"),
+        ("call.dtypes.q", "bf16", "AKLR has no dtype 'bf16'"),
         ("call.layout", None, "leaves out layout"),
         ("call.layout", "one_block", "another Point"),
         ("call.layout", "split-pages", "the contract has no layout 'split-pages'"),
@@ -509,7 +518,11 @@ def test_a_changed_checkout_holds_the_work(root):
         ({"native": "sums in float32", "aklr": "sums in bf16", "same": True}, "another precision"),
         (
             {"native": "sums in f32, gives bf16", "aklr": "sums in bf16, gives f32", "same": True},
-            "another precision",
+            "of both sides in one order",
+        ),
+        (
+            {"native": "bf16 in, sums in f32", "aklr": "sums in f32 of bf16", "same": True},
+            "of both sides in one order",
         ),
         ({"native": "the same", "aklr": "the same", "same": True}, "is not compared"),
         ({"same": True}, "is not compared"),
@@ -528,12 +541,38 @@ def test_another_precision_holds_the_work(root, numerics, reason):
     [
         ({"confidence": "hypothesis"}, "a hypothesis"),
         ({"max_gain": 0}, "nothing to gain"),
+        ({"dtypes": ["bfloat16", "int32"]}, "shows a tensor of int32, and the call has none"),
         ({"shapes": ["q [24, 64]", "out [24, 64]", "bias [64]"]}, "shows 3 tensors and the call names 2"),
     ],
 )
 def test_a_diagnosis_that_does_not_carry_the_work_holds_it(root, changes, reason):
     section, text = section_of(root, hotspot(handed_back(root), **changes), reuse(root))
     assert section == "Held" and reason in text
+
+
+@pytest.mark.parametrize(
+    "dtypes", [["bfloat16 (on the wire)"], ["bf16 activations"], ["int32 (bfloat16 pairs)", "bfloat16"]]
+)
+def test_a_note_on_a_dtype_is_no_other_tensor(root, dtypes):
+    entry = reuse(root)
+    entry["seen_in"]["dtypes"] = "q, out: the call's arguments"
+    assert section_of(root, hotspot(handed_back(root), dtypes=dtypes), entry)[0] == "Ready to start"
+
+
+def test_an_incomplete_diagnosis_starts_no_work(root):
+    files = [root.parent / name for name in ("hotspots.json", "opportunities.json")]
+    section_of(root, hotspot(handed_back(root)), reuse(root))
+    diagnosis = json.loads(files[0].read_text()) | {"complete": False, "missing": "the captures of rank 0"}
+    write(root.parent, "hotspots.json", diagnosis)
+    run = [sys.executable, INFERENCE / "opportunities.py", "report", *files, "--checkout", root]
+    text = subprocess.run(run, check=True, capture_output=True, text=True).stdout
+    assert "## Ready to start (0)" in text and text.count("not complete: the captures of rank 0") == 2
+
+
+def test_a_dtype_that_no_file_has_yet_can_ask_for_a_kernel(root):
+    entry = reuse(root) | {"answer": "kernel", "schema": None, "accepts": "the contract takes float16"}
+    entry["call"]["dtypes"] = {"q": "float16", "out": "float16"}
+    assert section_of(root, hotspot(handed_back(root), dtypes=["float16"]), entry)[0] == "Ready to start"
 
 
 def test_a_wait_names_what_it_waits_for(root):

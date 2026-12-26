@@ -91,8 +91,8 @@ python3 $script report hotspots.json opportunities.json --checkout <served check
 ```
 
 `check` ends with 1 and names each answer that the evidence contradicts or does not carry. Correct the answer, not the
-evidence. The report puts an answer under "Ready to start" only when nothing holds it: a hypothesis, another version, an
-unmet requirement of the kernel, another precision, a missing place to attach.
+evidence. The report puts an answer under "Ready to start" only when nothing holds it: a diagnosis that is not
+complete, a hypothesis, another version, an unmet requirement of the kernel, another precision, a missing place to attach.
 
 The program sees neither whether a contract computes what the call computes nor an input that the call passes and no answer
 mentions, and it takes your word for the precision and for what was seen where. Have someone who did not write the answers
