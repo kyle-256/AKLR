@@ -1,0 +1,46 @@
+# Try Shepherd's discovery tools
+
+This branch brings together the independent changes proposed in [#176](https://github.com/zhenhuang12/AKLR/issues/176).
+Each tool can be tried separately. The example starts with synthetic reviewed questions. It does not perform
+live sampling, model review or patch generation.
+
+## Produce a report locally
+
+Use Python 3.12 from the repository root. The example requires no GPU, tokens or extra Python packages.
+
+```bash
+(
+  set -eu
+  cd harness/automations/shepherd/scripts/discover/campaign/rank
+  out=$(mktemp -d)
+  for phase in decode prefill; do
+    python3 rank.py --pack "example/$phase/pack" --merged "example/$phase/merged.json" \
+      --bounds example/bounds.json --about example/about.json --out "$out/$phase"
+    cmp "$out/$phase/report.md" "example/expected/$phase.md"
+  done
+  python3 overview.py --out "$out/overview.md" \
+    "decode=$out/decode/ranked.json" "prefill=$out/prefill/ranked.json"
+  cmp "$out/overview.md" example/expected/overview.md
+  cat "$out/overview.md"
+  echo "Reports in $out"
+)
+```
+
+These reports give estimated upper bounds. Verify native and candidate errors for each output and modified
+input on identical inputs before approving reuse, even when the contract has zero tolerance.
+
+## Where to start
+
+| Task | Code or instructions | Review |
+| --- | --- | --- |
+| Check the build before reusing compiled AITER modules | [Label and check](benchmarks/workload/jit_cache.py) | [#179](https://github.com/zhenhuang12/AKLR/pull/179) |
+| Check trace coverage and graph capture matches | [Profile coverage](harness/automations/shepherd/scripts/discover/evidence/COVERAGE.md) | [#178](https://github.com/zhenhuang12/AKLR/pull/178) |
+| Collect route conditions and return decisions | [Optional profiling probe](benchmarks/workload/route_probe/README.md) | [#183](https://github.com/zhenhuang12/AKLR/pull/183) |
+| Check a diagnosis and proposed work against serving evidence | [Analysis instructions](harness/skills/find-aklr-opportunities/SKILL.md) | [#177](https://github.com/zhenhuang12/AKLR/pull/177) |
+| Rank reviewed opportunities and report by phase | [Example and formats](harness/automations/shepherd/scripts/discover/campaign/rank/README.md) | [#182](https://github.com/zhenhuang12/AKLR/pull/182) |
+| Verify candidate routes before timing a change | [Two-version workload measurement](benchmarks/workload/measure.py) | [#180](https://github.com/zhenhuang12/AKLR/pull/180) |
+| Rehearse inference workflow commands | [CPU rehearsals](harness/automations/shepherd/REHEARSAL.md) | [#181](https://github.com/zhenhuang12/AKLR/pull/181) |
+
+The ranking input is an evidence pack and reviewed questions. The diagnosis checker consumes
+`hotspots.json` and its own answers. They are separate formats. Issue rehearsals are opt-in and
+only become active when installed on the default branch with the documented configuration.
