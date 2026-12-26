@@ -291,7 +291,7 @@ def merge(stage, out, groups):
     answers = [str(out / "answers" / g / ANSWERS) for g in groups]
     command = [sys.executable, "-B", str(stage.inputs / "check" / "merge.py")]
     command += ["--pack", str(stage.inputs / "evidence"), "--tree", str(stage.inputs / "aklr_tree")]
-    command += ["--out", str(out / "merged"), *answers]
+    command += [*stage.stack_aiter, "--out", str(out / "merged"), *answers]
     done = subprocess.run(command, capture_output=True, text=True, timeout=3600, env=quiet_environment())
     (out / "merge.log").write_text(done.stdout + done.stderr)
     return done.returncode, done.stdout + done.stderr
@@ -437,7 +437,7 @@ def confirm(stage, merged, directory, reviews, target):
         files[-1].write_text(json.dumps(review.review_file(by, entries), ensure_ascii=False, indent=1))
     command = [sys.executable, "-B", str(stage.inputs / "check" / "confirm.py")]
     command += ["--pack", str(stage.inputs / "evidence"), "--tree", str(stage.inputs / "aklr_tree")]
-    command += ["--merged", str(merged), "--out", str(target)]
+    command += [*stage.stack_aiter, "--merged", str(merged), "--out", str(target)]
     command += map(str, files)
     done = subprocess.run(command, capture_output=True, text=True, timeout=3600, env=quiet_environment())
     if done.returncode or not target.is_file():
@@ -569,6 +569,8 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
         stage = sandbox.Stage(root=before.get("stage"))
     except (ValueError, FileExistsError) as error:
         raise Stopped("the stage of the run being resumed cannot be made again", str(error)) from error
+    if args.stack_aiter:
+        stage.stack_aiter = ["--stack-aiter", str(args.stack_aiter.resolve())]
     server = None
     try:
         if client[0] == "claude" and not args.replay:
@@ -667,6 +669,12 @@ def arguments(argv):
         "--framework-source", type=Path, help="holds sglang/ or vllm/, where it is not in the sample"
     )
     parser.add_argument("--aiter-source", type=Path, help="holds aiter/, where it is not in the sample")
+    parser.add_argument(
+        "--stack-aiter",
+        type=Path,
+        help="a checkout of the AITER that the tree's stack.json names, for a sample taken on another one: the checker "
+        "reads it, the agents do not",
+    )
     parser.add_argument("--task", help="TASK.md, where it is not the pack's")
     parser.add_argument("--check", help="the checker's directory, where it is not this repository's")
     parser.add_argument("--prompts", help="the prompts' directory, where it is not the pack's")
