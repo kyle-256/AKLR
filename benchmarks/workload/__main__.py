@@ -11,7 +11,7 @@ from pathlib import Path
 
 from utils.gh import ConfigError
 
-from workload import measure, profile, served
+from workload import measure, profile, profile_vllm, served
 from workload.definition import Refused, load_grant, resolve, resolve_launch
 from workload.session import Session
 from workload.version import check_stack, load
@@ -122,18 +122,30 @@ def main(argv: list[str] | None = None) -> int:
         out = args.out.resolve()
         work = (args.work or out / "work").resolve()
         session = Session(args.command, args.workload, plan, versions, grant, out, work)
+        if args.command == "profile" and plan["framework"]["id"] == "vllm":
+            profile_vllm.check_launch(session.launches["A"]["command"])
     except (Refused, ConfigError, OSError, ValueError, KeyError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return EXIT_CODES["refused"]
     bodies = {
         "measure": lambda session: measure.run(session, args.repeats),
-        "profile": lambda session: profile.run(
-            session,
-            args.tracelens and args.tracelens.resolve(),
-            args.waves_before_window,
-            args.timing_only,
-            args.route_record,
-            args.keep_sources,
+        "profile": lambda session: (
+            profile_vllm.run(
+                session,
+                args.tracelens and args.tracelens.resolve(),
+                args.waves_before_window,
+                args.route_record,
+                args.keep_sources,
+            )
+            if plan["framework"]["id"] == "vllm"
+            else profile.run(
+                session,
+                args.tracelens and args.tracelens.resolve(),
+                args.waves_before_window,
+                args.timing_only,
+                args.route_record,
+                args.keep_sources,
+            )
         ),
         "served": served.run,
     }

@@ -10,6 +10,8 @@ name. What AKLR's routes read: route_probe/, mounted on this server alone. What 
 the server: in sources/ the Python files of the engine and AITER that its environment imports, to name their lines, and
 in processes/ what each of its processes says it loaded (process_record/).
 
+vLLM is captured in another way: profile_vllm.py.
+
 Each phase has a window of its own, because one short window can hold a single phase only. How much of the workload's time
 a phase takes follows from the measurement without the profiler. SGLang's own `profile_by_stage` is not used: a prefill
 that ends before its number of steps overwrites the trace of the decode.
@@ -80,8 +82,12 @@ def check_request(
         raise Refused("a profile of the steps' times alone records no shapes: no --tracelens")
     if timing_only and route_record:
         raise Refused("a profile of the steps' times alone mounts no probe: no --route-record")
-    if plan["framework"]["id"] != "sglang":
-        raise Refused("profile supports SGLang only")
+    if plan["framework"]["id"] not in ("sglang", "vllm"):
+        raise Refused("profile supports SGLang and vLLM only")
+    if timing_only and plan["framework"]["id"] == "vllm":
+        raise Refused(
+            "a vLLM profile times its steps in windows of their own beside the others: no --timing-only"
+        )
     if len(plan["workloads"][0]["concurrency"]) != 1:
         raise Refused("profile needs one concurrency")
     if tracelens is not None and not (tracelens / SHAPE_TOOL / "sitecustomize.py").is_file():
