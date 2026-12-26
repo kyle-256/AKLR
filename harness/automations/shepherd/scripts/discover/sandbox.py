@@ -52,6 +52,7 @@ class Stage:
                 raise ValueError(f"{root} is no stage below {parent}")
             self.root.mkdir()  # not one that is still there
         self.tools, self.inputs, self.work = self.root / "tools", self.root / "in", self.root / "work"
+        self.stack_aiter = []  # what the checker is told of another AITER; it stays outside the stage
         for directory in (self.root, self.tools, self.inputs, self.work):
             directory.mkdir(exist_ok=True)
             directory.chmod(0o755)

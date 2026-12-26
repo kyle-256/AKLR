@@ -7,13 +7,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from discover import endpoint, review, run, sandbox
+from discover import endpoint, job, review, run, sandbox
 
 SCHEMA = {"verdicts": {"declined": ["call_site", "declines"], "undecided": ["missing"]}}
 
@@ -285,6 +286,9 @@ def make_pack(tmp_path, prompts):
     return tmp_path / "pack"
 
 
+NOTHING = SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
 def within(tmp_path):
     """The sample's directory and the source directories of a stand-in pack."""
     return [tmp_path / "capture"], [tmp_path / "sglang"]
@@ -296,6 +300,52 @@ def given(pack):
     capture, source = pack.parent / "capture", pack.parent / "sglang"
     held = ["--capture", str(capture), "--framework-source", str(source)]
     return ["--pack", f"{pack}", "--tree", str(tree), "--check", str(checker), *held]
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_the_checker_is_told_of_the_other_aiter_and_the_agents_are_not(tmp_path, monkeypatch, asked):
+    other = tmp_path / "another/aiter-checkout"
+    said, seen = ["--stack-aiter", str(other)] if asked else [], {}
+
+    def cut_off(stage, *_):
+        seen["checker"], seen["inputs"] = stage.stack_aiter, sorted(p.name for p in stage.inputs.iterdir())
+        raise run.Stopped("cut off here")
+
+    monkeypatch.setattr(run, "index_contracts", cut_off)
+    pack = make_pack(tmp_path, {"decode": {"g1": ""}})
+    out = tmp_path / "out"
+    assert (
+        run.main([*given(pack), "--out", str(out), "--replay", str(tmp_path), *said], client=("none",)) == 1
+    )
+    assert seen["checker"] == said and not [name for name in seen["inputs"] if "another" in name]
+
+
+@pytest.mark.parametrize("program", ["merge", "confirm"])
+@pytest.mark.parametrize("told", [[], ["--stack-aiter", "/b"]])
+def test_both_programs_of_the_checker_get_it(tmp_path, monkeypatch, program, told):
+    ran = []
+    monkeypatch.setattr(run.subprocess, "run", lambda command, **_: ran.append(command) or NOTHING)
+    stage = SimpleNamespace(inputs=tmp_path / "in", stack_aiter=told)
+    (tmp_path / "answers").mkdir()
+    if program == "merge":
+        run.merge(stage, tmp_path, ["g1"])
+    else:
+        (tmp_path / "reviewed.json").write_text("{}")
+        run.confirm(stage, tmp_path / "m.json", tmp_path / "said", {}, tmp_path / "reviewed.json")
+    (command,) = ran
+    assert command[2].endswith(f"{program}.py") and [w for w in command if w in told] == told
+
+
+def test_a_sample_on_another_aiter_names_the_stack_s(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(run, "main", lambda argv: seen.append(argv) or 0)
+    entry = {"capture": "/c", "sha256": "/c/s", "tree": {"path": "/t"}, "sglang": {"path": "/s"}}
+    entry |= {"aiter": {"path": "/a"}}
+    args = SimpleNamespace(nature="assisted", replay=None, manual=[])
+    for more in ({}, {"stack_aiter": {"path": "/b"}}):
+        job.analyse({}, entry | more, tmp_path, args)
+    assert "--stack-aiter" not in seen[0] and seen[1][seen[1].index("--stack-aiter") + 1] == "/b"
+    assert ("/b", "stack_aiter") in job.places_of(entry | {"stack_aiter": {"path": "/b"}})
 
 
 @pytest.fixture

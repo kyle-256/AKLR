@@ -11,8 +11,9 @@ samples.json is kept on the runner by whoever runs it, never taken from a reques
                   "tree": {"path": "<AKLR tree the sample was served with>"},
                   "sglang": {"path": "..."}, "aiter": {"path": "..."}}]}
 
-(``vllm`` in place of ``sglang`` for a vLLM sample; optionally ``phases``, ``aiter_stack``, ``compared`` and
-``kind``.) A request's ``aiter_stack`` fills in for a sample that lists none and never replaces the one it lists.
+(``vllm`` in place of ``sglang`` for a vLLM sample; optionally ``phases``, ``aiter_stack``, ``compared``, ``kind`` and,
+for a sample taken on another AITER than the tree's stack.json names, ``stack_aiter``: {"path": a checkout of that one}.)
+A request's ``aiter_stack`` fills in for a sample that lists none and never replaces the one it lists.
 The tree is read and its Python is imported, so it has to be one the runner's owner trusts: a request
 names a sample, never a path.
 
@@ -131,6 +132,7 @@ def analyse(about, entry, out, args):
     framework = entry.get("sglang") or entry.get("vllm")
     argv += ["--capture", entry["capture"], "--framework-source", framework["path"]]
     argv += ["--aiter-source", entry["aiter"]["path"]]
+    argv += ["--stack-aiter", entry["stack_aiter"]["path"]] if entry.get("stack_aiter") else []
     argv += ["--rank", str(CAMPAIGN / "rank/rank.py"), "--overview", str(CAMPAIGN / "rank/overview.py")]
     argv += ["--about", str(out / "about.json"), "--run-id", os.environ.get("GITHUB_RUN_ID", "local")]
     argv += ["--nature", args.nature]
@@ -171,7 +173,7 @@ def places_of(entry):
     """``[(path, what it is)]`` of a sample: the reply names what lies below them by that."""
     framework = "sglang" if entry.get("sglang") else "vllm"
     found = [(entry.get("capture"), "sample"), (entry.get("sha256"), "sample's sums")]
-    found += [((entry.get(k) or {}).get("path"), k) for k in ("tree", framework, "aiter")]
+    found += [((entry.get(k) or {}).get("path"), k) for k in ("tree", framework, "aiter", "stack_aiter")]
     found += [(entry.get("compared"), "compared")]
     return [(path, what) for path, what in found if path]
 
