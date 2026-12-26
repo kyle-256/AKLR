@@ -25,6 +25,7 @@ PHASES = ("decode", "prefill")
 
 sys.path.insert(0, str(SCRIPTS))
 
+from discover import rehearsal, simulate  # noqa: E402
 from discover.demo.__main__ import missing  # noqa: E402
 
 LACKING = missing()
@@ -89,6 +90,21 @@ def test_an_issue_becomes_a_reply_without_a_model(demo):
     assert len(checked) == len(PHASES)
     for held in checked:
         assert not json.loads(held.read_text()).get("not_answered")
+
+
+def test_the_reply_of_the_demo_goes_on_an_issue_as_a_rehearsal(demo, tmp_path):
+    given = demo / "simulation/results/reply.json"
+    out = tmp_path / "upload/reply.json"
+    done = python(tmp_path, "-m", "discover.rehearsal", "mark", "--reply", given, "--out", out)
+    assert done.returncode == 0, said(done)
+    github = simulate.LocalRepository(tmp_path / "issue")
+    assert rehearsal.post(github, simulate.ISSUE, out.parent, "success", "(a test)")
+    bodies = [comment["body"] for comment in github.comments]
+    assert len(bodies) == 1 + len(PHASES)
+    for body in bodies:
+        assert body.startswith("<!-- aklr-rehearsal") and body.split("\n")[1] == rehearsal.BANNER
+    assert "### To hand out (2)" in bodies[0]
+    assert all("**Synthetic example.**" in body for body in bodies[1:])
 
 
 def test_the_review_turns_one_conclusion_down_and_the_second_round_answers_it(demo):

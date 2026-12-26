@@ -29,6 +29,10 @@ out=$(mktemp -d)
 python -m discover.demo --out "$out/demo"
 ```
 
+`discover.demo` starts its other programs with the interpreter that runs it. `evidence/pack.sh`, which packs a sample by
+hand, starts `python3` from `PATH`, and so do the programs under it: activate the environment that has torch, or put its
+`bin` first on `PATH`, rather than calling its interpreter by path.
+
 It writes a small synthetic sample (invented kernels and timings) with a decode and a prefill window, takes a request
 from an issue body (`demo/issue.md`), runs the whole path for both and writes the reply to
 `$out/demo/simulation/issue/`.
@@ -199,6 +203,21 @@ python3 -m discover.demo.new --out /tmp/discover-new-2 --fail timeout
 `--fail` takes `preflight`, `no-start`, `never-ready`, `timeout`, `job`, `stop`, `unverified`, `admission` or `analysis`.
 `steps.md` says of each step whether it ran for real.
 
+## Rehearse it on a real issue
+
+`/aklr-rehearsal`, alone on the first line of a comment, runs `discover.demo` (above, not a new sample) on a runner of
+GitHub's and writes its reply on that issue: the request, both phases and the reply, by the programs a real run uses, on
+the made-up sample with stand-in answers. No model is asked, no key is read, no GPU and no runner of your own is needed,
+and nothing else the comment or the issue says is used. Every comment, and the one file the run uploads, says that it is
+synthetic. Its comments carry markers of their own, so they never replace or withdraw those of a real run on the same
+issue, and nothing of it is kept as a sample or counted as a result. It has nothing to do with the `rehearsal` setting of
+a runner's configuration (above).
+
+It is off. To turn it on (`workflows/discover-rehearsal.yml`), set the repository variables
+`DISCOVER_REHEARSAL_ENABLED=true` and `DISCOVER_REHEARSAL_USERS`, the logins that may ask, separated by spaces or commas.
+Each of them also needs write access; with the list empty nobody can ask. The code that runs is the default branch's
+commit of the run. The command is read from that branch too, so it works once the workflow is merged there.
+
 ## Limits
 
 - Every gain is an upper bound from the sample. None was measured.
@@ -222,6 +241,7 @@ python3 -m discover.demo.new --out /tmp/discover-new-2 --fail timeout
 | `intake.py`, `job.py`, `publish.py` | the steps of the workflow |
 | `new_sample.py`, `registry.py`, `verdicts.py`, `weights_first.py` | taking a new sample, keeping it, and what it has to show |
 | `provider.py`, `fake_machine.py`, `standins/` | the machine a sample is taken on, and what rehearses it |
+| `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |
 | `reply.py` | what a run may say outside its runner |
 | `run.py`, `review.py`, `review_task.md`, `agents.py` | the analysis, the review and the second round |
 | `sandbox.py`, `netns.py`, `watch.py`, `endpoint.py`, `budget.json` | where the agents run and what they may spend |
