@@ -44,6 +44,8 @@ diff $OUT/decode/report.md example/expected/decode.md && diff $OUT/overview.md e
   the accuracy or the plugin rule goes along as `settle_first`, when its author and the reviewer both say that it is about
   that: the bound here settles the first, the measurements a kernel has to pass settle the next two, and the checker reads
   the plugin rule itself. One that says the way breaks another rule, that the work is not needed, or that a fact is missing holds it, and so does one that nobody classified.
+- **What only the sampled AITER keeps closed waits for another sample.** Where the AITER that `stack.json` names opens the
+  function, the question is on hold as `other_version`, and the report counts those that nothing else holds.
 - **The gain is an upper bound.** It is the question's share of the step times (1 - launch floor / median launch). It
   knows nothing of memory bandwidth, so it is far too high for a kernel that already runs at the memory's speed.
 - **One call can stand for several launches.** `removes` names the items, covered by other questions, whose launches the

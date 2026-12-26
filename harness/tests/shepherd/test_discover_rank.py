@@ -518,6 +518,18 @@ def test_a_reservation_that_was_not_holds_the_question(world):
     assert ids(got, "hold") == ["Q2"] and "the input is always zero" in text
 
 
+def test_what_waits_for_a_sample_on_another_aiter_is_counted_apart(world):
+    def held(name, *holds):
+        return question(name, ["h2"], dispatch={"to": "hold", "holds": list(holds), "said": []})
+
+    got, text = world(
+        held("Q1", "other_version"), held("Q2", "other_version", "incomplete"), held("Q3", "incomplete")
+    )
+    assert ids(got, "hold") == ["Q1", "Q2", "Q3"] and got["suggested"] == 0
+    assert "**1 of those on hold wait for nothing but another sample** (Q1)" in text
+    assert "wait for nothing but" not in world(held("Q3", "incomplete"))[1]
+
+
 def test_what_a_takeover_makes_unnecessary_counts_toward_its_bound(world):
     """h3 launches at the floor: alone there is nothing to gain. The same call also stands for h2's launches."""
     alone = question("Q3", ["h3"], ready="needs_points")

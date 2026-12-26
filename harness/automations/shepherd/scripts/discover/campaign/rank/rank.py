@@ -74,6 +74,7 @@ OTHERS = {
 NAMES |= OTHERS
 HOLDS = {
     "replaces_aiter": "it would replace an AITER function, or a function that only wraps one AITER call",
+    "other_version": "the sampled AITER keeps this function closed and stack.json's opens it: a sample on that one decides",
     "numeric_difference": "it differs from native at extreme values, such as a precision floor: a person has to accept that",
     "less_exact": "the kernel that exists is less exact than the native one",
     "rule_unread": "whether it keeps the plugin rule could not be decided",
@@ -591,6 +592,11 @@ def report(lists, merged, times, about):
         f"together at most {total:.2%} of the step{unsure}; {len(lists['check'])} to compare first, on hold {len(lists['hold'])}, "
         f"low gain {len(lists['low'])}.",
     ]
+    if waiting := [q["id"] for q in lists["hold"] if list(q["holds"]) == ["other_version"]]:
+        out.append(
+            f"**{len(waiting)} of those on hold wait for nothing but another sample** ({', '.join(waiting)}): the sampled AITER "
+            "keeps their function closed, the one that stack.json names opens it."
+        )
     if not given:
         out.append(
             "**This sample has nothing to hand out.** That is reported as it is and does not count as a finding."
