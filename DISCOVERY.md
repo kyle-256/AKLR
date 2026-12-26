@@ -38,6 +38,7 @@ input on identical inputs before approving reuse, even when the contract has zer
 
 | Task | Code or instructions | Review |
 | --- | --- | --- |
+| Validate devices for a job using part of a GPU host | [Hardware checks](benchmarks/utils/image.py) | [#184](https://github.com/zhenhuang12/AKLR/pull/184) |
 | Check the build before reusing compiled AITER modules | [Label and check](benchmarks/workload/jit_cache.py) | [#179](https://github.com/zhenhuang12/AKLR/pull/179) |
 | Check trace coverage and graph capture matches | [Profile coverage](harness/automations/shepherd/scripts/discover/evidence/COVERAGE.md) | [#178](https://github.com/zhenhuang12/AKLR/pull/178) |
 | Collect route conditions and return decisions | [Optional profiling probe](benchmarks/workload/route_probe/README.md) | [#183](https://github.com/zhenhuang12/AKLR/pull/183) |
