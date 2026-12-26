@@ -18,6 +18,7 @@ import itertools
 import json
 import math
 import operator
+import os
 import re
 import shutil
 import subprocess
@@ -209,9 +210,102 @@ def add_tree_argument(parser):
         "--tree",
         help="the AKLR tree to read and import; it is run, so name one you trust (a path in the pack is never used)",
     )
+    parser.add_argument(
+        "--stack-aiter",
+        help="a checkout of the AITER that the tree's stack.json names: read, never run. It tells what only the sampled "
+        "AITER keeps closed from what AITER keeps closed",
+    )
 
 
-def open_pack(parser, directory, tree):
+# what a build leaves among a package's sources, which is no change of them
+BUILT = re.compile(r"(^|/)(__pycache__|build)/|(^|/)_version\.py$")
+
+
+def git_in(directory, *args):
+    """git's answer about a checkout that is only read, in bytes, or None. Neither its settings nor this process's
+    environment decide what is seen, and nothing is fetched for it."""
+    command = [
+        "git",
+        "--no-replace-objects",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_NO_LAZY_FETCH": "1"}
+    done = subprocess.run(
+        [*command, "-C", str(directory), *args], capture_output=True, timeout=120, check=False, env=env
+    )
+    return done.stdout if done.returncode == 0 else None
+
+
+class Commit:
+    """The files of one commit, read from git's objects. What lies in the working directory, changed, new or ignored,
+    is never taken for what the commit holds."""
+
+    def __init__(self, directory, commit):
+        self.directory, self.commit, self.read, self.trees = Path(directory), commit, {}, {}
+        listed = git_in(directory, "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit)
+        need(listed, f"what commit {commit} holds cannot be read")
+        self.paths = {os.fsdecode(path) for path in listed.split(b"\0") if path}
+
+    def text(self, path):
+        """The file's text, None when the commit has no such file."""
+        if path in self.paths and path not in self.read:
+            held = git_in(self.directory, "cat-file", "blob", f"{self.commit}:{path}")
+            need(held is not None, f"{path} of commit {self.commit} cannot be read")
+            self.read[path] = held.decode(errors="replace")
+        return self.read.get(path)
+
+
+def module_tree(root, module):
+    """A module below ``root``, a directory or a Commit, parsed; None when there is none."""
+    path = module.replace(".", "/") + ".py"
+    if not isinstance(root, Commit):
+        return ast.parse((root / path).read_text(errors="replace")) if (root / path).is_file() else None
+    if path not in root.trees:
+        text = root.text(path)
+        root.trees[path] = None if text is None else ast.parse(text)
+    return root.trees[path]
+
+
+def stack_aiter_of(tree, directory):
+    """(stack.json's AITER as its commit holds it, None) when ``directory`` is a checkout of it, else (None, why not)."""
+    stack = tree / "stack.json"
+    wanted = json.loads(stack.read_text()).get("aiter") if stack.is_file() else None
+    top = git_in(directory, "rev-parse", "--show-toplevel")
+    head = git_in(directory, "rev-parse", "--verify", "HEAD")
+    if (
+        top is None
+        or head is None
+        or Path(os.fsdecode(top).rstrip("\n")).resolve() != Path(directory).resolve()
+    ):
+        return None, "--stack-aiter is no git checkout of its own"
+    have = head.decode().strip()
+    if not wanted or have != wanted:
+        return None, f"--stack-aiter is at {have}, the tree's stack.json names {wanted}"
+    # nothing of this is read from there; a checkout somebody works in is still not the one that was asked for. status
+    # compares what a file holds: one that was only copied or touched is no change
+    asked = (
+        ("status", "--porcelain", "-z", "--untracked-files=no", "--no-renames"),
+        ("ls-files", "-o", "-z"),
+    )
+    said = [git_in(directory, *args, "--", "aiter") for args in asked]
+    if None in said:
+        return None, "--stack-aiter: git does not say what was changed there"
+    changed, new = ([os.fsdecode(path) for path in one.split(b"\0") if path] for one in said)
+    changed = [line[3:] for line in changed]
+    changed += [path for path in new if path.endswith(".py") and not BUILT.search(path)]
+    if changed:
+        return None, f"--stack-aiter was changed after its commit: {', '.join(sorted(changed)[:3])}"
+    try:
+        return Commit(directory, wanted), None
+    except Unverified as error:
+        return None, f"--stack-aiter: {error}"
+
+
+def open_pack(parser, directory, tree, stack_aiter=None):
     if not tree:
         parser.error(
             "--tree is required: AKLR is imported only from a tree you name, never from the evidence pack"
@@ -221,6 +315,10 @@ def open_pack(parser, directory, tree):
     pack = Pack(directory, tree)
     if warning := commit_warning(pack):
         print(warning, file=sys.stderr)
+    if stack_aiter:
+        pack.stack_aiter, pack.stack_unread = stack_aiter_of(pack.tree, stack_aiter)
+        if pack.stack_unread:
+            print(f"warning: {pack.stack_unread}: it is not read", file=sys.stderr)
     return pack
 
 
@@ -244,6 +342,7 @@ class Pack:
         self.commits = {"pack": (inputs.get("tree") or {}).get("commit"), "tree": commit_of(self.tree)}
         self.roots = {name: Path(source["root"]) for name, source in inputs["sources"].items()}
         self.roots["aklr"] = self.tree
+        self.stack_aiter, self.stack_unread = None, None  # what open_pack was given, or why it is not read
         self.parsed = {}
         self.parsed_names = {}
         self.libraries = {}
@@ -2271,7 +2370,7 @@ def only_what_is_taken(pack, answer):
     return [answer | {"covers": left, "share": round(sum(pack.shares[i] for i in left), 6)}, rest]
 
 
-RULES = ("replaces_aiter", "wraps_one", "unclear", "ok")  # worst first
+RULES = ("replaces_aiter", "wraps_one", "other_version", "unclear", "ok")  # worst first
 
 
 def source_of(pack, target):
@@ -2360,12 +2459,17 @@ def opened_by_aiter(pack, target, line=None):
     """The op under which this very aiter lets a provider serve the function, None when it does not: with it AKLR
     answers aiter's own question and replaces nothing. ``line``, of a frame or a call site, has to lie in the function: a
     method of the same name in that module is another one."""
-    module, _, name = target.rpartition(".")
-    root = pack.roots.get("aiter")
-    path = root / (module.replace(".", "/") + ".py") if root else None
-    if path is None or not path.is_file() or not pack.usable.get("aiter"):
+    if not pack.usable.get("aiter") or not pack.roots.get("aiter"):
         return None
-    tree = ast.parse(path.read_text(errors="replace"))
+    return (opened_in(pack.roots["aiter"], target, line) or {}).get("op")
+
+
+def opened_in(root, target, line=None):
+    """{"op", "version"} under which the AITER at ``root`` lets a provider serve the function, or None."""
+    module, _, name = target.rpartition(".")
+    tree = module_tree(root, module)
+    if tree is None:
+        return None
     opened = {
         alias.asname or alias.name
         for node in ast.walk(tree)
@@ -2373,20 +2477,154 @@ def opened_by_aiter(pack, target, line=None):
         for alias in node.names
         if alias.name == "route"
     }
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            first = min([node.lineno, *(made.lineno for made in node.decorator_list)])
-            if line is not None and not first <= line <= node.end_lineno:
-                return None
-            for made in node.decorator_list:
-                if isinstance(made, ast.Call) and isinstance(made.func, ast.Name) and made.func.id in opened:
-                    ops = [
-                        k.value.value
-                        for k in made.keywords
-                        if k.arg == "op" and isinstance(k.value, ast.Constant)
-                    ]
-                    return ops[0] if ops else None
+    node = function_in(tree, name, line)
+    for made in node.decorator_list if node else []:
+        if isinstance(made, ast.Call) and isinstance(made.func, ast.Name) and made.func.id in opened:
+            said = {k.arg: k.value.value for k in made.keywords if isinstance(k.value, ast.Constant)}
+            return {"op": said["op"], "version": said.get("version", 1)} if said.get("op") else None
     return None
+
+
+def function_in(tree, name, line=None):
+    """The top-level function of a module by that name: the one that holds ``line``, or the last, which is the one that a
+    call finds."""
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+    held = [node for node in tree.body if isinstance(node, kinds) and node.name == name]
+    if line is not None:
+        first = {node: min([node.lineno, *(made.lineno for made in node.decorator_list)]) for node in held}
+        held = [node for node in held if first[node] <= line <= node.end_lineno]
+    return held[-1] if held else None
+
+
+# how many calls the function with the interface may lie inside the one the framework calls
+CALLS_FOLLOWED = 2
+
+
+def outside_functions(tree):
+    """The nodes of a module that run when it is imported, whatever `if` or `try` they are in."""
+    waiting = list(tree.body)
+    while waiting:
+        node = waiting.pop()
+        yield node
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            waiting += ast.iter_child_nodes(node)
+
+
+def calls_in(root, target, returned=False):
+    """The functions of AITER that a top-level function of AITER calls by name: of its own module, or imported where the
+    function sees it. ``returned``: only those whose result it returns."""
+    module, _, name = target.rpartition(".")
+    tree = module_tree(root, module)
+    held = tree and function_in(tree, name)
+    if not held:
+        return []
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+    inside = list(ast.walk(held))
+
+    def imported(nodes):
+        found = [n for n in nodes if isinstance(n, ast.ImportFrom)]
+        return {a.asname or a.name: f"{imported_from(n, module)}.{a.name}" for n in found for a in n.names}
+
+    known = {n.name: f"{module}.{n.name}" for n in tree.body if isinstance(n, kinds)}
+    known |= imported(outside_functions(tree))
+    own = {n.arg for n in inside if isinstance(n, ast.arg)}
+    own |= {n.id for n in inside if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    known = {k: v for k, v in known.items() if k not in own} | imported(inside)
+    calls = [n for n in inside if isinstance(n, ast.Call)]
+    if returned:
+        given = [n.value for n in inside if isinstance(n, ast.Return) and n.value]
+        names = {
+            n.id for value in given for n in (value, *getattr(value, "elts", [])) if isinstance(n, ast.Name)
+        }
+        kept = [n for n in inside if isinstance(n, ast.Assign)]
+        given += [
+            n.value for n in kept if any(isinstance(to, ast.Name) and to.id in names for to in n.targets)
+        ]
+        calls = [n for n in calls if any(n is value for value in given)]
+    found = [known[n.func.id] for n in calls if isinstance(n.func, ast.Name) and n.func.id in known]
+    return [one for one in dict.fromkeys(found) if one.startswith("aiter.")]
+
+
+def way_in(root, target, returned=True):
+    """{"op", "version", "target"} of the nearest function with the plugin interface: ``target``, or one it calls and
+    whose result it returns. A version of AITER can carry it on an inner function while the framework calls the same
+    outer one."""
+    seen, waiting = {target}, [(target, 0)]
+    while waiting:
+        name, depth = waiting.pop(0)
+        if found := opened_in(root, name):
+            return found | {"target": name}
+        for callee in calls_in(root, name, returned) if depth < CALLS_FOLLOWED else []:
+            if callee not in seen:
+                seen.add(callee)
+                waiting.append((callee, depth + 1))
+    return None
+
+
+def is_named_for(target, op):
+    """Whether a function is the op's by its name: one of the two begins with the other. A function can hand on the result
+    of an opened one that is a step of it only."""
+    name, op = last(target).strip("_"), op.strip("_")
+    return name.startswith(op) or op.startswith(name)
+
+
+def selectors_of(tree, op):
+    """[(version, "file:line")] of AKLR's selectors for an op of AITER's plugin interface."""
+    out = []
+    for path in sorted((tree / "aklr/plugins/aiter/provider").rglob("*.py")):
+        text = path.read_text(errors="replace")
+        if "selector" not in text or op not in text:
+            continue
+        for node in ast.walk(ast.parse(text)):
+            for made in getattr(node, "decorator_list", []):
+                if not (
+                    isinstance(made, ast.Call) and last(ast.unparse(made.func)) == "selector" and made.args
+                ):
+                    continue
+                said = {k.arg: k.value.value for k in made.keywords if isinstance(k.value, ast.Constant)}
+                if isinstance(made.args[0], ast.Constant) and made.args[0].value == op:
+                    out.append((said.get("version", 1), f"{path.relative_to(tree)}:{node.lineno}"))
+    return out
+
+
+def on_the_stack(pack, targets):
+    """(whether stack.json's AITER opens the work of one of ``targets``, what to say of it), of AITER functions that the
+    sampled AITER keeps closed. Nothing that goes wrong here says anything for the takeover: it leaves the question as it
+    is without that AITER."""
+    if not pack.stack_aiter:
+        return False, f"{pack.stack_unread}: it was not read" if pack.stack_unread else ""
+    try:
+        ways = ((name, way_in(pack.stack_aiter, name)) for name in targets)
+        target, way = next(
+            ((n, w) for n, w in ways if w and (w["target"] == n or is_named_for(n, w["op"]))), (None, None)
+        )
+        if way is None:
+            near = next(((n, w) for n in targets if (w := way_in(pack.stack_aiter, n, returned=False))), None)
+            if not near:
+                return False, "stack.json's AITER does not open it either"
+            return False, (
+                f"stack.json's AITER opens op={near[1]['op']} in {near[1]['target']}, which {near[0]} calls there: that it "
+                "is the same work is not shown"
+            )
+        held = selectors_of(pack.tree, way["op"])
+    except Exception as error:  # whatever is wrong with that source
+        return (
+            False,
+            f"stack.json's AITER could not be read for it ({type(error).__name__}: {str(error)[:160]})",
+        )
+    mine = [where for version, where in held if version == way["version"]]
+    if mine:
+        ours = f"AKLR has a selector for it ({mine[0]})"
+    elif held:
+        said = ", ".join(str(version) for version, _ in held)
+        ours = f"AKLR's selector is for version {said}: one for this version is to be written"
+    else:
+        ours = "AKLR has no selector for it yet"
+    inside = "" if way["target"] == target else f" in {way['target']}, whose result it returns"
+    return True, (
+        f"the sampled AITER does not open {target}, stack.json's does{inside} (op={way['op']}, version {way['version']}); "
+        f"{ours}. Sample again on that AITER, then decide: which kernel runs there, and with what, is not known yet"
+    )
 
 
 def through_interface(pack, answer):
@@ -2467,12 +2705,18 @@ def plugin_rule(pack, answer):
     for target, package in hooked_targets(pack, answer):
         if package == "aiter" or target.startswith("aiter."):
             op = opened_by_aiter(pack, target)
-            basis = (
-                f"{target}: this AITER opens a plugin interface for it (op={op}); AKLR's provider takes it over, which is not a replacement"
-                if op
-                else f"{target}: {closed_here(pack, answer, target)}"
-            )
-            found.append(("ok" if op else "replaces_aiter", basis))
+            if op:
+                basis = f"{target}: this AITER opens a plugin interface for it (op={op}); AKLR's provider takes it over, which is not a replacement"
+                found.append(("ok", basis))
+                continue
+            around = [name for name, _ in aiter_around(pack, answer) if name != target]
+            here = any(opened_by_aiter(pack, name, line) for name, line in aiter_around(pack, answer))
+            opened, said = (False, "") if here else on_the_stack(pack, [target, *around])
+            if opened:
+                found.append(("other_version", f"{target}: {said}"))
+            else:
+                more = f"; {said}" if said else ""
+                found.append(("replaces_aiter", f"{target}: {closed_here(pack, answer, target)}{more}"))
             continue
         need(
             package in pack.roots and package != "aklr",
@@ -2510,8 +2754,16 @@ def ruled(pack, answer):
         rule, basis = plugin_rule(pack, answer)
     except Exception as error:  # an answer whose target cannot be read is not shown to keep the rule
         why = str(error) if isinstance(error, Unverified) else f"{type(error).__name__}: {str(error)[:160]}"
-        rule, basis = "unclear", why
+        # of an AITER function it has to be shown that AITER opens it: "unclear" would pass where a route hangs already
+        rule, basis = "replaces_aiter" if in_aiter(pack, answer) else "unclear", why
     return answer | {"plugin_rule": rule, "plugin_rule_basis": basis}
+
+
+def in_aiter(pack, answer):
+    try:
+        return pack.resolve((answer.get("call_site") or {}).get("file"))[0] == "aiter"
+    except (Unverified, OSError):
+        return False
 
 
 def every_one_usable(points, what):
@@ -2999,6 +3251,7 @@ def cited_reason(pack, answer):
 
 HOLDS = {
     "replaces_aiter": "replaces an AITER function outright, or one that only wraps one AITER call",
+    "other_version": "only the sampled AITER keeps the function closed: a sample on stack.json's AITER decides",
     "numeric_difference": "differs from native at extreme values (such as the precision floor)",
     "rule_unread": "the program cannot tell whether the plugin rule is kept",
     "does_not_bind": "the arguments do not bind as written",
@@ -3094,10 +3347,12 @@ def dispatched_as(answer):
     # That it takes the place of an aiter function itself is disputed all the same.
     rule = answer.get("plugin_rule")
     there = answer.get("verdict") in ("points_missing", "declined") or answer.get("route_there") is True
-    if there and rule != RULES[0]:
+    if there and rule not in ("replaces_aiter", "other_version"):
         rule = "ok"
     if rule in RULES[:2]:
         holds.append("replaces_aiter")
+    elif rule == "other_version":
+        holds.append("other_version")
     elif rule != "ok":
         holds.append("rule_unread")
     if answer.get("numeric_difference"):
@@ -3313,7 +3568,7 @@ def main(argv=None):
     parser.add_argument("--out", required=True)
     add_tree_argument(parser)
     args = parser.parse_args(argv)
-    pack = open_pack(parser, args.pack, args.tree)
+    pack = open_pack(parser, args.pack, args.tree, args.stack_aiter)
     raw = Path(args.answers).read_bytes()
     result = check(pack, json.loads(raw))
     result["answers_sha256"] = hashlib.sha256(raw).hexdigest()

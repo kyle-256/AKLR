@@ -73,6 +73,7 @@
  ],
  "holds": {
   "replaces_aiter": "replaces an AITER function outright, or one that only wraps one AITER call",
+  "other_version": "only the sampled AITER keeps the function closed: a sample on stack.json's AITER decides",
   "numeric_difference": "differs from native at extreme values (such as the precision floor)",
   "rule_unread": "the program cannot tell whether the plugin rule is kept",
   "does_not_bind": "the arguments do not bind as written",

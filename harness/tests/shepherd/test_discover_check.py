@@ -3,7 +3,10 @@
 import ast
 import copy
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -1827,6 +1830,368 @@ def attaching_at(at):
 def test_what_an_aiter_function_that_is_not_opened_says_to_look_at(tmp_path, stacks, plugin, at, rule, says):
     got = check.plugin_rule(on_aiter(tmp_path, *stacks, plugin=plugin), attaching_at(at))
     assert got[0] == rule and says in got[1]
+
+
+INSIDE = """from .plugin import route as _route
+from .deep import further
+
+
+@_route(op="opened", version=2, supersedes={1: "x"})
+def _routed(a, b):
+    return a @ b
+
+
+def opened(a, b):
+    made = _routed(a, b)
+    return made
+
+
+def closed(a, b):
+    return further(a, b)
+
+
+def opened_near(a, b):
+    return opened(a, b)
+
+
+def opened_far(a, b):
+    return opened_near(a, b)
+
+
+def fused(a, b):
+    return _routed(a, b)
+
+
+def opened_first(a, b):
+    a = _routed(a, b)
+    return further(a, b)
+"""
+
+
+def stack_aiter(tmp_path, source=INSIDE):
+    """Another version of that AITER, at the commit the tree's stack.json names."""
+    root = tmp_path / "stack"
+    (root / "aiter").mkdir(parents=True)
+    (root / "aiter/gemm.py").write_text(source)
+    (root / "aiter/deep.py").write_text("def further(a, b):\n    return a @ b\n")
+    identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    for argv in (["init", "-q"], ["add", "-A"], [*identity, "commit", "-q", "-m", "a"]):
+        subprocess.run(["git", "-C", root, *argv], check=True, env=os.environ | {"HOME": str(tmp_path)})
+    return root
+
+
+def with_selector(tmp_path, version):
+    tree = tmp_path / "aklr_tree"
+    (tree / "aklr/plugins/aiter/provider/gemm").mkdir(parents=True)
+    if version:
+        text = f'@selector("opened", version={version})\ndef _select(args, kwargs):\n    return None\n'
+        (tree / "aklr/plugins/aiter/provider/gemm/selector.py").write_text(text)
+    return tree
+
+
+@pytest.mark.parametrize(
+    "at, version, rule, says",
+    [
+        (
+            OPENED,
+            2,
+            "other_version",
+            "AKLR has a selector for it (aklr/plugins/aiter/provider/gemm/selector.py:2)",
+        ),
+        (OPENED, 2, "other_version", "in aiter.gemm._routed, whose result it returns (op=opened, version 2)"),
+        (
+            OPENED,
+            1,
+            "other_version",
+            "AKLR's selector is for version 1: one for this version is to be written",
+        ),
+        (OPENED, 0, "other_version", "AKLR has no selector for it yet"),
+        (INNER, 2, "other_version", "does not open aiter.gemm.opened, stack.json's does"),
+        (CLOSED, 2, "replaces_aiter", "says nothing of another version"),
+    ],
+    ids=[
+        "ours",
+        "inside",
+        "ours of another version",
+        "none of ours",
+        "from an inner function",
+        "closed there too",
+    ],
+)
+def test_what_only_the_sampled_aiter_keeps_closed_waits_for_a_sample_on_the_stack_s(
+    tmp_path, at, version, rule, says
+):
+    pack = on_aiter(tmp_path, [INNER, OPENED if at is INNER else at], plugin=False)
+    pack.stack_aiter, pack.tree = stack_aiter(tmp_path), with_selector(tmp_path, version)
+    got = check.plugin_rule(pack, attaching_at(at))
+    assert got[0] == rule and says in got[1]
+    held = check.dispatched_as(attaching_at(at) | {"plugin_rule": rule} | TOLD)["dispatch"]
+    assert held == {"to": "hold", "holds": [rule], "said": None}
+
+
+def test_the_stack_s_aiter_changes_nothing_where_the_sampled_one_opens_the_function(tmp_path):
+    pack = on_aiter(tmp_path, [INNER, OPENED])
+    pack.stack_aiter = stack_aiter(tmp_path)
+    assert check.plugin_rule(pack, attaching_at(OPENED))[0] == "ok"
+    inner = check.plugin_rule(pack, attaching_at(INNER))
+    assert inner[0] == "replaces_aiter" and "that is the call site" in inner[1]
+
+
+def test_the_way_in_is_followed_through_two_calls_and_no_more(tmp_path):
+    root = stack_aiter(tmp_path)
+    found = {"op": "opened", "version": 2, "target": "aiter.gemm._routed"}
+    assert check.way_in(root, "aiter.gemm.opened_near") == found
+    assert check.way_in(root, "aiter.gemm.opened_far") is None
+    assert check.way_in(root, "aiter.none.at_all") is None
+
+
+@pytest.mark.parametrize(
+    "name, same, says",
+    [
+        ("opened", True, "stack.json's does in aiter.gemm._routed, whose result it returns"),
+        ("fused", False, "opens op=opened in aiter.gemm._routed, which aiter.gemm.fused calls there"),
+        ("opened_first", False, "that it is the same work is not shown"),
+        ("closed", False, "does not open it either"),
+    ],
+)
+def test_a_function_that_uses_an_opened_one_for_a_step_is_not_opened(tmp_path, name, same, says):
+    """`fused` hands on the result of an op that is not named for it, `opened_first` returns something else."""
+    pack = SimpleNamespace(
+        stack_aiter=stack_aiter(tmp_path), stack_unread=None, tree=with_selector(tmp_path, 2)
+    )
+    got = check.on_the_stack(pack, [f"aiter.gemm.{name}"])
+    assert got[0] is same and says in got[1]
+
+
+SHADOWED = """from .plugin import route as _route
+from .deep import further
+
+
+@_route(op="opened", version=2)
+def _routed(a, b):
+    return a @ b
+
+
+@_route(op="replaced", version=2)
+def replaced(a, b):
+    return a @ b
+
+
+def replaced(a, b):
+    return a + b
+
+
+def unrelated(a, b):
+    from .deep import further as _routed
+
+    return _routed(a, b)
+
+
+def opened(a, b):
+    from .deep import further as _routed
+
+    return _routed(a, b)
+
+
+def opened_by(a, b, _routed):
+    return _routed(a, b)
+
+
+def opened_other(a, b):
+    return _routed(a, b)
+"""
+
+
+@pytest.mark.parametrize(
+    "name, found", [("replaced", False), ("opened", False), ("opened_by", False), ("opened_other", True)]
+)
+def test_a_name_is_what_the_function_sees_by_it(tmp_path, name, found):
+    """The last definition of a name counts, an import inside one function is not another's, and what is imported or
+    passed there hides the module's own."""
+    root = stack_aiter(tmp_path, SHADOWED)
+    assert bool(check.way_in(root, f"aiter.gemm.{name}", returned=False)) is found
+
+
+def unreadable(root, tree):
+    """The commit lists the file and its object is gone, as in a partial clone."""
+    oid = subprocess.run(
+        ["git", "-C", root, "rev-parse", "HEAD:aiter/gemm.py"], check=True, capture_output=True
+    )
+    name = oid.stdout.decode().strip()
+    (root / ".git/objects" / name[:2] / name[2:]).unlink()
+
+
+def unparsable(root, tree):
+    recommit(root, "def opened(:\n")
+
+
+def a_link(root, tree):
+    (root / "aiter/gemm.py").unlink()
+    (root / "aiter/gemm.py").symlink_to("../elsewhere/gemm.py")
+    recommit(root)
+
+
+def recommit(root, text=None):
+    if text is not None:
+        (root / "aiter/gemm.py").write_text(text)
+    git_at(root, "add", "-A")
+    git_at(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "b")
+
+
+@pytest.mark.parametrize("verdict", ["route_missing", "declined", "points_missing"])
+@pytest.mark.parametrize("wrong", [None, unreadable, unparsable, a_link])
+def test_an_aiter_that_cannot_be_read_hands_nothing_out(tmp_path, wrong, verdict):
+    """What the question is without that AITER, it stays: also where a route hangs there already, for which a rule that
+    is only unclear is passed."""
+    pack = on_aiter(tmp_path, [INNER, OPENED], plugin=False)
+    pack.tree = with_selector(tmp_path, 2)
+    root = stack_aiter(tmp_path)
+    if wrong:
+        wrong(root, pack.tree)
+    pack.stack_aiter = check.Commit(root, check.commit_of(root))
+    answer = attaching_at(OPENED) | {"verdict": verdict, "route_there": True} | TOLD
+    got = check.dispatched_as(check.ruled(pack, answer))
+    held = ["replaces_aiter" if wrong else "other_version"]
+    assert (got["dispatch"]["to"], got["dispatch"]["holds"]) == ("hold", held), got["plugin_rule_basis"]
+    assert not wrong or "could not be read for it" in got["plugin_rule_basis"]
+
+
+def test_a_rule_that_cannot_be_read_of_an_aiter_function_is_not_passed(tmp_path, monkeypatch):
+    pack = on_aiter(tmp_path, [INNER, OPENED])
+    monkeypatch.setattr(check, "plugin_rule", lambda *_: 1 / 0)
+    for at, rule in ((OPENED, "replaces_aiter"), (MODEL_FRAME, "unclear")):
+        assert check.ruled(pack, attaching_at(at))["plugin_rule"] == rule
+
+
+def test_a_question_says_that_the_stack_s_aiter_was_given_and_not_read(tmp_path):
+    pack = on_aiter(tmp_path, [INNER, OPENED], plugin=False)
+    pack.stack_unread = "--stack-aiter was changed after its commit: aiter/x.py"
+    rule, basis = check.plugin_rule(pack, attaching_at(OPENED))
+    assert rule == "replaces_aiter" and "aiter/x.py: it was not read" in basis
+
+
+def told(tmp_path, root, wanted=None):
+    """The tree whose stack.json names a commit of that AITER."""
+    tree = tmp_path / "named"
+    tree.mkdir(exist_ok=True)
+    (tree / "stack.json").write_text(json.dumps({"aiter": wanted or check.commit_of(root)}))
+    return tree
+
+
+NEWER = INSIDE.replace("version=2", "version=3")
+
+
+def git_at(root, *argv):
+    subprocess.run(["git", "-C", root, *argv], check=True, capture_output=True)
+
+
+def ignoring(root, pattern):
+    with (root / ".git/info/exclude").open("a") as held:
+        held.write(f"\n{pattern}\n")
+
+
+def quiet(root):
+    git_at(root, "config", "--local", "status.showUntrackedFiles", "no")
+    (root / "aiter/extra.py").write_text(INSIDE)
+
+
+def ignored(root):
+    ignoring(root, "aiter/extra.py")
+    (root / "aiter/extra.py").write_text(INSIDE)
+
+
+def ignored_directory(root):
+    ignoring(root, "aiter/more/")
+    (root / "aiter/more").mkdir()
+    (root / "aiter/more/extra.py").write_text(INSIDE)
+
+
+def staged(root):
+    (root / "aiter/gemm.py").write_text(NEWER)
+    git_at(root, "add", "-A")
+
+
+CHANGES = {
+    "edited": lambda root: (root / "aiter/gemm.py").write_text(NEWER),
+    "deleted": lambda root: (root / "aiter/gemm.py").unlink(),
+    "staged": staged,
+    "a new file": lambda root: (root / "aiter/extra.py").write_text(INSIDE),
+    "a new file git is told not to show": quiet,
+    "an ignored file": ignored,
+    "a file in an ignored directory": ignored_directory,
+    "no checkout": lambda root: shutil.rmtree(root / ".git"),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_checkout_that_is_not_the_commit_does_not_speak_for_the_stack(tmp_path, change):
+    root = stack_aiter(tmp_path)
+    tree = told(tmp_path, root)
+    CHANGES[change](root)
+    read, why = check.stack_aiter_of(tree, root)
+    assert read is None and why.startswith("--stack-aiter")
+
+
+def test_only_the_checkout_of_the_named_commit_does(tmp_path):
+    root = stack_aiter(tmp_path)
+    assert check.stack_aiter_of(told(tmp_path, root, "0" * 40), root)[0] is None
+    assert check.stack_aiter_of(told(tmp_path, root), root / "aiter")[0] is None
+    assert check.stack_aiter_of(tmp_path / "no_stack_json", root)[0] is None
+    read, why = check.stack_aiter_of(told(tmp_path, root), root)
+    assert why is None and check.way_in(read, "aiter.gemm.opened")["version"] == 2
+    older = told(tmp_path, root)  # it stays named while the checkout moves on
+    (root / "aiter/gemm.py").write_text(NEWER)
+    git_at(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-a", "-m", "b")
+    assert check.stack_aiter_of(older, root)[0] is None
+
+
+def cached(root):
+    ignoring(root, "__pycache__/\n_version.py\nbuild/\n*.so")
+    for path in ("aiter/__pycache__/gemm.pyc", "aiter/_version.py", "aiter/build/made.py", "aiter/ops.so"):
+        (root / path).parent.mkdir(exist_ok=True)
+        (root / path).write_text(INSIDE)
+
+
+def touched(root):
+    """Copied, or written again as it was: another time, the same text."""
+    path = root / "aiter/gemm.py"
+    path.write_text(path.read_text())
+    os.utime(path, (1, 1))
+
+
+def overlooked(root):
+    """An edit that git is told not to look for."""
+    git_at(root, "update-index", "--assume-unchanged", "aiter/gemm.py")
+    (root / "aiter/gemm.py").write_text(NEWER)
+
+
+def replaced(root):
+    """Another commit that git would show in the place of this one."""
+    old = check.commit_of(root)
+    (root / "aiter/gemm.py").write_text(NEWER)
+    git_at(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-a", "-m", "b")
+    new = check.commit_of(root)
+    git_at(root, "reset", "-q", "--hard", old)
+    git_at(root, "replace", old, new)
+
+
+@pytest.mark.parametrize("change", [cached, touched, overlooked, replaced])
+def test_what_is_read_is_what_the_commit_holds(tmp_path, monkeypatch, change):
+    """Whatever the working directory has: build output is let be, and nothing of it is read."""
+    root = stack_aiter(tmp_path)
+    tree = told(tmp_path, root)
+    change(root)
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", other], check=True)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))  # a hook's environment names another repository
+    read, why = check.stack_aiter_of(tree, root)
+    assert why is None
+    assert check.way_in(read, "aiter.gemm.opened")["version"] == 2
+    assert (
+        check.way_in(read, "aiter._version.opened") is None
+        and check.way_in(read, "aiter.build.made.opened") is None
+    )
 
 
 def test_the_way_through_the_interface_is_not_a_method_s_of_the_same_name(tmp_path):
