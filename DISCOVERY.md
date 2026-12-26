@@ -6,7 +6,7 @@ live sampling, model review or patch generation.
 
 ## Produce a report locally
 
-Use Python 3.12 from the repository root. The example requires no GPU, tokens or extra Python packages.
+Use Bash and Python 3.12 from the repository root. The example requires no GPU, tokens or extra Python packages.
 
 ```bash
 (
@@ -14,8 +14,12 @@ Use Python 3.12 from the repository root. The example requires no GPU, tokens or
   cd harness/automations/shepherd/scripts/discover/campaign/rank
   out=$(mktemp -d)
   for phase in decode prefill; do
+    comparison=()
+    if [[ "$phase" == decode ]]; then
+      comparison=(--compared example/decode/compared.json)
+    fi
     python3 rank.py --pack "example/$phase/pack" --merged "example/$phase/merged.json" \
-      --bounds example/bounds.json --about example/about.json --out "$out/$phase"
+      --contracts example/contracts.json "${comparison[@]}" --about example/about.json --out "$out/$phase"
     cmp "$out/$phase/report.md" "example/expected/$phase.md"
   done
   python3 overview.py --out "$out/overview.md" \
@@ -26,7 +30,8 @@ Use Python 3.12 from the repository root. The example requires no GPU, tokens or
 )
 ```
 
-These reports give estimated upper bounds. Verify native and candidate errors for each output and modified
+The example provides a comparison in decode only. Its prefill counterpart stays in the "compare first"
+list. These reports give estimated upper bounds. Verify native and candidate errors for each output and modified
 input on identical inputs before approving reuse, even when the contract has zero tolerance.
 
 ## Where to start
