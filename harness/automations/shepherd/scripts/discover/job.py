@@ -12,7 +12,8 @@ samples.json is kept on the runner by whoever runs it, never taken from a reques
                   "sglang": {"path": "..."}, "aiter": {"path": "..."}}]}
 
 (``vllm`` in place of ``sglang`` for a vLLM sample; optionally ``phases``, ``aiter_stack``, ``compared`` and
-``kind``.) The tree is read and its Python is imported, so it has to be one the runner's owner trusts: a request
+``kind``.) A request's ``aiter_stack`` fills in for a sample that lists none and never replaces the one it lists.
+The tree is read and its Python is imported, so it has to be one the runner's owner trusts: a request
 names a sample, never a path.
 
 Writes out/job.json: the stage it reached, whether it is done, and why not. The pack and the run's own records are
@@ -137,6 +138,20 @@ def check_model(replay):
         )
 
 
+def with_stack(entry, asked):
+    """``(entry to pack, what to add to what the report is told)`` for a request that says the AITER ``asked``. What a
+    sample lists is what it was taken on: the gate excuses an image's AITER something it refuses of the stack's, so a
+    request cannot change it, and only fills in where the sample lists none."""
+    listed = entry.get("aiter_stack")
+    if not asked or asked == listed:
+        return entry, {}
+    if listed:
+        said = f"the sample is listed as taken on the {listed} AITER and the request says {asked}: nothing was packed"
+        raise said_as_is("sample", f"{said}. Leave aiter_stack out to analyse it as listed.")
+    stated = f"{asked}, as the request states it: the sample does not record which AITER it was taken on"
+    return entry | {"aiter_stack": asked}, {"AITER": stated}
+
+
 def places_of(entry):
     """``[(path, what it is)]`` of a sample: the reply names what lies below them by that."""
     framework = "sglang" if entry.get("sglang") else "vllm"
@@ -159,11 +174,10 @@ def job(plan, samples, out, args, places):
     entry, _ = intake.choose(samples, target["workload"], target["concurrency"], sample)
     places += places_of(entry)
     check_sample(entry)
-    if target.get("aiter_stack"):
-        entry = entry | {"aiter_stack": target["aiter_stack"]}
+    entry, stated = with_stack(entry, target.get("aiter_stack"))
     pack_sample(entry, out / "pack")
     about = {"load": f"{target['workload']}, concurrency {target['concurrency']}", "sample": entry["id"]}
-    analyse(about, entry, out, args)
+    analyse(about | stated, entry, out, args)
     return entry
 
 

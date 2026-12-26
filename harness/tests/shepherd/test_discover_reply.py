@@ -1,6 +1,7 @@
 """What a discovery run lets leave its runner, and what becomes of the comments that earlier runs wrote."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -188,6 +189,64 @@ def test_the_reply_does_not_name_the_samples_the_runner_keeps(tmp_path, monkeypa
         job.job({"targets": [target]}, [kept], tmp_path, job.arguments(minimal(tmp_path)), [])
     assert "kept-one" in stopped.value.why
     assert stopped.value.public == "There is no sample `s1` of this workload on the runner."
+
+
+def analysed_on(tmp_path, monkeypatch, listed, asked):
+    """Run the job on a kept sample that lists ``listed`` for a request that says ``asked``. Returns the command of the
+    evidence program, or None where it was not run, what the report is told and why the job stopped."""
+    ran, told = [], {}
+    for name in ("check_parts", "check_model", "check_sample"):
+        monkeypatch.setattr(job, name, lambda *given: None)
+
+    def evidence(command, **options):
+        ran.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(job.subprocess, "run", evidence)
+    monkeypatch.setattr(job, "analyse", lambda about, *given: told.update(about))
+    where = {"path": str(tmp_path)}
+    kept = {"id": "s1", "workload": "model/target/sglang/8k1k", "concurrency": 48, "capture": str(tmp_path)}
+    kept |= {"sha256": str(tmp_path / "sums"), "tree": where, "sglang": where, "aiter": where}
+    kept |= {"aiter_stack": listed} if listed else {}
+    target = {"workload": kept["workload"], "concurrency": 48, "sample": "s1"}
+    target |= {"aiter_stack": asked} if asked else {}
+    try:
+        job.job({"targets": [target]}, [kept], tmp_path, job.arguments(minimal(tmp_path)), [])
+    except job.Failed as stopped:
+        return (ran[0] if ran else None), told, stopped
+    return ran[0], told, None
+
+
+@pytest.mark.parametrize("listed, asked", [("stack", "image"), ("image", "stack")])
+def test_a_request_cannot_change_the_aiter_a_sample_lists(tmp_path, monkeypatch, listed, asked):
+    command, _, stopped = analysed_on(tmp_path, monkeypatch, listed, asked)
+    assert command is None and stopped.stage == "sample"
+    assert f"taken on the {listed} AITER and the request says {asked}" in stopped.public
+
+
+@pytest.mark.parametrize(
+    "listed, asked, image",
+    [
+        ("stack", None, False),
+        ("stack", "stack", False),
+        ("image", None, True),
+        ("image", "image", True),
+        (None, None, False),
+        (None, "stack", False),
+        (None, "image", True),
+    ],
+)
+def test_the_aiter_of_a_sample_reaches_the_evidence_program(tmp_path, monkeypatch, listed, asked, image):
+    command, told, stopped = analysed_on(tmp_path, monkeypatch, listed, asked)
+    assert stopped is None and (["--aiter-stack", "image"] == command[-2:]) == image
+    assert ("--aiter-stack" in command) == image
+    if listed or not asked:  # nothing is said for the sample that it does not say itself
+        assert "AITER" not in told
+    else:
+        assert (
+            told["AITER"].startswith(f"{asked}, as the request states it")
+            and "does not record" in told["AITER"]
+        )
 
 
 def minimal(tmp_path):
