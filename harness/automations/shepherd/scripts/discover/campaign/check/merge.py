@@ -446,7 +446,7 @@ def main(argv=None):
     out = Path(args.out)
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty: a frozen package is written once")
-    pack = check.open_pack(parser, args.pack, args.tree)
+    pack = check.open_pack(parser, args.pack, args.tree, args.stack_aiter)
     raw, groups = read_groups(args.answers)
     faults = coverage_faults(pack, groups)
     if faults:

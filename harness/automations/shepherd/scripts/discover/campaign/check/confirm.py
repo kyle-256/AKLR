@@ -232,7 +232,8 @@ def main(argv=None):
     if args.out.exists():
         raise SystemExit(f"{args.out} exists already: it is written once")
     reviews = [json.loads(p.read_text()) for p in args.reviews]
-    result = join(check.open_pack(parser, args.pack, args.tree), json.loads(args.merged.read_text()), reviews)
+    pack = check.open_pack(parser, args.pack, args.tree, args.stack_aiter)
+    result = join(pack, json.loads(args.merged.read_text()), reviews)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=1))
     listed = [q for q in result["questions"] if q["verdict"] in check.LISTED]
     stands = sum(q["review"]["stands"] is True for q in listed)
