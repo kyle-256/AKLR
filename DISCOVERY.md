@@ -1,8 +1,46 @@
 # Try Shepherd's discovery tools
 
 This branch brings together the independent changes proposed in [#176](https://github.com/zhenhuang12/AKLR/issues/176).
-Choose a local example below. Both use synthetic data. The evidence example checks a sample, and the
-report example starts from reviewed questions. No GPU, model endpoint or credentials are required.
+Start with the offline Issue example for the full discovery path, or use the report example for a
+quick check with the Python standard library. The examples use synthetic data and need no GPU, model
+endpoint or credentials.
+
+## Run a discovery request offline
+
+Use Linux, Bash and Python 3.12 in a trusted Git checkout. From the repository root, prepare a clean
+environment with the dependencies below. These commands install packages in a temporary virtual environment.
+
+```sh
+venv=$(mktemp -d)
+python3.12 -m venv "$venv"
+. "$venv/bin/activate"
+python3 -m pip install pyyaml packaging pydantic==2.13.4 numpy pytest
+python3 -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+```
+
+Run the [synthetic request](harness/automations/shepherd/scripts/discover/demo/issue.md) through intake,
+evidence checks, review, ranking and the reply writer. Allow several minutes on CPU.
+
+```sh
+(
+  set -eu
+  out=$(mktemp -d)
+  PYTHONPATH=harness/automations/shepherd/scripts python3 -B -m discover.demo --out "$out/demo"
+  sim="$out/demo/simulation"
+  cat "$sim/steps.md" "$sim/issue/comment-1.md"
+  echo "Local comments and results in $sim"
+)
+```
+
+Expect a summary and a report for each phase. Decode and prefill each have one suggestion to develop a
+kernel and one item on hold. Each phase includes a deliberately wrong answer and a second round after
+review. The answers and reviews come from a script. The request, dispatch and comments are local files.
+This exercise measures neither model quality nor GPU speed. It stops at recommendations.
+
+The [Issue workflow](harness/automations/shepherd/scripts/discover/README.md) is off by default. When
+configured on the default branch it reads retained samples by ID. It does not collect new workloads.
+Keep sample files and any run outputs on a trusted machine. Only use a sample approved for the repository's
+audience. Text filtering cannot guarantee confidentiality.
 
 ## Produce a report locally
 
@@ -64,7 +102,7 @@ coverage and still needs a live serving test. Keep timing baselines independent 
 The [analysis task](harness/automations/shepherd/scripts/discover/campaign/agent/TASK.md) asks for the evidence
 behind each proposed change. The [checker](harness/automations/shepherd/scripts/discover/campaign/check/README.md)
 compares it with the sampled call and the contract. For a quick test with synthetic inputs, use Python 3.12,
-pytest and PyYAML from the repository root. One package-list check skips until the sample builder is installed.
+pytest and PyYAML from the repository root. The package-list check also uses the evidence builder on this branch.
 
 ```sh
 python3 -m pytest -q harness/tests/shepherd/test_discover_check*.py
@@ -94,6 +132,7 @@ python3 -m pytest -q harness/automations/shepherd/scripts/discover/campaign/chec
 | Check an agent's claims against samples and contracts | [Answer checker](harness/automations/shepherd/scripts/discover/campaign/check/README.md) | [#185](https://github.com/zhenhuang12/AKLR/pull/185) |
 | Rank reviewed opportunities and report by phase | [Example and formats](harness/automations/shepherd/scripts/discover/campaign/rank/README.md) | [#182](https://github.com/zhenhuang12/AKLR/pull/182) |
 | Verify candidate routes before timing a change | [Two-version workload measurement](benchmarks/workload/measure.py) | [#180](https://github.com/zhenhuang12/AKLR/pull/180) |
+| Run discovery and report the outcome on an Issue | [Offline demo and workflow setup](harness/automations/shepherd/scripts/discover/README.md) | [#188](https://github.com/zhenhuang12/AKLR/pull/188) |
 | Rehearse inference workflow commands | [CPU rehearsals](harness/automations/shepherd/REHEARSAL.md) | [#181](https://github.com/zhenhuang12/AKLR/pull/181) |
 
 The ranking input is an evidence pack and reviewed questions. The diagnosis checker consumes
