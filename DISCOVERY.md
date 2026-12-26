@@ -55,6 +55,10 @@ code will run. The generator creates synthetic traces with source lines from thi
 The manifest should have six hotspots in each phase. These are inputs for analysis. Keep real sample paths,
 source snapshots, and generated packs private. See [the evidence format and refusal conditions](harness/automations/shepherd/scripts/discover/evidence/README.md).
 
+For a real SGLang profile, `--keep-sources` can save the matching Python sources and process settings.
+Add `--route-record` only for diagnostic runs. Keep these files local. The process recorder has synthetic
+coverage and still needs a live serving test. Keep timing baselines independent of instrumented runs.
+
 ## Check an analysis on CPU
 
 The [analysis task](harness/automations/shepherd/scripts/discover/campaign/agent/TASK.md) asks for the evidence
@@ -84,6 +88,7 @@ python3 -m pytest -q harness/automations/shepherd/scripts/discover/campaign/chec
 | Check the build before reusing compiled AITER modules | [Label and check](benchmarks/workload/jit_cache.py) | [#179](https://github.com/zhenhuang12/AKLR/pull/179) |
 | Check trace coverage and graph capture matches | [Profile coverage](harness/automations/shepherd/scripts/discover/evidence/COVERAGE.md) | [#178](https://github.com/zhenhuang12/AKLR/pull/178) |
 | Turn a retained sample into per-phase evidence | [Evidence pack](harness/automations/shepherd/scripts/discover/evidence/README.md) | [#186](https://github.com/zhenhuang12/AKLR/pull/186) |
+| Save sources and process settings during SGLang profiling | [Profile options](benchmarks/workload/README.md#sglang-profile-options) | [#187](https://github.com/zhenhuang12/AKLR/pull/187) |
 | Collect route conditions and return decisions | [Optional profiling probe](benchmarks/workload/route_probe/README.md) | [#183](https://github.com/zhenhuang12/AKLR/pull/183) |
 | Check a diagnosis and proposed work against serving evidence | [Analysis instructions](harness/skills/find-aklr-opportunities/SKILL.md) | [#177](https://github.com/zhenhuang12/AKLR/pull/177) |
 | Check an agent's claims against samples and contracts | [Answer checker](harness/automations/shepherd/scripts/discover/campaign/check/README.md) | [#185](https://github.com/zhenhuang12/AKLR/pull/185) |
