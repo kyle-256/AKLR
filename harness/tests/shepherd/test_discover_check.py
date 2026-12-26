@@ -2219,6 +2219,43 @@ def test_an_interface_does_not_make_a_contract_take_the_call(tmp_path, dtype, ta
             check.contract_takes(pack, answer)
 
 
+@pytest.mark.parametrize(
+    "change, elsewhere",
+    [
+        ("attach a route here", False),
+        ("the right way is that AITER puts @route on gemm; or attach a route on forward", True),
+        ("add `@_route(op=...)` first", True),
+        ("change aiter/ops/gemm.py", True),
+        ("call aiter.ops.gemm with the new flag", True),
+        ("hang @router_of(x) on it", False),
+        ("keep the aiter call, in my.aiter.wrapper and x/aiter/y.py", False),
+    ],
+)
+def test_where_a_takeover_attaches_is_read_from_the_sources(tmp_path, change, elsewhere):
+    pack = World(tmp_path).opened()
+    answer = changed(MISSING, covers=["h04"], share=0.3, takeover__change=change) | {"plugin_rule": "ok"}
+    got = check.attached_at(pack, answer)
+    assert (got["how"], got["at"], got["in"]) == (
+        "a route",
+        "sgl.model.Model.forward",
+        "aklr/plugins/sglang/",
+    )
+    assert got.get("elsewhere", False) is elsewhere
+    assert check.attached_at(pack, answer | {"plugin_rule": "replaces_aiter"}) is None
+
+
+def test_the_route_that_is_there_and_the_selector_are_named_as_such(tmp_path):
+    pack = World(tmp_path).opened()
+    there = changed(MISSING, verdict="declined", covers=["h04"], takeover__route=ROUTE_AT) | {
+        "plugin_rule": "ok"
+    }
+    got = check.attached_at(pack, there)
+    assert got["how"] == "the route that is there" and got["in"] == f"{ROUTE_AT['file']}:{ROUTE_AT['line']}"
+    way = {"interface": {"target": "aiter.gemm.opened", "op": "gemm", "selector": None, "needs": []}}
+    got = check.attached_at(pack, there | way)
+    assert got == {"how": "a selector", "at": "aiter.gemm.opened", "in": "aklr/plugins/aiter/provider/"}
+
+
 def test_a_route_that_hangs_there_is_not_asked_about_the_rule():
     for verdict in ("declined", "points_missing"):
         for rule in ("unclear", "wraps_one", None):
