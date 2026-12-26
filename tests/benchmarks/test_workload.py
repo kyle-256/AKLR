@@ -5,14 +5,19 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
 from e2e_perf import model_config
 from e2e_perf.runtime import switches
 from workload import __main__ as cli
-from workload import definition, measure, profile, served, version
+from workload import definition, measure, profile, profile_vllm, served, version
 
 from tests.benchmarks import fake_serving
 
@@ -47,6 +52,7 @@ def make_checkout(root: Path) -> Path:
         "aklr",
         "aklr/plugins",
         "aklr/plugins/sglang",
+        "aklr/plugins/vllm",
         "aklr/plugins/aiter",
         "aklr/plugins/aiter/provider",
     ):
@@ -55,6 +61,7 @@ def make_checkout(root: Path) -> Path:
     (root / "pyproject.toml").write_text(
         '[project]\nname = "aklr"\ndependencies = ["pytest>=1"]\n'
         '[project.entry-points."sglang.srt.plugins"]\naklr = "aklr.plugins.sglang:register"\n'
+        '[project.entry-points."vllm.general_plugins"]\naklr = "aklr.plugins.vllm:register"\n'
         '[project.entry-points."aiter.plugins"]\naklr = "aklr.plugins.aiter.provider:provider"\n'
     )
     (root / "stack.json").write_text((ROOT / "stack.json").read_text())
@@ -578,6 +585,236 @@ def test_a_profile_takes_one_version_and_one_concurrency(versions, tmp_path, cap
     ]
     assert cli.main(args) == cli.EXIT_CODES["refused"]
     assert "one concurrency" in capsys.readouterr().err
+
+
+# Profiling vLLM.
+
+VLLM_WORKLOAD = "minimaxm3-fp8/mi355x/vllm/8k1k"
+
+
+@pytest.fixture
+def vllm_host(tmp_path, host, monkeypatch):
+    """The fake host, with stand-ins for what the image's environment imports and for the tokenizer's prompts."""
+    site = tmp_path / "site"
+    for name in ("vllm", "aiter"):
+        (site / name).mkdir(parents=True)
+        (site / name / "__init__.py").touch()
+    monkeypatch.setattr(
+        "e2e_perf.runtime.execution_identity",
+        lambda plan: ({"image_id": "sha256:1"}, {"PYTHONPATH": str(site)}),
+    )
+    monkeypatch.setattr(
+        profile_vllm, "random_prompts", lambda path, tokens, count, seed, trust: [[7] * tokens] * count
+    )
+    monkeypatch.setattr(profile_vllm, "AFTER_WINDOWS_S", 0)
+    tool = tmp_path / "TraceLens/TraceLens/TraceUtils/generic_shape_profiler"
+    tool.mkdir(parents=True)
+    (tool / "sitecustomize.py").touch()
+    snapshot = host.hub / "models--MiniMaxAI--MiniMax-M3-MXFP8/snapshots/abc123"
+    snapshot.mkdir(parents=True)
+    (snapshot / "weights.safetensors").write_bytes(b"weights")
+    host.set_client(point_s=30)
+    return host
+
+
+def eager(tmp_path, path):
+    """The version file ``path`` with an eager server, and the grant that allows it, in ``grant.json``."""
+    write_json(tmp_path / "grant.json", {"arguments": {"enforce-eager": ["on"]}})
+    said = json.loads(path.read_text()) | {"overrides": {"enforce-eager": "on"}}
+    return write_json(tmp_path / "eager.json", said)
+
+
+def profile_vllm_run(tmp_path, versions, *options):
+    out = tmp_path / "out"
+    command = ["profile", "--workload", VLLM_WORKLOAD, "--concurrency", "48", "--out", str(out)]
+    command += ["--version", str(eager(tmp_path, versions["new"])), "--waves-before-window", "1"]
+    command += ["--grant", str(tmp_path / "grant.json"), *map(str, options)]
+    code = cli.main(command)
+    results = json.loads((out / "results.json").read_text())
+    manifest = out / "manifest.json"
+    return code, results, json.loads(manifest.read_text()) if manifest.exists() else None
+
+
+def test_a_vllm_profile_records_each_phase_in_two_windows(tmp_path, versions, vllm_host):
+    code, results, manifest = profile_vllm_run(
+        tmp_path, versions, "--tracelens", tmp_path / "TraceLens", "--route-record", "--keep-sources"
+    )
+    assert (code, results["outcome"], results["error"]) == (0, "captured", None)
+    (server,) = vllm_host.servers
+    assert server["argv"][0] == "vllm" and "--enforce-eager" in server["argv"]
+    config = json.loads(server["argv"][server["argv"].index("--profiler-config") + 1])
+    assert config["torch_profiler_dir"] == str(tmp_path / "out/traces")
+    assert (config["torch_profiler_with_stack"], config["torch_profiler_record_shapes"]) == (False, False)
+    tool = tmp_path / "TraceLens/TraceLens/TraceUtils/generic_shape_profiler"
+    hooks = [profile.ROUTE_PROBE, profile.PROCESS_RECORD, profile_vllm.SHAPE_SWITCH, tool]
+    assert server["env"]["PYTHONPATH"].startswith(":".join(map(str, hooks)) + ":")
+    assert server["env"]["TRACELENS_SHAPE_FORCE_RECORD_SHAPES"] == "0"
+    assert server["env"]["PS_PROCESS_RECORD_DIR"] == str(tmp_path / "out/processes")
+
+    stacks = {"with_stack": True, "record_shapes": True}
+    assert [post["body"] for post in vllm_host.posts if post["path"] == "/start_profile"] == [
+        {"profile_prefix": "decode-timed", "max_iterations": 16},
+        {"profile_prefix": "decode-stacks", "max_iterations": 16, "profiler_kwargs": stacks},
+        {"profile_prefix": "prefill-timed"},
+        {"profile_prefix": "prefill-stacks", "profiler_kwargs": stacks},
+    ]
+    assert manifest["workload"] == VLLM_WORKLOAD and manifest["requests_in_flight"] == 48
+    assert manifest["graph_mode"] == "eager" and manifest["complete"] and not manifest["failed_windows"]
+    assert manifest["switches"]["AKLR_VLLM_PLUGIN"] == "1"
+    assert manifest["profiler"]["decode_steps_per_window"] == 16
+    assert manifest["prefill"]["prompt_tokens"] == 8192 and manifest["prefill"]["count"] == 6
+    windows = manifest["windows"]
+    assert [(w["phase"], w["kind"], w["used"]) for w in windows] == [
+        (phase, kind, True) for phase in ("decode", "prefill") for kind in ("timed", "stacks")
+    ]
+    assert all(w["server_processes"] == windows[0]["server_processes"] != [] for w in windows)
+    assert all(w["started_at"] <= w["exported_at"] for w in windows)
+    for window in windows:
+        # a prefill window also holds two steps without requests after each request's
+        steps = 16 if window["phase"] == "decode" else 18
+        assert [len(t["steps"]) for t in window["traces"]] == [steps] * 4
+        assert all(t["kernels"] == steps and t["bytes"] and not t["cut"] for t in window["traces"])
+        assert set(window["traces"][0]["steps"][0]) == {"name", "pid", "ts"}
+    assert windows[0]["load"] == windows[1]["load"] == {"concurrency": 48}
+    assert windows[2]["load"] == windows[3]["load"] and windows[3]["prompt_tokens"] == [8192] * 6
+    (held,) = manifest["decode_loads"]
+    assert held["started_at"] <= held["stopped_at"]
+    said = json.loads((tmp_path / "out/prefill_reference.json").read_text())
+    assert len(said["reference_ms"]) == 7
+    assert {name: len(ms) for name, ms in said["window_ms"].items()} == {
+        "prefill-timed": 6,
+        "prefill-stacks": 6,
+    }
+    assert manifest["sources"] == {"vllm": "sources/vllm", "aiter": "sources/aiter"}
+
+
+@pytest.mark.parametrize("lost", ["decode-stacks", "prefill-timed"])
+def test_a_vllm_window_that_does_not_finish_leaves_the_others_recorded(
+    tmp_path, versions, vllm_host, monkeypatch, lost
+):
+    monkeypatch.setattr(profile_vllm, "WINDOW_TIMEOUT_S", 2)
+    vllm_host.server_options["lose"] = lost
+    code, results, manifest = profile_vllm_run(tmp_path, versions)
+    assert (code, results["outcome"]) == (cli.EXIT_CODES["failed"], "failed")
+    assert f"no {lost} trace of every rank" in results["error"] and f"no {lost} window" in results["error"]
+    assert [failed["window"] for failed in manifest["failed_windows"]] == [lost]
+    assert len(manifest["windows"]) == 3 and lost not in [w["window"] for w in manifest["windows"]]
+    assert manifest["complete"]
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"running": 3}, "no decode at concurrency 48"),
+        ({"kernels": 0}, "a rank has no step or no GPU kernel"),
+        ({"cut": 40}, "a trace is cut"),
+        ({"steps_per_request": 2}, "not one whole prompt each"),
+        ({"step_tokens": 4096}, "not one whole prompt each"),
+        ({"miscount": 1}, "other prompt lengths"),
+        ({"no_switch": True}, "the shape switch did not set the tracer"),
+    ],
+)
+def test_a_vllm_profile_that_cannot_be_read_fails(
+    tmp_path, versions, vllm_host, monkeypatch, options, message
+):
+    monkeypatch.setattr(profile_vllm, "LOAD_TIMEOUT_S", 0.5)
+    vllm_host.server_options.update(options)
+    code, results, _ = profile_vllm_run(tmp_path, versions, "--tracelens", tmp_path / "TraceLens")
+    assert (code, results["outcome"]) == (cli.EXIT_CODES["failed"], "failed")
+    assert message in results["error"]
+
+
+def test_a_vllm_profile_is_refused_for_a_server_that_replays_graphs(tmp_path, versions, vllm_host, capsys):
+    out = tmp_path / "out"
+    command = ["profile", "--workload", VLLM_WORKLOAD, "--concurrency", "48", "--out", str(out)]
+    assert cli.main([*command, "--version", str(versions["new"])]) == cli.EXIT_CODES["refused"]
+    assert "needs an eager server" in capsys.readouterr().err and not vllm_host.servers and not out.exists()
+
+
+def test_a_vllm_profile_has_no_times_alone_form(tmp_path, versions, vllm_host, capsys):
+    out = tmp_path / "out"
+    command = ["profile", "--workload", VLLM_WORKLOAD, "--concurrency", "48", "--out", str(out)]
+    assert (
+        cli.main([*command, "--version", str(versions["new"]), "--timing-only"]) == cli.EXIT_CODES["refused"]
+    )
+    assert "no --timing-only" in capsys.readouterr().err and not vllm_host.servers
+
+
+def test_the_servers_processes_are_its_own_tree_with_their_start_times():
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys, time\nsubprocess.run([sys.executable, '-c', 'import time; time.sleep(30)'])",
+        ]
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while len(found := profile_vllm.server_processes(child.pid)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (
+            len(found) == 2 and found[0]["pid"] == child.pid and os.getpid() not in [p["pid"] for p in found]
+        )
+        assert all(abs(p["started_epoch"] - time.time()) < 60 for p in found)
+        assert profile_vllm.server_processes(child.pid) == found
+    finally:
+        for process in reversed(found):
+            os.kill(process["pid"], signal.SIGKILL)
+        child.wait()
+
+
+@pytest.mark.parametrize(
+    "annotation, context, generation",
+    [
+        ("execute_context_1(8192)_generation_0(0)", 8192, 0),
+        ("execute_context_0(0)_generation_48(48)", 0, 48),
+        ("execute_9_context_1(sq8192sk1qq2qk3)_generation_2(sq2sk3qq4qk5)", 8192, 2),
+    ],
+)
+def test_both_forms_of_vllms_step_annotation_are_read(annotation, context, generation):
+    assert [int(n) for n in profile_vllm.STEP.match(annotation).groups()] == [context, generation]
+
+
+def test_a_prefill_windows_prompts_are_ordinary_tokens_of_the_workloads_length(monkeypatch):
+    class Tokenizer:
+        all_special_ids = [0, 1]
+        added_tokens_decoder = {2: "<image>"}
+
+        def __len__(self):
+            return 6
+
+    loaded = []
+
+    def from_pretrained(path, trust_remote_code):
+        loaded.append((path, trust_remote_code))
+        return Tokenizer()
+
+    stand_in = types.ModuleType("transformers")
+    stand_in.AutoTokenizer = types.SimpleNamespace(from_pretrained=from_pretrained)
+    monkeypatch.setitem(sys.modules, "transformers", stand_in)
+    prompts = profile_vllm.random_prompts("/weights", 64, 3, 0, True)
+    assert loaded == [("/weights", True)] and [len(prompt) for prompt in prompts] == [64] * 3
+    assert {token for prompt in prompts for token in prompt} == {3, 4, 5} and prompts[0] != prompts[1]
+
+
+def test_the_shape_switch_sets_the_tracer_by_each_windows_record_shapes(tmp_path):
+    (tmp_path / "torch").mkdir()
+    (tmp_path / "torch/__init__.py").touch()
+    (tmp_path / "torch/profiler.py").write_text(
+        "class profile:\n    def __init__(self, **kwargs):\n        pass\n"
+    )
+    code = (
+        "import os\nfrom torch.profiler import profile\n"
+        "for shapes in (False, True, False):\n"
+        "    profile(record_shapes=shapes)\n"
+        "    print(os.environ['TRACELENS_SHAPE_DISCOVERY'])\n"
+    )
+    env = {"PYTHONPATH": f"{profile_vllm.SHAPE_SWITCH}:{tmp_path}", "TRACELENS_SHAPE_DISCOVERY": "1"}
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", code], env=env, capture_output=True, text=True, check=True, cwd=tmp_path
+    )
+    assert done.stdout.split() == ["0", "1", "0"]
+    assert done.stderr.count("profiler made with record_shapes=False") == 2
 
 
 def test_a_used_output_directory_is_refused(tmp_path, versions, host, capsys):

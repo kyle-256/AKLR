@@ -52,7 +52,17 @@ Versions switch without a reinstall: each server gets a `PYTHONPATH` directory t
 | 2 | none, no `results.json` | The request was refused before anything started |
 | 3 | `invalid` | A new kernel was not served, so nothing was measured; `error` has the reasons |
 
-`results.json` holds the identity of the run (AKLR commits and digests, image, weights revision, hardware, launch) and every repetition with all the client's metrics. `comparison` gives, by concurrency, each version's mean total throughput, P90 TTFT and P90 TPOT, the change from the first version to the second, and the noise: the widest spread between repetitions of one version, `null` with a single repetition. `served.json` lists what each version served, and which of AKLR's routes the engine called. `profile` writes `traces/` and `manifest.json`, whose `traces/graph_capture_profile` is TraceLens's `--capture_folder`.
+`results.json` holds the identity of the run (AKLR commits and digests, image, weights revision, hardware, launch) and every repetition with all the client's metrics. `comparison` gives, by concurrency, each version's mean total throughput, P90 TTFT and P90 TPOT, the change from the first version to the second, and the noise: the widest spread between repetitions of one version, `null` with a single repetition. `served.json` lists what each version served, and which of AKLR's routes the engine called. `profile` writes `traces/` and `manifest.json`; an SGLang profile's `traces/graph_capture_profile` is TraceLens's `--capture_folder`.
+
+## vLLM profiles
+
+vLLM records no Python stacks for what a CUDA graph replays, so a profile is refused unless the server runs eager: its launch holds `--enforce-eager`, from the recipe or from the version's overrides under a grant (`{"arguments": {"enforce-eager": ["on"]}}`). `measure` with the same version file and grant times that same server; its times are those of an eager server.
+
+Each phase is recorded twice on one server, in a `timed` window without stacks or shapes and in a `stacks` window with both. A decode window holds 16 engine steps under the load. A prefill window holds six single requests of the workload's input length on an idle server, each expected to be one step: a launch whose step budget is below the input length cuts a request into more steps, and the profile says so and fails. The load runs on for 90 seconds after the decode windows.
+
+Beside `traces/` and `manifest.json`, `prefill_reference.json` holds the client's milliseconds of single requests without the profiler and in each prefill window. The manifest is written after every window. A window that does not finish within 15 minutes is listed under `failed_windows` with the reason, and the others are still recorded.
+
+`--tracelens`, `--route-record` and `--keep-sources` work as for SGLang; `shape_switch/` keeps TraceLens's shape tracer out of the `timed` windows, and the route probe records in the `stacks` windows. `--timing-only` is refused. On a GPU it has run for one card of a vLLM 0.35.0 server, both phases; more than one card has not been run.
 
 ## SGLang profile options
 

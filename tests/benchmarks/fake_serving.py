@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""A fake `sglang` server, InferenceX client and GPU host, so that the benchmark runtimes run without a GPU."""
+"""A fake `sglang` or `vllm` server, InferenceX client and GPU host, so that the benchmark runtimes run without a GPU."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 
 options = json.loads(os.environ.get("FAKE_SERVER", "{{}}"))
 with open("{starts}", "a") as log:
-    log.write(json.dumps({{"argv": ["sglang", *sys.argv[1:]], "env": dict(os.environ)}}) + "\\n")
+    log.write(json.dumps({{"argv": [Path(sys.argv[0]).name, *sys.argv[1:]], "env": dict(os.environ)}}) + "\\n")
 if options.get("exit"):
     sys.exit(options["exit"])
 if os.environ.get("AKLR_TRACE") == "all":
@@ -28,8 +28,64 @@ if "--enable-profile-cuda-graph" in sys.argv:
     (graphs / "DecodeCudaGraphRunner_bs_1_rank0.json.gz").write_bytes(gzip.compress(b"{{}}"))
 
 
+VLLM = Path(sys.argv[0]).name == "vllm"
+# vLLM's profiler: the window it is recording, the requests answered in it, and the decode windows it has ended.
+window, answered, decoded = None, 0, 0
+
+
+def write_window(steps, prefix):
+    # a trace a rank as Kineto writes it: an annotation for each engine step and the GPU's kernels
+    traces = json.loads(sys.argv[sys.argv.index("--profiler-config") + 1])["torch_profiler_dir"]
+    for rank in range(4):
+        events = []
+        for n, step in enumerate(steps):
+            events.append({{"ph": "X", "cat": "user_annotation", "name": step, "pid": 7, "ts": 10.0 * n}})
+            events += [{{"ph": "X", "cat": "kernel", "name": "gemm", "ts": 10.0 * n + 1}}] * options.get("kernels", 1)
+        path = Path(traces, f"{{prefix}}_host_{{rank}}_rank{{rank}}.1.pt.trace.json.gz")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = '{{"traceEvents": [\\n' + ",\\n".join(map(json.dumps, events)) + "\\n]}}"
+        path.write_bytes(gzip.compress(text.encode())[: options.get("cut")])
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+    def vllm_get(self):
+        if self.path != "/metrics":
+            return self.answer(200, {{}})
+        # loaded until both decode windows were asked for, idle from then on
+        running = options.get("running", 48) if decoded < 2 else 0
+        self.send_response(200)
+        self.end_headers()
+        lines = [f'vllm:num_requests_running{{{{engine="0"}}}} {{running}}.0', 'vllm:num_requests_waiting{{{{engine="0"}}}} 0.0']
+        lines.append('vllm:num_requests_waiting_by_reason{{{{engine="0"}}}} 5.0')
+        self.wfile.write("\\n".join(lines).encode())
+
+    def vllm_post(self, body):
+        global window, answered, decoded
+        if self.path == "/v1/completions":
+            answered += 1
+            tokens = len(body["prompt"]) + options.get("miscount", 0)
+            return self.answer(200, {{"usage": {{"prompt_tokens": tokens}}}})
+        if self.path == "/start_profile":
+            window, answered = body["profile_prefix"], 0
+            if os.environ.get("TRACELENS_SHAPE_DISCOVERY") and not options.get("no_switch"):
+                shapes = bool(body.get("profiler_kwargs", {{}}).get("record_shapes"))
+                print(f"[shape switch] profiler made with record_shapes={{shapes}}", flush=True)
+            if "max_iterations" in body:
+                decoded += 1
+                if window != options.get("lose"):
+                    step = "execute_context_0(0)_generation_48(48)"
+                    write_window([step] * body["max_iterations"], window)
+        if self.path == "/stop_profile" and window and window.startswith("prefill") and window != options.get("lose"):
+            step = f"execute_context_1({{options.get('step_tokens', 8192)}})_generation_0(0)"
+            # as vLLM does: two steps without requests follow each request's
+            steps = [step] * options.get("steps_per_request", 1) + ["execute_context_0(0)_generation_0(0)"] * 2
+            write_window(steps * answered, window)
+            window = None
+        self.answer(200, {{}})
+
     def do_GET(self):
+        if VLLM:
+            return self.vllm_get()
         # Requests wait to be prefilled until something was captured.
         waiting = 0 if glob.glob(os.environ.get("SGLANG_TORCH_PROFILER_DIR", "") + "/*-TP-*") else 1
         load = {{"num_running_reqs": options.get("running", 48), "num_waiting_reqs": waiting}}
@@ -40,6 +96,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or "{{}}")
         with open("{posts}", "a") as log:
             log.write(json.dumps({{"path": self.path, "body": body}}) + "\\n")
+        if VLLM:
+            return self.vllm_post(body)
         if self.headers.get("Authorization") != "Bearer " + os.environ.get("SGLANG_ADMIN_API_KEY", ""):
             # SGLang's profiler takes only its admin key, and refuses everyone when it was started without one.
             return self.answer(403, {{}})
@@ -139,9 +197,10 @@ def install(root: Path, monkeypatch, repo: str = "deepseek-ai/DeepSeek-V4.1-Flas
     host.set_client()
     binaries = root / "bin"
     binaries.mkdir()
-    server = binaries / "sglang"
-    server.write_text(SERVER.format(python=sys.executable, starts=root / "starts", posts=root / "posts"))
-    server.chmod(0o755)
+    for name in ("sglang", "vllm"):
+        server = binaries / name
+        server.write_text(SERVER.format(python=sys.executable, starts=root / "starts", posts=root / "posts"))
+        server.chmod(0o755)
     monkeypatch.setenv("PATH", str(binaries), prepend=":")
     monkeypatch.setenv("HF_HUB_CACHE", str(host.hub))
     monkeypatch.setattr(runtime, "wait_gpus_idle", lambda: 0)
