@@ -1,8 +1,8 @@
 # Try Shepherd's discovery tools
 
 This branch brings together the independent changes proposed in [#176](https://github.com/zhenhuang12/AKLR/issues/176).
-Each tool can be tried separately. The example starts with synthetic reviewed questions. It does not perform
-live sampling, model review or patch generation.
+Choose a local example below. Both use synthetic data. The evidence example checks a sample, and the
+report example starts from reviewed questions. No GPU, model endpoint or credentials are required.
 
 ## Produce a report locally
 
@@ -34,6 +34,27 @@ The example provides a comparison in decode only. Its prefill counterpart stays 
 list. These reports give estimated upper bounds. Verify native and candidate errors for each output and modified
 input on identical inputs before approving reuse, even when the contract has zero tolerance.
 
+## Build evidence for decode and prefill
+
+Use a Linux Git checkout with Python 3.12, PyYAML, packaging, CPU Torch and AKLR's Python dependencies.
+Run the following from the repository root in Bash. Use a trusted checkout because its contract and route
+code will run. The generator creates synthetic traces with source lines from this checkout.
+
+```sh
+(
+  set -eu
+  evidence=harness/automations/shepherd/scripts/discover/evidence
+  out=$(mktemp -d)
+  python3 -B "$evidence/tests/synthetic.py" "$out/sample" --tree "$PWD" --prefill
+  bash "$evidence/pack.sh" "$out/sample/capture" "$out/pack" --tree "$PWD" --evidence-only
+  (cd "$out/pack" && sha256sum --check --quiet SHA256SUMS)
+  cat "$out/pack/phases.json"
+)
+```
+
+The manifest should have six hotspots in each phase. These are inputs for analysis. Keep real sample paths,
+source snapshots, and generated packs private. See [the evidence format and refusal conditions](harness/automations/shepherd/scripts/discover/evidence/README.md).
+
 ## Check an analysis on CPU
 
 The [analysis task](harness/automations/shepherd/scripts/discover/campaign/agent/TASK.md) asks for the evidence
@@ -62,6 +83,7 @@ python3 -m pytest -q harness/automations/shepherd/scripts/discover/campaign/chec
 | Validate devices for a job using part of a GPU host | [Hardware checks](benchmarks/utils/image.py) | [#184](https://github.com/zhenhuang12/AKLR/pull/184) |
 | Check the build before reusing compiled AITER modules | [Label and check](benchmarks/workload/jit_cache.py) | [#179](https://github.com/zhenhuang12/AKLR/pull/179) |
 | Check trace coverage and graph capture matches | [Profile coverage](harness/automations/shepherd/scripts/discover/evidence/COVERAGE.md) | [#178](https://github.com/zhenhuang12/AKLR/pull/178) |
+| Turn a retained sample into per-phase evidence | [Evidence pack](harness/automations/shepherd/scripts/discover/evidence/README.md) | [#186](https://github.com/zhenhuang12/AKLR/pull/186) |
 | Collect route conditions and return decisions | [Optional profiling probe](benchmarks/workload/route_probe/README.md) | [#183](https://github.com/zhenhuang12/AKLR/pull/183) |
 | Check a diagnosis and proposed work against serving evidence | [Analysis instructions](harness/skills/find-aklr-opportunities/SKILL.md) | [#177](https://github.com/zhenhuang12/AKLR/pull/177) |
 | Check an agent's claims against samples and contracts | [Answer checker](harness/automations/shepherd/scripts/discover/campaign/check/README.md) | [#185](https://github.com/zhenhuang12/AKLR/pull/185) |
