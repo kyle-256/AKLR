@@ -43,43 +43,6 @@ A version file names a checkout, and optionally the measured schemas its new ker
 
 Versions switch without a reinstall: each server gets a `PYTHONPATH` directory that links the checkout's `aklr` and declares its entry points, which come before those of the AKLR installed in the image. `results.json` records the files AKLR and its plugins were loaded from.
 
-## Results
-
-| Exit code | `outcome` | Meaning |
-| ---: | --- | --- |
-| 0 | `measured`, `captured`, `served` | Done |
-| 1 | `failed` | A server, a client or a capture failed; see `error` |
-| 2 | none, no `results.json` | The request was refused before anything started |
-| 3 | `invalid` | A new kernel was not served, so nothing was measured; `error` has the reasons |
-
-`results.json` holds the identity of the run (AKLR commits and digests, image, weights revision, hardware, launch) and every repetition with all the client's metrics. `comparison` gives, by concurrency, each version's mean total throughput, P90 TTFT and P90 TPOT, the change from the first version to the second, and the noise: the widest spread between repetitions of one version, `null` with a single repetition. `served.json` lists what each version served, and which of AKLR's routes the engine called. `profile` writes `traces/` and `manifest.json`; an SGLang profile's `traces/graph_capture_profile` is TraceLens's `--capture_folder`.
-
-## vLLM profiles
-
-vLLM records no Python stacks for what a CUDA graph replays, so a profile is refused unless the server runs eager: its launch holds `--enforce-eager`, from the recipe or from the version's overrides under a grant (`{"arguments": {"enforce-eager": ["on"]}}`). `measure` with the same version file and grant times that same server; its times are those of an eager server.
-
-Each phase is recorded twice on one server, in a `timed` window without stacks or shapes and in a `stacks` window with both. A decode window holds 16 engine steps under the load. A prefill window holds six single requests of the workload's input length on an idle server, each expected to be one step: a launch whose step budget is below the input length cuts a request into more steps, and the profile says so and fails. The load runs on for 90 seconds after the decode windows.
-
-Beside `traces/` and `manifest.json`, `prefill_reference.json` holds the client's milliseconds of single requests without the profiler and in each prefill window. The manifest is written after every window. A window that does not finish within 15 minutes is listed under `failed_windows` with the reason, and the others are still recorded.
-
-`--tracelens`, `--route-record` and `--keep-sources` work as for SGLang; `shape_switch/` keeps TraceLens's shape tracer out of the `timed` windows, and the route probe records in the `stacks` windows. `--timing-only` is refused. On a GPU it has run for one card of a vLLM 0.35.0 server, both phases; more than one card has not been run.
-
-## SGLang profile options
-
-The default captures stacks, shapes and graph traces. Choose additional evidence for a diagnostic run.
-
-| Option | Effect |
-| --- | --- |
-| `--waves-before-window N` | Wait this many request waves before opening the first capture window. |
-| `--timing-only` | Record step timing without stacks, shapes or graph traces. Incompatible with `--route-record` and `--tracelens`. |
-| `--route-record` | Mount the optional [route probe](route_probe/README.md) on the profiled server and write branch evidence to `route_attrs/`. |
-| `--keep-sources` | Keep the framework and AITER Python sources in `sources/` alongside `sources.json`. For a full profile, also record [what each server process loaded](process_record/README.md) in `processes/`. |
-
-Keep timing baselines separate from instrumented runs. The probes can affect throughput. Check the effect on the
-target workload before using its measurements. A sample with the AITER plugin enabled needs evidence of the
-actual process settings. Source copies, server paths and branch records may contain private information.
-Keep these outputs local and review them before sharing.
-
 ## Dependency check before a server is started
 
 `preflight.py` says, without a GPU and before a job takes cards, whether the stack a server will run can do what the
@@ -162,3 +125,40 @@ or two different entries of one key, is not verified.
 
 `present` means that the files, their sizes and the safetensors headers agree; no tensor data is read or
 hashed.
+
+## Results
+
+| Exit code | `outcome` | Meaning |
+| ---: | --- | --- |
+| 0 | `measured`, `captured`, `served` | Done |
+| 1 | `failed` | A server, a client or a capture failed; see `error` |
+| 2 | none, no `results.json` | The request was refused before anything started |
+| 3 | `invalid` | A new kernel was not served, so nothing was measured; `error` has the reasons |
+
+`results.json` holds the identity of the run (AKLR commits and digests, image, weights revision, hardware, launch) and every repetition with all the client's metrics. `comparison` gives, by concurrency, each version's mean total throughput, P90 TTFT and P90 TPOT, the change from the first version to the second, and the noise: the widest spread between repetitions of one version, `null` with a single repetition. `served.json` lists what each version served, and which of AKLR's routes the engine called. `profile` writes `traces/` and `manifest.json`; an SGLang profile's `traces/graph_capture_profile` is TraceLens's `--capture_folder`.
+
+## vLLM profiles
+
+vLLM records no Python stacks for what a CUDA graph replays, so a profile is refused unless the server runs eager: its launch holds `--enforce-eager`, from the recipe or from the version's overrides under a grant (`{"arguments": {"enforce-eager": ["on"]}}`). `measure` with the same version file and grant times that same server; its times are those of an eager server.
+
+Each phase is recorded twice on one server, in a `timed` window without stacks or shapes and in a `stacks` window with both. A decode window holds 16 engine steps under the load. A prefill window holds six single requests of the workload's input length on an idle server, each expected to be one step: a launch whose step budget is below the input length cuts a request into more steps, and the profile says so and fails. The load runs on for 90 seconds after the decode windows.
+
+Beside `traces/` and `manifest.json`, `prefill_reference.json` holds the client's milliseconds of single requests without the profiler and in each prefill window. The manifest is written after every window. A window that does not finish within 15 minutes is listed under `failed_windows` with the reason, and the others are still recorded.
+
+`--tracelens`, `--route-record` and `--keep-sources` work as for SGLang; `shape_switch/` keeps TraceLens's shape tracer out of the `timed` windows, and the route probe records in the `stacks` windows. `--timing-only` is refused. On a GPU it has run for one card of a vLLM 0.35.0 server, both phases; more than one card has not been run.
+
+## SGLang profile options
+
+The default captures stacks, shapes and graph traces. Choose additional evidence for a diagnostic run.
+
+| Option | Effect |
+| --- | --- |
+| `--waves-before-window N` | Wait this many request waves before opening the first capture window. |
+| `--timing-only` | Record step timing without stacks, shapes or graph traces. Incompatible with `--route-record` and `--tracelens`. |
+| `--route-record` | Mount the optional [route probe](route_probe/README.md) on the profiled server and write branch evidence to `route_attrs/`. |
+| `--keep-sources` | Keep the framework and AITER Python sources in `sources/` alongside `sources.json`. For a full profile, also record [what each server process loaded](process_record/README.md) in `processes/`. |
+
+Keep timing baselines separate from instrumented runs. The probes can affect throughput. Check the effect on the
+target workload before using its measurements. A sample with the AITER plugin enabled needs evidence of the
+actual process settings. Source copies, server paths and branch records may contain private information.
+Keep these outputs local and review them before sharing.
