@@ -118,6 +118,29 @@ head "$out/contracts.md"
 python3 -m pytest -q harness/automations/shepherd/scripts/discover/campaign/check
 ```
 
+## Rehearse a new sample before allocating a GPU
+
+The preview includes the standalone dependency checks in [#189](https://github.com/zhenhuang12/AKLR/pull/189).
+See the [request fields and exit codes](benchmarks/workload/README.md#dependency-check-before-a-server-is-started).
+Run these commands from the repository root with the CPU environment above.
+
+```bash
+(
+  set -eu
+  python3 -B -m pytest -q -p no:cacheprovider --confcutdir=tests/benchmarks tests/benchmarks/test_preflight.py
+  export PYTHONPATH=harness/automations/shepherd/scripts
+  out=$(mktemp -d)
+  python3 -B -m discover.demo.new --out "$out/rehearsal"
+  cat "$out/rehearsal/steps.md" "$out/rehearsal/issue/comment-1.md"
+  echo "Local rehearsal in $out/rehearsal"
+)
+```
+
+This local exercise asks for `sample: new`, prepares a plan and registers a synthetic sample.
+It runs the packer, checker, review loop, ranking and reply writer. The Issue, dependency checks in the
+demo, machine, capture, admission and model answers use stand-ins. No GitHub request or model call is made.
+The independent preflight tests above use synthetic directories. A live provider and production admission
+checks remain to be validated. Leave new sampling disabled for live requests.
 ## Where to start
 
 | Task | Code or instructions | Review |
