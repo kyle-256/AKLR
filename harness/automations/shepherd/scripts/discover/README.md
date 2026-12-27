@@ -163,7 +163,9 @@ a document of another shape, or one that does not name the files of this run by 
 
 - Preflight (`dependency-preflight/1`): `verdict` pass or partial, `verified.{image,aiter,plugin,server_params}.ok`,
   `request_file_sha256` of the request this run wrote, and `weights.status` present, deferred or not_named. No machine is
-  asked for otherwise. Where it says they are present, `weights.repos` has to name each repository's licence, or the
+  asked for otherwise. The check `interface` has to be there once, with `ok` true or false. Where the recipe serves on the
+  image's AITER and its `ok` is false, the request has to say `aiter_stack: image`: the sampling keeps such a sample only where it does, and can
+  tell only after the server has run. Where it says they are present, `weights.repos` has to name each repository's licence, or the
   runner's owner to have accepted it (`preflight_request.accepted_licenses`). Where the weights were deferred or not
   named, the runner's `weights` program looks for them on the machine before anything is sampled. It prints what
   `preflight.py weights` prints, and sampling goes on only where it ends with 0 and each repository's line names a licence

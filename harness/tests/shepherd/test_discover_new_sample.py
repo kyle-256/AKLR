@@ -454,6 +454,85 @@ def test_the_checks_admission_has_to_hold():
     )  # there are no step times
 
 
+# The stand-in's preflight with its check "interface" failed, and with that check taken away.
+UNFIT = 'said["checks"] = [c | {"ok": c["ok"] and c["id"] != "interface"} for c in said["checks"]]'
+NO_INTERFACE = 'said["checks"] = [c for c in said["checks"] if c["id"] != "interface"]'
+
+
+def checked_as(at, edit, **more):
+    """``take`` on a runner whose preflight's document is the stand-in's as ``edit`` leaves it."""
+    config, listed = runner(at)
+    (at / "tamper.py").write_text(TAMPER)
+    said = json.loads(config.read_text())
+    program = said["programs"]["preflight"]
+    edited = ["{python}", "-B", str(at / "tamper.py"), "{preflight}", "0", edit]
+    said["programs"]["preflight"] = edited + program[program.index("-m") + 1 :]
+    config.write_text(json.dumps(said))
+    (at / "run").mkdir()
+    return new_sample.take(target(**more), config, at / "run", listed)
+
+
+@needs_parts
+@pytest.mark.parametrize(
+    "edit, stated",
+    [("pass", None), (UNFIT, "image")],
+    ids=["the interfaces fit", "they do not and the request says image"],
+)
+def test_a_machine_is_asked_for_where_the_aiter_fits_or_is_meant(tmp_path, edit, stated):
+    entry, _ = checked_as(tmp_path, edit, aiter_stack=stated)
+    assert kept(tmp_path)[0] == [entry] and machine_of(tmp_path)["gone_verified"]
+    assert json.loads((tmp_path / "run/new/plan.json").read_text())["aiter_stack"] == "image"
+
+
+# The check "interface" left as something that says neither that the interfaces fit nor that they do not.
+SAYS_NEITHER = {
+    "no such check": NO_INTERFACE,
+    "the check twice": 'said["checks"] += [{"id": "interface", "ok": False}]',
+    "no ok": '[c.pop("ok") for c in said["checks"] if c["id"] == "interface"]',
+    "a word for ok": '[c.update(ok="false") for c in said["checks"] if c["id"] == "interface"]',
+    "null for ok": '[c.update(ok=None) for c in said["checks"] if c["id"] == "interface"]',
+}
+
+
+@needs_parts
+@pytest.mark.parametrize("stated", [None, "image"], ids=["auto", "image said"])
+@pytest.mark.parametrize("edit", SAYS_NEITHER.values(), ids=SAYS_NEITHER)
+def test_no_machine_is_asked_for_where_the_check_says_neither(tmp_path, edit, stated):
+    with pytest.raises(new_sample.Stop) as stop:
+        checked_as(tmp_path, edit, aiter_stack=stated)
+    assert stop.value.stage == "new sample: preflight" and "so no machine was asked for" in stop.value.public
+    assert str(tmp_path) not in stop.value.public
+    assert machine_of(tmp_path) is None and not (tmp_path / "machine").exists() and kept(tmp_path) == ([], [])
+
+
+@needs_parts
+def test_no_machine_is_asked_for_where_the_aiter_does_not_fit_and_nothing_is_said_of_it(tmp_path):
+    with pytest.raises(new_sample.Stop) as stop:
+        checked_as(tmp_path, UNFIT)
+    assert (
+        stop.value.stage == "new sample: preflight"
+        and "add `aiter_stack: image` to the request" in stop.value.public
+    )
+    assert machine_of(tmp_path) is None and kept(tmp_path) == ([], [])
+
+
+@pytest.mark.parametrize("source", ["image", "stack"])
+@pytest.mark.parametrize("stated", [None, "image"])
+def test_only_a_false_ok_of_the_images_aiter_can_be_meant(source, stated):
+    def stop(*oks):
+        rows = [{"id": "interface", "ok": ok, "why": "a path"} for ok in oks]
+        return verdicts.interface_stop({"checks": [{"id": "other"}, *rows]}, {"aiter_stack": source}, stated)
+
+    for oks in ((), (True, True), (True, False), ("false",), ("true",), (0,), (1,), (None,)):
+        assert "does not say whether" in stop(*oks)[0], oks
+    no_ok = verdicts.interface_stop({"checks": [{"id": "interface"}]}, {"aiter_stack": source}, stated)
+    assert "does not say whether" in no_ok[0]
+    assert stop(True) is None
+    # a recipe on the stack's AITER cannot be asked for as the image's: one path that does not fit holds nothing back
+    held = source == "image" and stated is None
+    assert (stop(False) is not None) == held
+
+
 # What a runner that is no rehearsal is made of here: a provider in a file of its own, and programs that run the
 # stand-ins without their documents saying so, but for the steps named in {honest}.
 MACHINES = """
@@ -1392,12 +1471,12 @@ def test_the_licence_decides_before_a_machine_is_asked_for_where_the_check_sees_
 ):
     config, listed = checked_runner(tmp_path, card, seen=True, accepted=[REPO] if accepted else None)
     if card == "licence" or accepted:
-        entry, _ = new_sample.take(target(), config, tmp_path / "run", listed)
+        entry, _ = new_sample.take(target(aiter_stack="image"), config, tmp_path / "run", listed)
         assert kept(tmp_path)[0] == [entry] and machine_of(tmp_path)["gone_verified"]
         assert not (tmp_path / "run/new/weights.json").exists()
         return
     with pytest.raises(new_sample.Stop) as stop:
-        new_sample.take(target(), config, tmp_path / "run", listed)
+        new_sample.take(target(aiter_stack="image"), config, tmp_path / "run", listed)
     assert stop.value.stage == "new sample: preflight"
     assert "so no machine was asked for" in stop.value.public and "licence" in stop.value.public
     assert machine_of(tmp_path) is None and not (tmp_path / "machine").exists()
@@ -1412,7 +1491,7 @@ def test_the_licence_decides_on_the_machine_where_the_check_did_not_see_the_weig
     config, listed = checked_runner(tmp_path, card, seen=False, accepted=[REPO] if accepted else None)
     stopped = None
     try:
-        new_sample.take(target(), config, tmp_path / "run", listed)
+        new_sample.take(target(aiter_stack="image"), config, tmp_path / "run", listed)
     except new_sample.Stop as stop:
         stopped = stop
     answer, plan, of_request = documents_of(tmp_path)
@@ -1446,7 +1525,7 @@ def test_the_request_of_a_run_is_one_the_preflight_reads(tmp_path, on_the_machin
     config, listed = checked_runner(tmp_path, card=card, seen=False)
     stopped = None
     try:
-        new_sample.take(target(), config, tmp_path / "run", listed)
+        new_sample.take(target(aiter_stack="image"), config, tmp_path / "run", listed)
     except new_sample.Stop as stop:
         stopped = stop
     work = tmp_path / "run/new"
@@ -1466,6 +1545,22 @@ def test_the_request_of_a_run_is_one_the_preflight_reads(tmp_path, on_the_machin
             "weights with no README": "licence of the model's weights",
         }
         assert said[on_the_machine] in stopped.public and kept(tmp_path) == ([], [])
+
+
+@needs_parts
+@needs_preflight
+@pytest.mark.parametrize("stated", [None, "image"], ids=["auto", "image said"])
+def test_the_checks_own_document_holds_back_an_aiter_the_request_does_not_name(tmp_path, stated):
+    config, listed = checked_runner(tmp_path, "licence", seen=True)
+    if stated:
+        entry, _ = new_sample.take(target(aiter_stack=stated), config, tmp_path / "run", listed)
+        assert kept(tmp_path)[0] == [entry]
+    else:
+        with pytest.raises(new_sample.Stop) as stop:
+            new_sample.take(target(), config, tmp_path / "run", listed)
+        assert "add `aiter_stack: image` to the request" in stop.value.public and machine_of(tmp_path) is None
+    answer = documents_of(tmp_path)[0]
+    assert [c["ok"] for c in answer["checks"] if c["id"] == "interface"] == [False]
 
 
 CHECKOUTS = {  # what is wrong with the checkout the runner keeps of stack.json's AITER, None where nothing is
