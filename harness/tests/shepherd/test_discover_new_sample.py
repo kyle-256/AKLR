@@ -155,6 +155,17 @@ def test_a_machine_that_cannot_be_stopped_is_not_said_to_be_gone(tmp_path, monke
         fake_machine.Provider(tmp_path / "machine").stop(record["handle"])
 
 
+def test_a_job_that_ends_while_it_is_asked_about_has_not_failed(tmp_path, monkeypatch):
+    """It runs when it is first asked for and has ended, with its result there, when it would be asked for again."""
+    ended = tmp_path / "ended"
+    ended.write_text("0")
+    machine, runs = fake_machine.Provider(tmp_path / "machine"), iter([True, False, False])
+    monkeypatch.setattr(machine, "_alive", lambda handle: next(runs))
+    handle = {"pid": 0, "born": "1", "ended": str(ended)}
+    assert machine.status(handle) == {"state": "running"}
+    assert machine.status(handle) == {"state": "succeeded"}
+
+
 @needs_parts
 def test_a_sample_whose_machine_was_not_seen_to_be_gone_says_so(tmp_path):
     entry, source = take(tmp_path, fail="unverified")
