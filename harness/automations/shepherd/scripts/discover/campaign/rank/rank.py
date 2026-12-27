@@ -1,7 +1,7 @@
 """The checked questions of one sample as a list a person can act on, the most valuable first.
 
     rank.py --pack <evidence dir> --merged merged.json --out <new dir> [--about about.json]
-            [--compared compared.json] [--tree <AKLR tree> | --contracts contracts.json]
+            [--compared compared.json] [--verified records.json] [--tree <AKLR tree> | --contracts contracts.json]
 
 It changes no verdict. It puts each question that AKLR could take over into one of five lists. The first two are work to
 hand out, the third is a comparison to make first, and the others are never handed out:
@@ -10,8 +10,10 @@ hand out, the third is a comparison to make first, and the others are never hand
             kernel's error is not above the native kernel's
     kernel  the interface fits, a kernel or a measurement is missing; the new kernel has to show the same
     check   as reuse, and nobody compared the two kernels yet; also every question whose two sides differ in a floor or an
-            epsilon, or where one side's were not read, until the errors of both are known on inputs that reach them
-    hold    disputed, not confirmed by the independent review, or less exact than native: listed with why
+            epsilon, or where one side's were not read, until the errors of both are known on inputs that reach them or a
+            person's record of both sources says (``--verified``, verified.py)
+    hold    disputed, not confirmed by the independent review, less exact than native, or read by a person to differ from
+            native in a floor or an epsilon: listed with why
     low     the most it could gain is under LOW of the step
 
 AKLR holds a kernel to its contract's reference and never to the native kernel. So neither the contract's bounds, not
@@ -35,6 +37,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+import verified
 
 HERE = Path(__file__).resolve().parent
 # the source trees whose frames a report shows of a stack
@@ -88,6 +92,8 @@ HOLDS = {
     "other_version": "the sampled AITER keeps this function closed and stack.json's opens it: a sample on that one decides",
     "numeric_difference": "it differs from native at extreme values, such as a precision floor: a person has to accept that",
     "constants": "the floors or epsilons of the two sides differ, or were not read",
+    "other_arithmetic": "the floors or epsilons differ, as a person read both sources: the contract cannot take the "
+    "native one's place as it stands, so it is changed or a new one made",
     "less_exact": "the kernel that exists is less exact than the native one",
     "rule_unread": "whether it keeps the plugin rule could not be decided",
     "does_not_bind": "the arguments do not bind as they are written",
@@ -198,6 +204,40 @@ def stack_of(pack, question):
     return []
 
 
+def constants_lines(one):
+    """What the report says of the floors and epsilons of an entry's two sides."""
+    held, reading, out = one.get("constants") or {}, one.get("source_reading") or {}, []
+    if held.get("status") == "differ":
+        sides = [f"only native has {value}" for value in held.get("native_only") or []]
+        sides += [f"only the contract has {value}" for value in held.get("contract_only") or []]
+        out.append(f"- **Constants differ**: {plain('; '.join(sides))}")
+    elif held.get("status") == "unchecked":
+        out.append(f"- **Constants not compared**: {plain(held.get('why'))}")
+    elif held.get("status") in NOTHING_OPEN:
+        out.append(
+            "- **Constants**: none differ in what was read. Compiled code is not read, so this does not show that the "
+            "two sides agree"
+        )
+    if held.get("not_run"):
+        out.append(
+            "- **Branches not counted**: the sampled calls did not take "
+            f"{plain(', '.join(held['not_run']))}; a route has to hand such calls back"
+        )
+    if record := reading.get("record"):
+        said = (
+            "agree; rounding and the order of sums are not part of this, so the errors are still measured"
+            if record["verdict"] == "agree"
+            else f"differ: {record['difference']}"
+        )
+        out.append(
+            f"- **Read by hand**: where this call goes the floors and epsilons {plain(said)}. "
+            f"By {plain(record['by'])}: {plain('; '.join(record['basis']))}"
+        )
+    elif reading.get("stale"):
+        out.append(f"- **A record does not apply**: {plain(reading['stale'])}")
+    return out
+
+
 def why_native(one):
     """Why the native kernel ran: the condition that declined, or the line that shows no route hangs there."""
     if one["verdict"] == "declined":
@@ -276,13 +316,19 @@ def constants_of(one):
     return sorted({*(said.get("native_only") or []), *(said.get("contract_only") or [])})
 
 
+def read_by_hand(one):
+    """The record of a person's reading that applies to this entry, or None (verified.py)."""
+    return (one.get("source_reading") or {}).get("record")
+
+
 def constants_open(question, facts, compared):
-    """Why the small constants of the two sides are not settled, or None. They are settled by the errors of both kernels
-    where the comparison says that its inputs reach every value that only one side has."""
+    """Why the small constants of the two sides are not settled, or None. They are settled by a person's record of both
+    sources, or by the errors of both kernels where the comparison says that its inputs reach every value that only one
+    side has."""
     out = []
     for one in question["originals"]:
         status = (one.get("constants") or {}).get("status")
-        if status in NOTHING_OPEN:
+        if status in NOTHING_OPEN or read_by_hand(one):
             continue
         values = constants_of(one)
         if compared_with_native(one, facts, compared)[0]:
@@ -378,6 +424,9 @@ def list_of(question, holds, gain, facts, compared):
         holds["accuracy_failed"] = said or None
     if "unread" in needs:
         holds["points_unread"] = said or None
+    read = [read_by_hand(one) for one in question["originals"]]
+    if apart := [r["difference"] for r in read if r and r["verdict"] == "differ"]:
+        holds["other_arithmetic"] = "; ".join(dict.fromkeys(apart))
     is_whole = question.get("after_wiring") == "ready"
     exist = [one for one in question["originals"] if is_whole or one.get("after_wiring") == "ready"]
     if not exist:
@@ -396,11 +445,16 @@ def list_of(question, holds, gain, facts, compared):
     return "hold" if holds else "low" if gain < LOW else work, open_
 
 
-def ranked(pack, merged, times, facts, compared):
+def ranked(pack, merged, times, facts, compared, records=None):
     lists = {name: [] for name in LISTS}
     for question in merged["questions"]:
         if question["verdict"] not in LISTED and not question.get("earlier"):
             continue
+        # set here whatever an entry carried under this name: nothing an answer says is a person's reading
+        originals = [
+            one | {"source_reading": records.of(one) if records else None} for one in question["originals"]
+        ]
+        question = question | {"originals": originals}
         share, gain = times.bound(question["covers"], question.get("reached"))
         # one call of the kernel also stands for these launches, which other questions cover
         removes = question.get("removes") or {}
@@ -708,13 +762,7 @@ def details(question, which, times):
             out.append(f"- **Number formats**: {'the same' if held.get('same') else 'different'}. {sides}")
         if one.get("numeric_difference"):
             out.append(f"- **Numeric difference**: {plain(one['numeric_difference'])}")
-        held = one.get("constants") or {}
-        if held.get("status") == "differ":
-            sides = [f"only native has {value}" for value in held.get("native_only") or []]
-            sides += [f"only the contract has {value}" for value in held.get("contract_only") or []]
-            out.append(f"- **Constants differ**: {plain('; '.join(sides))}")
-        elif held.get("status") == "unchecked":
-            out.append(f"- **Constants not compared**: {plain(held.get('why'))}")
+        out += constants_lines(one)
         if one.get("plugin_rule"):
             out.append(
                 f"- **Plugin rule**: {plain(one['plugin_rule'])}. {plain(one.get('plugin_rule_basis'))}"
@@ -897,11 +945,14 @@ def main(argv=None):
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--about", type=Path)
     parser.add_argument("--compared", type=Path, help="{question part: the errors of both kernels}")
-    known = parser.add_mutually_exclusive_group()
-    known.add_argument(
-        "--tree", type=Path, help="an AKLR tree you trust: its Python is run to read its contracts"
+    parser.add_argument("--verified", type=Path, help="what a person read in both sources (verified.py)")
+    parser.add_argument(
+        "--tree",
+        type=Path,
+        help="an AKLR tree you trust: its Python is run to read its contracts, unless --contracts says them, and "
+        "--verified reads its files",
     )
-    known.add_argument("--contracts", type=Path, help="what contract_facts.py wrote of such a tree")
+    parser.add_argument("--contracts", type=Path, help="what contract_facts.py wrote of such a tree")
     args = parser.parse_args(argv)
     if args.out.exists() and any(args.out.iterdir()):
         raise SystemExit(f"{args.out} is not empty: a ranked list is written once")
@@ -912,7 +963,12 @@ def main(argv=None):
         json.loads(args.contracts.read_text()) if args.contracts else facts_of(args.tree) if args.tree else {}
     )
     compared = json.loads(args.compared.read_text()) if args.compared else {}
-    lists = ranked(args.pack, merged, times, facts, compared)
+    records = None
+    if args.verified:
+        if not args.tree:
+            raise SystemExit("--verified needs --tree: a record names files of the AKLR tree")
+        records = verified.Records(args.verified, args.pack, args.tree)
+    lists = ranked(args.pack, merged, times, facts, compared, records)
     full = report(lists, merged, times, about)
     args.out.mkdir(parents=True, exist_ok=True)
     said = {
