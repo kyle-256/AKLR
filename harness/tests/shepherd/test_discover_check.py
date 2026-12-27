@@ -50,6 +50,7 @@ from discover_check_world import (  # noqa: E402
     OPENING,
     PASSES,
     PLUGGED,
+    POINTS,
     PROVIDER,
     ROUTE,
     ROUTE_AT,
@@ -923,9 +924,98 @@ def test_ready_stays_when_a_point_is_measured_and_passing(tmp_path, monkeypatch)
     assert got["after_wiring"] == "ready" and "after_wiring_note" not in got
 
 
-def test_needs_points_is_left_as_claimed(tmp_path):
+def test_needs_points_is_read_from_the_schemas(tmp_path):
     got = binding(tmp_path).one(changed(MISSING, after_wiring="needs_points"))
-    assert got["after_wiring"] == "needs_points" and "after_wiring_note" not in got
+    assert got["after_wiring"] == "needs_points" and got["needs"] == ["kernel"]
+    assert "after_wiring_claimed" not in got
+    assert got["points"] and {row["status"] for row in got["points"]} <= {"no_workload", "no_schema"}
+    assert all(row["contract"] and row["axes"] and row["dtypes"] for row in got["points"])
+
+
+# what a status of the lookup leaves to be done, and so which work a question is
+STATES = {
+    "usable": [],
+    "no_schema": ["kernel"],
+    "no_workload": ["kernel"],
+    "no_point_same_precision": ["kernel"],
+    "not_measured": ["measurement"],
+    "not_qualified": ["faster_kernel"],
+    "inaccurate": ["accuracy"],
+    "schema_unreadable": ["unread"],
+}
+
+
+def looked_up(tmp_path, monkeypatch, status, answer):
+    """The checked entry of ``answer`` where every lookup of a point gives ``status``, and the lookups made."""
+    world = binding(tmp_path)
+    next(check.bound(world.opened(), MISSING))  # AKLR's binding is imported by the first call
+    asked = []
+
+    def point(*_):
+        asked.append(status)
+        return {"status": status}
+
+    monkeypatch.setattr(sys.modules["aklr_bind"].Tree, "point", point)
+    return world.one(answer), asked
+
+
+@pytest.mark.parametrize("claim", ["ready", "needs_points", "no such word", None])
+@pytest.mark.parametrize("status, needs", STATES.items())
+def test_what_is_left_to_do_is_the_schemas_whatever_the_answer_says(
+    tmp_path, monkeypatch, status, needs, claim
+):
+    answer = changed(MISSING, after_wiring=claim)
+    got, asked = looked_up(tmp_path, monkeypatch, status, answer)
+    kept(got, "route_missing")
+    result = "needs_points" if needs else "ready"
+    assert asked and got["after_wiring"] == result and got.get("needs", []) == needs
+    assert got.get("after_wiring_claimed") == (claim if claim != result else None)
+    if needs:
+        assert status in got["after_wiring_note"]
+        assert {row["status"] for row in got["points"]} == {status}
+
+
+@pytest.mark.parametrize("status, needs", STATES.items())
+def test_points_are_missing_only_where_the_schemas_have_none(tmp_path, monkeypatch, status, needs):
+    # what the entry has to show of the sources is left to the tests of those claims
+    monkeypatch.setitem(check.CLAIMS, "points_missing", ())
+    got, asked = looked_up(tmp_path, monkeypatch, status, POINTS)
+    assert asked
+    if needs:
+        kept(got, "points_missing")
+        assert got["needs"] == needs and "after_wiring" not in got
+    else:
+        assert got["verdict"] == "undecided" and got["claimed_verdict"] == "points_missing"
+        assert "no point is missing" in got["rejected_because"][0]
+
+
+@pytest.mark.parametrize(
+    "groups, needs",
+    [
+        # the claimed call says what is left, not a further condition that also asks of other sizes
+        ([["not_measured"], ["no_workload", "not_measured"]], ["measurement"]),
+        # one usable way serves the call: the nearest to it is the work
+        ([["no_workload", "not_qualified"]], ["faster_kernel"]),
+        ([["no_workload", "not_measured", "not_qualified"]], ["measurement"]),
+        ([["inaccurate", "not_measured"]], ["accuracy"]),
+        # the call itself is served: what keeps it from ready is a further condition
+        ([["usable"], ["no_workload"]], ["kernel"]),
+        ([["usable"], ["not_qualified"], ["no_schema"]], ["faster_kernel", "kernel"]),
+        ([["usable"], ["usable", "no_workload"]], []),
+    ],
+)
+def test_the_work_left_is_of_the_claimed_call_first(tmp_path, monkeypatch, groups, needs):
+    asked = [(f"group {n}", set(held)) for n, held in enumerate(groups)]
+    monkeypatch.setattr(check, "point_groups", lambda pack, answer, spread: iter(asked))
+    got = binding(tmp_path).one(changed(MISSING, after_wiring="needs_points"))
+    assert got.get("needs", []) == needs
+
+
+def test_a_declared_scenario_without_a_kernel_is_no_kernel(tmp_path):
+    binding(tmp_path).one(MISSING)
+    tree = sys.modules["aklr_bind"].Tree()
+    for held in tree.contracts:
+        assert all(schema.kernel.sources for _, schema in tree.schemas_of(held)[0])
 
 
 def test_a_declined_route_without_params_is_not_shown_ready(tmp_path):

@@ -367,6 +367,25 @@ def cheapest(found):
     return [binding for rank, binding in sorted(found, key=lambda x: x[0][1]) if rank[0] == low]
 
 
+def measured_at(held, table, kept, match):
+    """The kernels the schemas have at a key that none of them serves, the best speedup measured of them there (None:
+    none is) and the speedup a kernel has to reach."""
+    from aklr.core.platform.env import DEFAULT_MIN_SPEEDUP
+
+    there = [
+        (schema.name, workload)
+        for _, schema in kept
+        for workload in schema.workloads
+        if table.match_key(held.codec.to_fast_key(schema.point(workload.axes))) == match
+    ]
+    speedups = [workload.speedup for _, workload in there if workload.speedup is not None]
+    return {
+        "kernels": sorted({name for name, _ in there}),
+        "speedup": max(speedups, default=None),
+        "threshold": DEFAULT_MIN_SPEEDUP,
+    }
+
+
 class Tree:
     """The contracts of the imported tree, and the Points its schemas have."""
 
@@ -389,7 +408,9 @@ class Tree:
         if package not in self.schemas:
             self.schemas[package] = self.registry.read_schemas(package)
         passed, errors = self.schemas[package]
-        return [(p, s) for p, s in passed if s.contract_id == held.contract.contract_id], len(errors)
+        # a schema without kernel sources declares a scenario and serves nothing: the runtime leaves it out too
+        mine = [(p, s) for p, s in passed if s.contract_id == held.contract.contract_id and s.kernel.sources]
+        return mine, len(errors)
 
     def point(self, held, key, carried, formats):
         """What the dispatch table of the tree's schemas has at this key, the schemas that work in a reduced number
@@ -417,14 +438,15 @@ class Tree:
                 [(s, str(p), s.workloads) for p, s in kept],
                 min_speedup=DEFAULT_MIN_SPEEDUP,
             )
-            held.table[carried] = table, len(every) - len(kept), {str(p): s.name for p, s in kept}, broken
-        table, dropped, names, broken = held.table[carried]
+            held.table[carried] = table, len(every) - len(kept), kept, broken
+        table, dropped, kept, broken = held.table[carried]
+        names = {str(p): s.name for p, s in kept}
         match = table.match_key(key)
         if match in table.runnables:
             path = table.runnables[match]
             return {"status": "usable", "schema": path, "name": names[path]}
         if match in table.fallback_reasons:
-            return {"status": table.fallback_reasons[match].value}
+            return {"status": table.fallback_reasons[match].value, **measured_at(held, table, kept, match)}
         if table.runnables or table.fallback_reasons:
             return {"status": "no_workload"}
         return {

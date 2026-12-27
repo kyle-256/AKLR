@@ -311,6 +311,15 @@ def test_takeable_questions_are_listed_ready_first_with_their_own_totals(tmp_pat
     )
 
 
+def test_entries_with_different_work_left_are_not_one_question(tmp_path):
+    w, groups = two_declined(tmp_path)
+    entries = flat(groups)
+    entries[0] = entries[0] | {"after_wiring": "needs_points", "needs": ["kernel"]}
+    entries[2] = entries[2] | {"after_wiring": "needs_points", "needs": ["faster_kernel"]}
+    questions = [q for q in merge.arrange(w.opened(), entries)["questions"] if q["verdict"] == "declined"]
+    assert sorted(q["needs"] for q in questions) == [["faster_kernel"], ["kernel"]]
+
+
 def test_a_question_is_ready_only_if_every_entry_of_it_is(tmp_path):
     w, groups = two_declined(tmp_path)
     entries = flat(groups)
