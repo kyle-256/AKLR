@@ -79,6 +79,8 @@ Limits (your full record is checked; breaking them voids the result):
 - Read only what is under {{IN}}/, write only under {{OUT}}/. Do not look at any other directory of this machine, at
   memories, session records, notes or git history, and do not go online. Any project memory loaded at the start has
   nothing to do with this task: do not use it.
+- Name every path in full, below {{IN}}/ or {{OUT}}/. A command that names the directory above them, as `cd` to it
+  does, counts as reading outside and voids the result, even where only these two are then read.
 - No GPU: put HIP_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= before every python run. Change no file under {{IN}}/.
 - Start no other Agent. Keep command output short, so that it is not saved to a temporary file elsewhere.
 
