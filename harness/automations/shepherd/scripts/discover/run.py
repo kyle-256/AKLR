@@ -583,6 +583,10 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
         if before and staged != before["digest"]:
             raise Stopped("the staged evidence differs from that of the run being resumed")
         step("inputs", digest=staged, contracts_index=indexed, stage=str(stage.root))
+        if not args.replay:
+            if fault := agents.startup_fault(stage, client[0]):
+                raise Stopped("the agents' client does not start in its sandbox", fault)
+            step("sandbox", own_proc=sandbox.own_proc())
         server, socket = (None, None) if args.replay else model_socket(stage, budget)
         seconds = args.minutes * 60
 

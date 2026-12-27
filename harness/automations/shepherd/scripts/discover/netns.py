@@ -4,7 +4,8 @@ command.
 
 Landlock does not speak of a file's mode, owner, times or extended attributes, and where the command's user owns a
 file, as every file of root's looks to it on a shared mount, the kernel would let it change them. The calls that do
-are filtered: they answer that they did it and do nothing.
+are filtered: they answer that they did it and do nothing. The calls on the kernel's keyrings are refused: no namespace
+separates those, and a key the starter holds would be read through them.
 
     python3 -I netns.py LANDLOCK SOCKET PORT READABLE:READABLE:... WRITABLE COMMAND...
 
@@ -33,9 +34,13 @@ NR_SOCKET, NR_SOCKETPAIR, NR_IO_URING_SETUP = 41, 53, 425
 # chmod, fchmod, chown, fchown, lchown, utime, the six of extended attributes, utimes, fchownat, futimesat, fchmodat,
 # utimensat, fchmodat2, setxattrat, removexattrat (x86_64)
 ATTRIBUTES = (90, 91, 92, 93, 94, 132, 188, 189, 190, 197, 198, 199, 235, 260, 261, 268, 280, 452, 463, 466)
+KEYRINGS = (248, 249, 250)  # add_key, request_key, keyctl
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK, SOCK_STREAM = 1, 2, 10, 16, 1
 # All of /dev that the command may use. The rest has other processes' shared memory (/dev/shm) and the machine's devices.
 DEVICES = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random")
+# All of the machine's /proc that the command may read where it has none of its own (sandbox.own_proc): a library that
+# asks for the processors reads this. The rest of /proc holds other processes' command lines.
+PROC_FILES = ("/proc/cpuinfo",)
 ALLOW, ERRNO = 0x7FFF0000, 0x00050000
 LOAD, EQUAL, AT_LEAST, AND, RETURN = 0x20, 0x15, 0x35, 0x54, 0x06
 # Offsets in struct seccomp_data.
@@ -49,6 +54,7 @@ FILTER = (
     (AT_LEAST, X32_SYSCALL, "deny", None),
     (EQUAL, NR_IO_URING_SETUP, "absent", None),  # it makes sockets and sets attributes by itself
     *((EQUAL, number, "nothing", None) for number in ATTRIBUTES),
+    *((EQUAL, number, "deny", None) for number in KEYRINGS),
     (EQUAL, NR_SOCKET, "socket", None),
     (EQUAL, NR_SOCKETPAIR, "pair", "allow"),
     "socket",
@@ -149,7 +155,7 @@ def main(landlock_file, socket_path, port, readable, writable, *command):
     spec = importlib.util.spec_from_file_location("landlock", landlock_file)
     landlock = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(landlock)
-    landlock.confine(readable.split(":"), writable, DEVICES)
+    landlock.confine(readable.split(":"), writable, DEVICES, PROC_FILES)
     only_ip_sockets(landlock.libc)
     # Without the handlers' clean-up: the namespace ends with this process.
     os._exit(landlock.run(list(command)))

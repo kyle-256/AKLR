@@ -192,6 +192,16 @@ def taken_from(earlier, logs, name, text, given):
     return record
 
 
+def startup_fault(stage, program):
+    """What the agents' client said where it does not start in a sandbox, or None where it does. A machine that lets no
+    /proc be mounted gives it none, and nothing is opened in its place."""
+    directory = stage.add_agent("start")
+    out = stage.root / "start.log"
+    env = sandbox.environment(stage, directory)
+    code = sandbox.run(stage, directory, stage.root / "no.sock", [program, "--version"], env, "", out, 120)
+    return f"exit {code}: {out.read_text(errors='replace')[-600:]}" if code else None
+
+
 def run_agents(
     stage,
     prompts,

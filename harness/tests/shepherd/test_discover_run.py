@@ -341,6 +341,17 @@ def test_every_phase_goes_from_answers_to_a_reviewed_and_ranked_list(tmp_path, c
         assert saw["tree"] == ["TASK.md", "aklr_tree", "capture", "check", "evidence", "sglang"]
 
 
+def test_a_client_that_does_not_start_in_its_sandbox_stops_the_run_before_the_model_is_asked(
+    tmp_path, client
+):
+    pack = make_pack(tmp_path, {"decode": {"g1": "", "g2": ""}})
+    out = tmp_path / "out"
+    assert run.main([*given(pack), "--out", str(out)], client=("false",)) == 1
+    record = json.loads((out / "run_record.json").read_text())
+    assert record["stopped"] == "the agents' client does not start in its sandbox"
+    assert "decode/analysis" not in record["stages"] and not (out / "decode/answers").exists()
+
+
 def test_an_agent_without_an_answer_is_asked_once_more_and_then_the_run_stops(tmp_path, client):
     pack = make_pack(tmp_path, {"decode": {"g1": "", "g2": "silent"}})
     out = tmp_path / "out"

@@ -6,8 +6,11 @@ kernel/sandbox.py confines a coding agent and the kernels it wrote; this differs
   and /dev/null can be opened where it belongs to nobody and a user namespace would not reach it;
 - it has a network namespace of its own with loopback only, and can make no unix socket (netns.py): the model, a
   unix socket (endpoint.py), is reached through a relay on that loopback;
+- it cannot use the kernel's keyrings;
 - of /dev it has only the null and random devices, and it has an IPC namespace of its own: it shares no memory or
   message queue with the machine's processes;
+- the only /proc it can list is one of its own, which shows its own processes (own_proc). Where the machine does not
+  let one be mounted it has no /proc but the list of processors, and a command that needs more does not run;
 - it starts from an environment built here, not from the job's with names taken out;
 - it does not outlive the run: it takes the run's death as its own, and watch.py stands by for what that misses;
 - the inputs are given read-only and no clone of the code is made.
@@ -16,6 +19,7 @@ Landlock (kernel/landlock.py) and the PID namespace are the same. Landlock does 
 already known can be asked whether it exists, but no file outside can be read and no directory listed.
 """
 
+import functools
 import os
 import shutil
 import signal
@@ -27,8 +31,10 @@ from pathlib import Path
 
 NOBODY = 65534
 PORT = 8080  # of the sandbox's own loopback
-# Not /opt: an interpreter kept there is added by its own prefix.
-SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/sys")
+# Not /opt: an interpreter kept there is added by its own prefix. Not the machine's /proc: see own_proc().
+SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/sys")
+NAMESPACES = ("unshare", "--user", "--map-root-user", "--net", "--ipc", "--pid", "--fork", "--kill-child")
+OWN_PROC = ("--mount", "--mount-proc")
 HERE = Path(__file__).resolve().parent
 LANDLOCK = HERE.parent / "kernel" / "landlock.py"
 
@@ -131,15 +137,29 @@ def environment(stage, directory, extra=()):
     }
 
 
+def as_user():
+    """What starts the sandbox's command as its user."""
+    other_user = [f"--reuid={NOBODY}", f"--regid={NOBODY}", "--clear-groups"]
+    # The run's death is the agent's: unshare takes the signal, and --kill-child ends the namespace with it. setpriv sets
+    # it after the change of user, which would clear it.
+    return ["setpriv", "--pdeathsig", "KILL", *(other_user if os.getuid() == 0 else [])]
+
+
+@functools.cache
+def own_proc():
+    """Whether this machine lets a sandbox mount a /proc of its own. A container that masks parts of its /proc does not,
+    nor does a security profile that forbids mounting."""
+    tried = [*as_user(), *NAMESPACES, *OWN_PROC, "--", "true"]
+    return subprocess.run(tried, capture_output=True, timeout=60).returncode == 0
+
+
 def argv(stage, directory, socket_path, command):
     """The command line that runs ``command`` confined to ``directory`` and the stage's inputs."""
     readable = [*SYSTEM, str(stage.tools), str(stage.inputs)]
     readable += [p for p in (sys.prefix, sys.base_prefix) if not p.startswith(SYSTEM)]
-    other_user = [f"--reuid={NOBODY}", f"--regid={NOBODY}", "--clear-groups"]
-    # The run's death is the agent's: unshare takes the signal, and --kill-child ends the namespace with it. setpriv sets
-    # it after the change of user, which would clear it.
-    user = ["setpriv", "--pdeathsig", "KILL", *(other_user if os.getuid() == 0 else [])]
-    namespaces = ["unshare", "--user", "--map-root-user", "--net", "--ipc", "--pid", "--fork", "--kill-child"]
+    mounted = own_proc()
+    readable += ["/proc"] if mounted else []
+    namespaces = [*NAMESPACES, *(OWN_PROC if mounted else ())]
     # -I: nothing the agent wrote is on the launcher's path while it is not confined yet.
     launcher = [
         sys.executable,
@@ -150,7 +170,7 @@ def argv(stage, directory, socket_path, command):
         PORT,
     ]
     confined = [":".join(readable), directory, *command]
-    return [str(a) for a in (*user, *namespaces, "--", *launcher, *confined)]
+    return [str(a) for a in (*as_user(), *namespaces, "--", *launcher, *confined)]
 
 
 def run(stage, directory, socket_path, command, env, stdin_text, stdout_path, seconds):
