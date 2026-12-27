@@ -10,21 +10,26 @@ has to be the same, fixes it.
 The entry may be of another AKLR commit than this run's, so nothing of an edited kernel may be taken for the new one.
 AKLR's HIP extensions are named by their sources. FlyDSL's and Triton's own caches are keyed by the compilers, and
 FlyDSL's key leaves out a helper that is reached through its module by a function reading no module name: these two are
-restored only where every kernel the entry was built from is in the tree as it was. For FlyDSL code of AKLR that is no
-kernel, whose module names say nothing of its sources, the directories of its function names are left out.
+restored only where the entry holds the kernels they were built from, each in the tree as it was and taking nothing of
+AKLR's from beyond its own sources, which a comparison of sources would not see change. For FlyDSL code of AKLR that is no kernel,
+whose module names say nothing of its sources, the directories of its function names are left out.
 
-Nothing here fails a sampling: what cannot be restored is built anew, and what cannot be saved is said.
+Nothing here fails a sampling: what cannot be restored is built anew, and what cannot be saved is said. A restore
+that fails while it puts an entry's files in place takes them back, and says which of them it could not.
 """
 
 import ast
+import functools
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -40,6 +45,11 @@ MODULES = "aiter-jit"  # AITER's: the *.so files straight in the directory it bu
 # what a manifest and the run it is offered to both have to say
 REQUIRED = ("image", "aiter_commit", "torch", "python", "hipcc", "flydsl", "triton")
 ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError, tarfile.TarError)
+# what loads a module by a name or a path that is a value; the first two can be judged where the name is written out
+LOADERS = ("__import__", "import_module", "spec_from_file_location", "module_from_spec", "SourceFileLoader")
+LOADERS += ("run_module", "run_path", "resolve_name")
+# a file that runs code and also uses one of these may run what it read from anywhere
+READERS = ("open", "read_text", "read_bytes", "getline", "getlines", "get_data")
 
 
 def labeller(tree):
@@ -131,43 +141,166 @@ def carried(name):
     return any(path.is_relative_to(category) for category in (*CARRIED, MODULES))
 
 
-def merge(source, target):
+def make_directory(directory, done):
+    """``directory`` and what is missing above it, each one made noted in ``done`` for ``take_back``."""
+    for path in reversed([path for path in (directory, *directory.parents) if not path.exists()]):
+        path.mkdir()
+        done.append((path, path.rmdir))
+
+
+def merge(source, target, done):
     """Move ``source`` to ``target``, a whole directory at once where the target has none, so that none is left half
     there; what ``target`` already holds stays as it is."""
     if not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
+        make_directory(target.parent, done)
         source.rename(target)
+        done.append((target, functools.partial(target.rename, source)))
     elif source.is_dir() and target.is_dir():
         for child in sorted(source.iterdir()):
-            merge(child, target / child.name)
+            merge(child, target / child.name, done)
+
+
+def put_file(source, target, done):
+    """Copy ``source`` to ``target`` under another name first: ``target`` is the whole file or is not there."""
+    part = target.with_name(f".{target.name}.part")
+    try:
+        shutil.copyfile(source, part)
+        if digest(part) != digest(source):
+            raise OSError(f"the copy of {target.name} does not read back")
+        part.replace(target)
+        done.append((target, target.unlink))
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def fill(directory, packaged, done):
+    """AITER's build directory as AITER fills it, which it will not do once it is there: so all of it or nothing."""
+    make_directory(directory.parent, done)
+    part = directory.with_name(f".{directory.name}.part")
+    try:
+        shutil.copytree(packaged, part)
+        part.rename(directory)
+        done.append((directory, functools.partial(shutil.rmtree, directory)))
+    finally:
+        shutil.rmtree(part, ignore_errors=True)
+
+
+def take_back(done):
+    """Undo what ``done`` notes, the newest first; the paths that could not be undone."""
+    left = []
+    for path, undo in reversed(done):
+        try:
+            undo()
+        except OSError:
+            left.append(str(path))
+    return left
 
 
 def kernel_sources(tree):
-    """``{language: the sources of each kernel of the tree}``, the sources as ``{(path, text)}``."""
-    found = {"flydsl": set(), "triton": set()}
-    for file in Path(tree, "aklr").rglob("*.json"):
+    """``{language: {the sources of a kernel of the tree: its schema}}``, the sources as ``{(path, text)}``."""
+    found = {"flydsl": {}, "triton": {}}
+    for file in sorted(Path(tree, "aklr").rglob("*.json")):
         try:
             kernel = json.loads(file.read_text())["kernel"]
             of_language = found[kernel["language"]]
-            of_language.add(frozenset((source["path"], source["content"]) for source in kernel["sources"]))
+            sources = frozenset((source["path"], source["content"]) for source in kernel["sources"])
+            of_language.setdefault(sources, str(file.relative_to(tree)))
         except ERRORS:
             continue  # no schema with a kernel of these languages
     return found
 
 
-def changed_kernels(tree, stage):
-    """The kernel packages of ``stage`` whose files are not the sources of a kernel of the tree."""
-    packages = {name: sorted(Path(stage, "aklr-kernels", name).glob("*")) for name in ("flydsl", "triton")}
-    if not any(packages.values()):
-        return []
-    of_tree, changed = kernel_sources(tree), []
-    for language, found in packages.items():
-        for package in found:
+def own_names(tree):
+    """The names AKLR's own modules are imported under: whatever stands at the top of the tree with Python in it."""
+    top = [path for path in Path(tree).iterdir() if not path.name.startswith(".")]
+    packages = {path.name for path in top if path.is_dir() and any(path.rglob("*.py"))}
+    return {"aklr"} | packages | {path.stem for path in top if path.suffix == ".py"}
+
+
+def reaches_beyond(sources, own):
+    """What a kernel's ``sources``, ``{path: text}``, take from AKLR beyond themselves, or load in a way that cannot be
+    told from the text; empty where there is none.
+
+    ``exec`` and ``eval`` are not taken for ways of loading, on this premise: what they run is the source of a module that
+    an import in these files names, so that it is judged as that import is (one of the kernel's own sources, compared with
+    the tree; AITER's, fixed by its commit; another package's, fixed by the image), or is written in the file and read for
+    its imports here. Code a file reads from elsewhere and runs cannot be told, and counts as reaching beyond."""
+    found = []
+
+    def named(module):
+        if module.split(".")[0] in own:
+            found.append(module)
+
+    # whatever is looked for is spelled with one of these words or climbs with two dots: a file with neither is not parsed,
+    # which is most of them, and parsing them all would hold the cards for half a minute
+    words_of_interest = "|".join(map(re.escape, sorted({*own, *LOADERS, "exec", "eval", "modules"})))
+    may_reach = re.compile(rf"\b(?:{words_of_interest})\b|\bfrom\s*\.\s*\.")
+    for path, text in sources.items():
+        if not path.endswith(".py") or not may_reach.search(text):
+            continue
+        nodes = list(ast.walk(ast.parse(text)))
+        words = {getattr(node, "id", getattr(node, "attr", None)) for node in nodes}
+        if {node.id for node in nodes if isinstance(node, ast.Name)} & {"exec", "eval"}:
+            if words & set(READERS):
+                found.append(f"{path} runs code and reads files")
+            for node in list(nodes):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and "import" in node.value:
+                    try:
+                        nodes += ast.walk(ast.parse(textwrap.dedent(node.value)))
+                    except (SyntaxError, ValueError):
+                        continue  # words, not code
+        judged = set()
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    named(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                # a relative import is looked up in the package's own directory, which holds the sources and no more;
+                # only one that climbs above the package is another matter
+                if not node.level:
+                    named(node.module)
+                elif node.level > len(PurePosixPath(path).parts):
+                    found.append("." * node.level + (node.module or ""))
+            elif isinstance(node, ast.Call):
+                loader = getattr(node.func, "id", getattr(node.func, "attr", None))
+                first = node.args[0] if node.args else None
+                if loader in LOADERS[:2] and isinstance(first, ast.Constant) and str(first.value)[:1] != ".":
+                    judged.add(id(node.func))
+                    named(str(first.value))
+        for node in nodes:
+            word = getattr(node, "id", getattr(node, "attr", None))
+            loads = word in LOADERS and id(node) not in judged
+            table = word == "modules" and getattr(getattr(node, "value", None), "id", None) == "sys"
+            if isinstance(node, (ast.Name, ast.Attribute)) and (loads or table):
+                found.append(f"{path} loads through {word}")
+    return list(dict.fromkeys(found))
+
+
+def why_no_compiler_cache(tree, stage):
+    """Why the compilers' caches in ``stage`` may hold something built from other code than the tree's, or None."""
+    packages = []  # (name, language, {path: text})
+    for language in ("flydsl", "triton"):
+        for package in sorted(Path(stage, "aklr-kernels", language).glob("*")):
             files = (file for file in package.rglob("*") if file.is_file())
-            mine = frozenset((str(file.relative_to(package)), file.read_text()) for file in files)
-            if mine not in of_tree[language]:
-                changed.append(package.name)
-    return changed
+            sources = {str(file.relative_to(package)): file.read_text() for file in files}
+            packages.append((package.name, language, sources))
+    if not packages:
+        if not any(Path(stage, name).is_dir() for name in COMPILERS):
+            return None
+        return "no kernel package of the entry says which kernels the compilers' caches were built from"
+    of_tree = kernel_sources(tree)
+    changed = [
+        name for name, language, files in packages if frozenset(files.items()) not in of_tree[language]
+    ]
+    if changed:
+        return f"{len(changed)} kernels the entry was built from are not in the tree as they were"
+    own, beyond = own_names(tree), []
+    for _, language, files in packages:
+        if reached := reaches_beyond(files, own):
+            beyond.append(f"{of_tree[language][frozenset(files.items())]} ({', '.join(reached[:3])})")
+    if beyond:
+        return f"{len(beyond)} kernels reach beyond their sources: {'; '.join(beyond[:5])}"
+    return None
 
 
 def jit_names(tree):
@@ -239,7 +372,14 @@ class Warm:
                     self.take(directory, manifest)
                 except ERRORS as error:
                     self.record["rejected"][directory.name] = [f"{type(error).__name__}: {error}"]
-                    continue
+                    if "left_behind" not in self.record:
+                        continue
+                    self.record["why"] = (
+                        "a restore failed half way, and what is in left_behind could not be taken back"
+                    )
+                    # not what the servers built
+                    self.before, self.restored_modules = held(self.cache), modules(self.jit) - self.shipped
+                    return self.record
                 self.record["used"] = directory.name
                 return self.record
             self.record["why"] = "the store has no entry this run may use"
@@ -252,7 +392,10 @@ class Warm:
     def take(self, directory, manifest):
         """Put one entry's files in place, all of them or none."""
         archive, said = directory / "cache.tar", manifest["archive"]
-        with tempfile.TemporaryDirectory(prefix="warm-", dir=self.cache) as scratch:
+        # what is in place stays said even where the scratch cannot be removed
+        with tempfile.TemporaryDirectory(
+            prefix="warm-", dir=self.cache, ignore_cleanup_errors=True
+        ) as scratch:
             scratch = Path(scratch)
             size = archive.stat().st_size
             if shutil.disk_usage(scratch).free < 3 * size:
@@ -278,10 +421,9 @@ class Warm:
             if alike:
                 why = "functions of these names are compiled outside the kernels"
                 left_out["flydsl-runtime, in part"] = f"{len(alike)} directories: {why}"
-            if changed := changed_kernels(self.tree, stage):
+            if why := why_no_compiler_cache(self.tree, stage):
                 for category in (*COMPILERS, "aklr-kernels/flydsl", "aklr-kernels/triton"):
                     shutil.rmtree(stage / category, ignore_errors=True)
-                why = f"{len(changed)} kernels the entry was built from are not in the tree as they were"
                 left_out["flydsl-runtime, triton"] = why
             found = held(stage)
             built = modules(stage / MODULES)
@@ -290,18 +432,14 @@ class Warm:
                 if wrong:
                     raise ValueError(f"AITER's modules: {'; '.join(wrong)}")
             if not built and not any(found.values()):
-                raise ValueError("the archive holds nothing to restore")
-            for category in CARRIED:
-                if (stage / category).is_dir():
-                    merge(stage / category, self.cache / category)
-            if built - self.shipped:
-                if not self.jit.exists() and self.packaged.is_dir():
-                    shutil.copytree(
-                        self.packaged, self.jit
-                    )  # as AITER fills it, which it will not do once it is there
-                self.jit.mkdir(parents=True, exist_ok=True)
-                for name in built - self.shipped:
-                    shutil.copyfile(stage / MODULES / name, self.jit / name)
+                raise ValueError("; ".join(["the archive holds nothing to restore", *left_out.values()]))
+            done = []  # inside the scratch: what is taken back returns to it
+            try:
+                self.put(stage, sorted(built - self.shipped), done)
+            except BaseException:
+                if left := take_back(done):
+                    self.record["left_behind"] = left
+                raise
         self.before = found
         self.record["left_out"] = left_out
         stated = (manifest.get("rocm"), self.identity.get("rocm"))
@@ -310,6 +448,17 @@ class Warm:
         self.record["restored"] = {name: len(ids) for name, ids in found.items()} | {
             MODULES: len(self.restored_modules)
         }
+
+    def put(self, stage, new_modules, done):
+        for category in CARRIED:
+            if (stage / category).is_dir():
+                merge(stage / category, self.cache / category, done)
+        if new_modules:
+            if not self.jit.exists() and self.packaged.is_dir():
+                fill(self.jit, self.packaged, done)
+            make_directory(self.jit, done)
+            for name in new_modules:
+                put_file(stage / MODULES / name, self.jit / name, done)
 
     def count(self):
         """What the servers built, and what of the restored entry they hit: asked for, or for FlyDSL's runtime cache,

@@ -90,12 +90,12 @@ def tree(tmp_path):
     return tree
 
 
-def builds(cache):
+def builds(cache, kernels=KERNELS):
     """What the servers of one run leave in the cache directory, and what a later run must not get."""
     write(cache / HIP / "aklr_hip_0123.so", "a library")
     write(cache / HIP / "built")
     write(cache / f"{HIP}.lock")
-    for language, sources in KERNELS.items():
+    for language, sources in kernels.items():
         for path, content in sources.items():
             write(cache / f"aklr-kernels/{language}/_aklr_{language}_0123456789abcdef/{path}", content)
         write(cache / f"aklr-kernels/{language}/_aklr_{language}_0123456789abcdef/__pycache__/x.pyc")
@@ -119,11 +119,11 @@ def a_run(tmp_path, tree, name, identity=IDENTITY, packaged=()):
     return Run(warm, cache, jit)
 
 
-def saved(tmp_path, tree, identity=IDENTITY, modules=(), name="first"):
+def saved(tmp_path, tree, identity=IDENTITY, modules=(), name="first", kernels=KERNELS):
     """A first run that found nothing, built, and saved. Returns its record."""
     run = a_run(tmp_path, tree, name, identity)
     assert run.warm.restore()["used"] is None
-    builds(run.cache)
+    builds(run.cache, kernels)
     for module in modules:
         write(run.jit / module, module)
     record = run.warm.save(with_modules=True, made_by={"aklr_commit": "d" * 40})
@@ -381,3 +381,183 @@ def test_aiters_build_directory_is_the_one_it_would_use(tmp_path):
     said = warm_cache.modules_directories({"AITER_JIT_DIR": "/somewhere"}, package)
     assert said == (Path("/somewhere"), tmp_path / "aiter/jit")
     assert warm_cache.modules_directories({}, package) == (tmp_path / "aiter/jit", tmp_path / "aiter/jit")
+
+
+def rename_that_breaks(monkeypatch, broken):
+    """Path.rename raising where ``broken(source, target)``."""
+    rename = Path.rename
+
+    def breaking(source, target):
+        if broken(source, Path(target)):
+            raise OSError("broken on purpose")
+        return rename(source, target)
+
+    monkeypatch.setattr(Path, "rename", breaking)
+
+
+def nothing_in_place(run, record):
+    assert record["used"] is None and record["restored"] == {} and "left_behind" not in record
+    assert "broken on purpose" in "; ".join(*record["rejected"].values())
+    assert list(run.cache.iterdir()) == []  # not even an empty directory, or the scratch
+    assert not any(run.warm.count()["built"].values())
+
+
+def test_a_restore_that_fails_while_placing_takes_back_what_it_had_put_there(tmp_path, tree, monkeypatch):
+    saved(tmp_path, tree, modules=["module_new.so"])
+    run = a_run(tmp_path, tree, "second", packaged=["module_aiter_core.so"])
+    placed = []
+
+    def at_the_last(source, target):
+        if target != run.cache / "triton":  # the last of what is carried
+            return False
+        placed.extend(files(run.cache / "aklr-kernels") + files(run.cache / "flydsl-runtime"))
+        return True
+
+    rename_that_breaks(monkeypatch, at_the_last)
+    nothing_in_place(run, run.warm.restore())
+    assert placed and not run.jit.exists()
+
+
+def test_what_cannot_be_taken_back_is_said_and_is_not_counted_as_built(tmp_path, tree, monkeypatch):
+    saved(tmp_path, tree)
+    shutil.copytree(entry(tmp_path), tmp_path / "store/another")  # not to be tried on top of what is left
+    run = a_run(tmp_path, tree, "second")
+    stuck = run.cache / "flydsl-runtime"
+    rename_that_breaks(monkeypatch, lambda source, target: target == run.cache / "triton" or source == stuck)
+    record = run.warm.restore()
+    assert record["used"] is None and len(record["rejected"]) == 1
+    assert record["left_behind"] == [str(stuck)] and "left_behind" in record["why"]
+    assert {name.split("/")[0] for name in files(run.cache)} == {"flydsl-runtime"}
+    assert run.warm.count()["built"]["flydsl-runtime"] == 0
+
+
+@pytest.mark.parametrize("filled", (False, True), ids=("no build directory", "one AITER had filled"))
+@pytest.mark.parametrize("how", ("raises", "comes out short"))
+def test_a_module_copy_that_breaks_leaves_no_file_under_the_modules_name(
+    tmp_path, tree, monkeypatch, how, filled
+):
+    saved(tmp_path, tree, modules=["module_new.so", "module_two.so"])
+    run = a_run(tmp_path, tree, "second", packaged=["module_aiter_core.so"])
+    if filled:
+        write(run.jit / "module_aiter_core.so", "shipped")
+    copyfile, there = shutil.copyfile, []
+
+    def breaking(source, target, **kwargs):
+        # the second of the entry's modules, once the first is in place
+        if Path(source).name != "module_two.so" or Path(target).parent != run.jit:
+            return copyfile(source, target, **kwargs)
+        there.extend(files(run.jit))
+        Path(target).write_bytes(Path(source).read_bytes()[:3])
+        if how == "raises":
+            raise OSError("broken on purpose")
+        return target
+
+    monkeypatch.setattr(shutil, "copyfile", breaking)
+    record = run.warm.restore()
+    assert record["used"] is None and record["restored"] == {} and "left_behind" not in record
+    said = "broken on purpose" if how == "raises" else "does not read back"
+    assert said in "; ".join(*record["rejected"].values())
+    assert "module_new.so" in there and list(run.cache.iterdir()) == []
+    if filled:
+        assert files(run.jit) == ["module_aiter_core.so"]
+    else:
+        assert not run.jit.parent.exists()  # nor what was made to hold it
+
+
+def test_a_build_directory_that_could_not_be_filled_is_not_left_half_filled(tmp_path, tree, monkeypatch):
+    saved(tmp_path, tree, modules=["module_new.so"])
+    run = a_run(tmp_path, tree, "second", packaged=["module_aiter_core.so", "module_more.so"])
+
+    def breaking(source, target, **kwargs):
+        write(Path(target) / "module_aiter_core.so", "shipped")
+        raise OSError("broken on purpose")
+
+    monkeypatch.setattr(shutil, "copytree", breaking)
+    nothing_in_place(run, run.warm.restore())
+    assert not run.jit.parent.exists()
+
+
+# what a kernel's source may hold that takes something of AKLR's from beyond the sources, and what is said of it
+BEYOND = {
+    "an import": ("from aklr.core.jit import compile_kernel\n", "aklr.core.jit"),
+    "an import in a function": ("def later():\n    import aklr.core\n", "aklr.core"),
+    "another package of the tree": ("import benchmarks.utils\n", "benchmarks.utils"),
+    "a level above the package": ("from ..common import shared\n", "..common"),
+    "a name written out": ('shared = __import__("aklr.core")\n', "aklr.core"),
+    "a name that is a value": ("shared = importlib.import_module(NAME)\n", "loads through import_module"),
+    "a loader handed on": ("load = importlib.import_module\n", "loads through import_module"),
+    "a file by its path": (
+        "spec = importlib.util.spec_from_file_location('m', PATH)\n",
+        "loads through spec_from_file_location",
+    ),
+    "the module table": ("shared = sys.modules[NAME]\n", "loads through modules"),
+    "code written in the file": ('CODE = "from aklr.core import jit"\nexec(CODE)\n', "aklr.core"),
+    "code read from a file": ("exec(open(PATH).read())\n", "runs code and reads files"),
+    "a line read and run": ("exec(linecache.getline(PATH, 1))\n", "runs code and reads files"),
+    "the source of a module of AKLR's": (
+        "from aklr.core import jit\nexec(inspect.getsource(jit))\n",
+        "aklr.core",
+    ),
+}
+
+
+def built_with(tmp_path, tree, added):
+    """A run that restores what one of the same tree had saved, its FlyDSL kernel ending in ``added``."""
+    flydsl = KERNELS["flydsl"] | {"kernel.py": KERNELS["flydsl"]["kernel.py"] + added}
+    schema(tree, "flydsl", flydsl)
+    saved(tmp_path, tree, kernels=KERNELS | {"flydsl": flydsl})
+    run = a_run(tmp_path, tree, "second")
+    return run, run.warm.restore()
+
+
+@pytest.mark.parametrize("form", BEYOND)
+def test_a_kernel_reaching_beyond_its_sources_leaves_the_compilers_caches_out(tmp_path, tree, form):
+    added, said = BEYOND[form]
+    run, record = built_with(tmp_path, tree, added)
+    why = record["left_out"]["flydsl-runtime, triton"]
+    assert why.startswith("1 kernels reach beyond their sources: aklr/kernels/flydsl.json (") and said in why
+    found = files(run.cache)
+    assert f"{HIP}/built" in found  # HIP extensions are named by all they are built from
+    compilers = ("flydsl-runtime/", "triton/", "aklr-kernels/flydsl/", "aklr-kernels/triton/")
+    assert not [name for name in found if name.startswith(compilers)]
+
+
+@pytest.mark.parametrize("extension", (True, False), ids=("beside an extension", "with nothing else"))
+def test_compilers_caches_that_no_kernel_package_accounts_for_are_left_out(tmp_path, tree, extension):
+    first = a_run(tmp_path, tree, "first")
+    first.warm.restore()
+    builds(first.cache, kernels={})
+    if not extension:
+        shutil.rmtree(first.cache / "aklr-kernels/hip")
+    assert first.warm.save(with_modules=True, made_by={})["saved"]
+    run = a_run(tmp_path, tree, "second")
+    record = run.warm.restore()
+    if extension:
+        why = record["left_out"]["flydsl-runtime, triton"]
+    else:
+        assert record["used"] is None
+        why = "; ".join(*record["rejected"].values())
+    assert "no kernel package of the entry says which kernels" in why
+    assert files(run.cache) == ([f"{HIP}/aklr_hip_0123.so", f"{HIP}/built"] if extension else [])
+
+
+def test_an_entry_of_extensions_alone_has_no_compilers_cache_to_speak_of(tmp_path, tree):
+    first = a_run(tmp_path, tree, "first")
+    first.warm.restore()
+    write(first.cache / HIP / "built")
+    assert first.warm.save(with_modules=True, made_by={})["saved"]
+    record = a_run(tmp_path, tree, "second").warm.restore()
+    assert record["used"] and record["left_out"] == {}
+
+
+def test_what_cannot_reach_aklr_keeps_the_compilers_caches(tmp_path, tree):
+    added = (
+        '"""Words about aklr.core, and how to import it."""\n'
+        "import torch\nimport flydsl.compiler as flyc\nfrom aiter.ops import flydsl\n"
+        "from . import helper\nfrom .helper import WIDTH\n"
+        "def later():\n    from .not_in_this_specialization import other\n"
+        "shared = importlib.import_module('aiter.ops')\n"
+        "exec(compile(inspect.getsource(helper), 'helper', 'exec'))\nmodel.eval()\n"
+    )
+    run, record = built_with(tmp_path, tree, added)
+    assert record["used"] and record["left_out"] == {} and record["restored"]["flydsl-runtime"] == 2
