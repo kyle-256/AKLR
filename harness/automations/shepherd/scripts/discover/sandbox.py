@@ -48,6 +48,7 @@ SYSTEM = (
     *("/usr", "/bin", "/sbin", "/lib", "/lib64"),
     "/etc/ld.so.cache",  # where the loader finds libraries
     *("/etc/passwd", "/etc/group", "/etc/nsswitch.conf"),  # who the user is
+    "/etc/hosts",  # what localhost resolves to
     "/etc/localtime",
     "/etc/gitconfig",  # which checkouts git takes to be safe
     *(

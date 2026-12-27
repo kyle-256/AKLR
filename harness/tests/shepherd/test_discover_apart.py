@@ -147,6 +147,17 @@ def test_of_the_machines_settings_it_reads_what_it_needs_and_nothing_else(places
     assert {said[path] for path in needed} == {"read"} and said["user"], said
 
 
+def test_it_resolves_localhost_and_reads_no_secret_of_the_machines(places):
+    kept = [p for p in ("/etc", "/etc/shadow", "/etc/ssh") if os.path.exists(p)]
+    resolves = 'import socket\nprint("localhost", socket.gethostbyname("localhost"))\n'
+    command = [sys.executable, "-B", "-c", ASKS + resolves, *kept]
+    done = sandbox.apart(lambda made: command, [], places.out, 60)
+    assert done.returncode == 0, done.stderr
+    said = dict(line.split(" ", 1) for line in done.stdout.splitlines())
+    assert said["localhost"] == "127.0.0.1", said
+    assert {said[path] for path in kept} == {"PermissionError"}, said
+
+
 def test_its_exit_code_comes_back_with_what_it_had_made(places):
     done, said = probe(places, {"exit": 3})
     assert done.returncode == 3 and said["read"] == {}
