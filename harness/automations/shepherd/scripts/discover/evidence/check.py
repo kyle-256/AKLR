@@ -958,34 +958,9 @@ def check_frames(report, package, frames, root):
         )
 
 
-def kernel_hashes(tree):
-    """{the hash AKLR names a kernel package by: a schema that holds the kernel}, of committed and measured schemas."""
-    out = {}
-    for base in (tree / "aklr", tree / "measured" / "schemas" / "aklr"):
-        for path in base.rglob("*.json"):
-            if "impls" not in path.parts:
-                continue
-            try:
-                kernel = json.loads(path.read_text()).get("kernel") or {}
-                sources = [
-                    [s["path"], s["content"] if "content" in s else (path.parent / s["path"]).read_text()]
-                    for s in kernel["sources"]
-                ]
-                text = json.dumps(
-                    {"entry_point": kernel["entry_point"], "sources": sources},
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                )
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-            out[hashlib.sha256(text.encode()).hexdigest()[:16]] = str(path.relative_to(tree))
-    return out
-
-
 def check_kernel_contents(report, facts, tree):
     ran = set().union(*[f.hashes for f in facts] or [set()])
-    have = kernel_hashes(tree) if ran else {}
+    have = capture.kernel_hashes(tree) if ran else {}
     report.facts["aklr_kernel_packages"] = {"ran": len(ran), "in_tree": len(ran & set(have))}
     if missing := sorted(ran - set(have)):
         report.add(
@@ -1023,7 +998,7 @@ def check_dispatched(report, phase_traces, tree, roots):
             )
             return
         walker = ev.routes.Tree(root, set(contracts) | set(declared))
-        lost = []
+        lost, borrowed = [], []
         total = 0
         for name in names:
             found = ev.dispatched_source(
@@ -1031,9 +1006,11 @@ def check_dispatched(report, phase_traces, tree, roots):
             )
             if found:
                 total += 1
+                borrowed += [{"kernel": plain.get(name, name)[:160]} | row for row in found["borrowed_by"]]
                 if not found["written_by_count"] and not found["library_kernel"]:
                     lost.append(plain.get(name, name)[:60])
     report.facts["dispatched_kernels"] = {"seen": total, "without_source": len(lost)}
+    report.facts["borrowed_kernels"] = borrowed
     if lost:
         report.add(
             "tree",
