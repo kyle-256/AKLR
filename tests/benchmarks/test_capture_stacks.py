@@ -269,6 +269,32 @@ def test_a_trace_whose_launches_and_frames_disagree_is_not_written(
     assert not (tmp_path / "trace.json").exists()
 
 
+@pytest.mark.parametrize(
+    "closer, taken",
+    [
+        ("<built-in method __exit__ of torch._C._profiler.RecordFunctionFast object at 0x1>", True),
+        ("<built-in method __exit__ of _thread.lock object at 0x1>", False),
+    ],
+)
+def test_the_operator_of_a_range_that_a_later_call_closes_is_not_held_against_the_frames(
+    stacks, tmp_path, closer, taken
+):
+    # torch.compile's ranges: each operator event begins before the call of __exit__ inside which it ends
+    recording, plain = recorded(stacks, tmp_path, launches=[(13, 7)], operators=[(12, 6), (22, 4)])
+    closing = [
+        entry
+        for began, ended in ((16_000, 20_000), (24_000, 28_000))
+        for entry in (BASE + began, closer, None, BASE + ended, None, -2)  # -2: the end of a C function
+    ]
+    recording.log[3:3] = closing
+    if not taken:
+        with pytest.raises(stacks.StacksError, match="cross a frame at best"):
+            stacks.write(recording, plain, tmp_path / "trace.json")
+        return
+    said = stacks.write(recording, plain, tmp_path / "trace.json")
+    assert (said["calls_checked"], said["calls_crossing"], said["launches_crossing"]) == (1, 0, 0)
+
+
 def test_the_launches_settle_what_the_marks_leave_open(stacks, tmp_path):
     # the launch ends 3 ns after the frame as the marks place it, which they cannot tell from inside it
     # the operator keeps the frame from having run wholly before the launch

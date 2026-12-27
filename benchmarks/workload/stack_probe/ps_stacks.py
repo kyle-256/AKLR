@@ -44,6 +44,9 @@ CROSSING_SHARE = 1000
 CALLS = 6000  # the calls held against the frames: every launch and an even share of the rest, for the time it takes
 PARTS = 8  # the stretches of a recording fitted apart, to find a drift of the clocks that the marks got wrong
 LAUNCHER = "<built-in function launch>"  # a built-in call that makes one launch: a second witness of the move
+# torch.compile marks its regions with torch._C._profiler.RecordFunctionFast. The operator event of such a range begins in
+# one call and ends in a later call of __exit__, so it crosses frames however right the clocks are (_calls).
+_CLOSES_A_RANGE = "__exit__ of torch._C._profiler."
 # The frames that start a recording: torch's profiler and the probes around it. They are the ones a recording finds
 # running that it writes as ending when they return (Stacks.frames).
 _OF_THE_PROFILER = ("ps_stacks.py", "ps_graph_stacks.py", "ps_prefill_capture.py", "sitecustomize.py")
@@ -517,10 +520,21 @@ def fit_moves(
     return move, move + across, high - low, counts[move + reach]
 
 
-def _calls(events: list[dict], thread: tuple, window: tuple[int, int]) -> tuple[list, list]:
+def _calls(
+    events: list[dict], thread: tuple, window: tuple[int, int], closing: list[tuple], reach: int
+) -> tuple[list, list]:
     """(the spans of the thread's calls that no frame may cross, those of its launches), both as they began: the
-    launches and an even share of the operators and runtime calls made while the recording ran."""
+    launches and an even share of the operators and runtime calls made while the recording ran.
+
+    ``closing``: the spans of the calls that end a range (_CLOSES_A_RANGE), as they began, known to ``reach`` ns. The
+    operator that ends inside one is that range's, not a call, and is left out."""
     launches = sorted(_span(e) for e in _launches(events) if (e["pid"], e["tid"]) == thread)
+    opened = [began for began, _ in closing]
+
+    def of_a_range(began: int, ended: int) -> bool:
+        at = bisect.bisect_left(opened, ended + reach) - 1
+        return at >= 0 and closing[at][0] > began - reach and closing[at][1] + reach > ended
+
     others = sorted(
         span
         for event in events
@@ -529,6 +543,7 @@ def _calls(events: list[dict], thread: tuple, window: tuple[int, int]) -> tuple[
         and (event.get("pid"), event.get("tid")) == thread
         for span in [_span(event)]
         if window[0] <= span[0] and span[1] <= window[1]
+        if not (event["cat"] == "cpu_op" and of_a_range(*span))
     )
     share = others[:: max(1, len(others) // CALLS)]
     return sorted(set(share).union(launches)), launches
@@ -610,8 +625,10 @@ def write(stacks: Stacks, plain: Path, out: Path) -> dict:
     frames = stacks.frames()
     for frame in frames:
         frame[0], frame[1] = profilers(frame[0]), profilers(frame[1])
-    calls, launches = _calls(events, thread, (profilers(stacks.began), profilers(stacks.ended)))
     own = [(frame[0], frame[1]) for frame in frames if frame[5]]
+    closing = sorted((frame[0], frame[1]) for frame in frames if frame[5] and _CLOSES_A_RANGE in frame[2])
+    window = profilers(stacks.began), profilers(stacks.ended)
+    calls, launches = _calls(events, thread, window, closing, error)
     launchers = [(frame[0], frame[1]) for frame in frames if frame[5] and frame[2] == LAUNCHER]
     first_move, last_move, plateau, crossing = fit_moves(own, calls, launches, launchers, error)
     start, length = (calls[0][0], calls[-1][0] - calls[0][0]) if calls else (0, 0)
