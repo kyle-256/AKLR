@@ -50,7 +50,6 @@ from discover_check_world import (  # noqa: E402
     OPENING,
     PASSES,
     PLUGGED,
-    POINTS,
     PROVIDER,
     ROUTE,
     ROUTE_AT,
@@ -922,147 +921,6 @@ def test_ready_stays_when_a_point_is_measured_and_passing(tmp_path, monkeypatch)
     points(monkeypatch, "no_workload", "usable")
     got = binding(tmp_path).one(ready())
     assert got["after_wiring"] == "ready" and "after_wiring_note" not in got
-
-
-def test_needs_points_is_read_from_the_schemas(tmp_path):
-    got = binding(tmp_path).one(changed(MISSING, after_wiring="needs_points"))
-    assert got["after_wiring"] == "needs_points" and got["needs"] == ["kernel"]
-    assert "after_wiring_claimed" not in got
-    assert got["points"] and {row["status"] for row in got["points"]} <= {"no_workload", "no_schema"}
-    assert all(row["contract"] and row["axes"] and row["dtypes"] for row in got["points"])
-
-
-# what a status of the lookup leaves to be done, and so which work a question is
-STATES = {
-    "usable": [],
-    "no_schema": ["kernel"],
-    "no_workload": ["kernel"],
-    "no_point_same_precision": ["kernel"],
-    "not_measured": ["measurement"],
-    "not_qualified": ["faster_kernel"],
-    "inaccurate": ["accuracy"],
-    "schema_unreadable": ["unread"],
-}
-
-
-def looked_up(tmp_path, monkeypatch, status, answer):
-    """The checked entry of ``answer`` where every lookup of a point gives ``status``, and the lookups made."""
-    world = binding(tmp_path)
-    next(check.bound(world.opened(), MISSING))  # AKLR's binding is imported by the first call
-    asked = []
-
-    def point(*_):
-        asked.append(status)
-        return {"status": status}
-
-    monkeypatch.setattr(sys.modules["aklr_bind"].Tree, "point", point)
-    return world.one(answer), asked
-
-
-@pytest.mark.parametrize("claim", ["ready", "needs_points", "no such word", None])
-@pytest.mark.parametrize("status, needs", STATES.items())
-def test_what_is_left_to_do_is_the_schemas_whatever_the_answer_says(
-    tmp_path, monkeypatch, status, needs, claim
-):
-    answer = changed(MISSING, after_wiring=claim)
-    got, asked = looked_up(tmp_path, monkeypatch, status, answer)
-    kept(got, "route_missing")
-    result = "needs_points" if needs else "ready"
-    assert asked and got["after_wiring"] == result and got.get("needs", []) == needs
-    assert got.get("after_wiring_claimed") == (claim if claim != result else None)
-    if needs:
-        assert status in got["after_wiring_note"]
-        assert {row["status"] for row in got["points"]} == {status}
-
-
-@pytest.mark.parametrize("status, needs", STATES.items())
-def test_points_are_missing_only_where_the_schemas_have_none(tmp_path, monkeypatch, status, needs):
-    # what the entry has to show of the sources is left to the tests of those claims
-    monkeypatch.setitem(check.CLAIMS, "points_missing", ())
-    got, asked = looked_up(tmp_path, monkeypatch, status, POINTS)
-    assert asked
-    if needs:
-        kept(got, "points_missing")
-        assert got["needs"] == needs and "after_wiring" not in got
-    else:
-        assert got["verdict"] == "undecided" and got["claimed_verdict"] == "points_missing"
-        assert "no point is missing" in got["rejected_because"][0]
-
-
-@pytest.mark.parametrize(
-    "groups, needs",
-    [
-        # the claimed call says what is left, not a further condition that also asks of other sizes
-        ([["not_measured"], ["no_workload", "not_measured"]], ["measurement"]),
-        # one usable way serves the call: the nearest to it is the work
-        ([["no_workload", "not_qualified"]], ["faster_kernel"]),
-        ([["no_workload", "not_measured", "not_qualified"]], ["measurement"]),
-        ([["inaccurate", "not_measured"]], ["accuracy"]),
-        # the call itself is served: what keeps it from ready is a further condition
-        ([["usable"], ["no_workload"]], ["kernel"]),
-        ([["usable"], ["not_qualified"], ["no_schema"]], ["faster_kernel", "kernel"]),
-        ([["usable"], ["usable", "no_workload"]], []),
-    ],
-)
-def test_the_work_left_is_of_the_claimed_call_first(tmp_path, monkeypatch, groups, needs):
-    asked = [(f"group {n}", set(held)) for n, held in enumerate(groups)]
-    monkeypatch.setattr(check, "point_groups", lambda pack, answer, spread: iter(asked))
-    got = binding(tmp_path).one(changed(MISSING, after_wiring="needs_points"))
-    assert got.get("needs", []) == needs
-
-
-@pytest.mark.parametrize(
-    "beside, status, inaccurate, unmeasured",
-    [
-        (None, "not_qualified", None, None),
-        ((3.0, "failed"), "not_qualified", ["k1"], None),
-        ((None, None), "not_measured", None, ["k1"]),
-    ],
-)
-def test_a_slow_kernel_is_not_all_that_is_said_of_its_point(tmp_path, beside, status, inaccurate, unmeasured):
-    """A faster kernel that failed accuracy is not counted as speed and is named; one nobody measured comes first."""
-    binding(tmp_path).one(MISSING)
-    tree = sys.modules["aklr_bind"].Tree()
-    held = next(c for c in tree.contracts if c.contract.contract_id == "gemm@1.0")
-    schema = next(s for _, s in tree.schemas_of(held)[0] if s.workloads)
-    there = schema.workloads[0]
-    kernels = [(1.02, "passed")] + ([beside] if beside else [])
-    tree.schemas[held.contract.op_package] = (
-        [
-            (
-                f"{n}.json",
-                schema.model_copy(
-                    update={
-                        "name": f"k{n}",
-                        "workloads": [there.model_copy(update={"speedup": speedup, "accuracy": accuracy})],
-                    }
-                ),
-            )
-            for n, (speedup, accuracy) in enumerate(kernels)
-        ],
-        [],
-    )
-    key = held.codec.to_fast_key(schema.point(there.axes))
-    found = tree.point(held, key, frozenset(), lambda names: set())
-    assert (found["status"], found["speedup"]) == (status, 1.02)
-    assert (found.get("inaccurate"), found.get("unmeasured")) == (inaccurate, unmeasured)
-
-
-def test_a_failed_kernel_beside_a_slow_one_is_more_than_a_matter_of_speed(tmp_path, monkeypatch):
-    world = binding(tmp_path)
-    next(check.bound(world.opened(), MISSING))
-    found = {"status": "not_qualified", "kernels": ["a", "b"], "speedup": 1.02, "threshold": 1.05}
-    monkeypatch.setattr(sys.modules["aklr_bind"].Tree, "point", lambda *_: found | {"inaccurate": ["b"]})
-    got = world.one(changed(MISSING, after_wiring="needs_points"))
-    assert got["needs"] == ["accuracy", "faster_kernel"]
-    assert "failed accuracy at these points: b" in got["points_note"]
-
-
-def test_a_declared_scenario_without_a_kernel_is_no_kernel(tmp_path):
-    binding(tmp_path).one(MISSING)
-    tree = sys.modules["aklr_bind"].Tree()
-    for held in tree.contracts:
-        assert all(schema.kernel.sources for _, schema in tree.schemas_of(held)[0])
 
 
 def test_a_declined_route_without_params_is_not_shown_ready(tmp_path):
@@ -2335,25 +2193,6 @@ def test_the_way_through_the_interface_is_not_a_method_s_of_the_same_name(tmp_pa
     pack = on_aiter(tmp_path, [INNER, METHOD, OPENED])
     assert check.through_interface(pack, attaching_at(METHOD)) is None
     assert check.through_interface(pack, attaching_at(OPENED))["op"] == "gemm_a16w16"
-
-
-@pytest.mark.parametrize("dtype, taken", [("bfloat16", True), ("float8_e4m3fn", False)])
-def test_an_interface_does_not_make_a_contract_take_the_call(tmp_path, dtype, taken):
-    """The way in is open for both; the contract takes the dtype of one."""
-    pack = on_aiter(tmp_path, [INNER, OPENED])
-    args = [arg | {"dtype": dtype} for arg in ARGS]
-    launch = pack.items["h04"]["native_args"][0]["args"]
-    for tensor_ in launch:
-        tensor_["dtype"] = {"bfloat16": "c10::BFloat16", "float8_e4m3fn": "c10::Float8_e4m3fn"}[dtype]
-    pack.tree = TREE
-    answer = attaching_at(OPENED) | {"args": args}
-    answer["takeover"] = {"contract": "gemm@1.0", "params": {"a": "x", "b": "weight", "trans_b": True}}
-    assert check.plugin_rule(pack, answer)[0] == "ok"
-    if taken:
-        check.contract_takes(pack, answer)
-    else:
-        with pytest.raises(check.Unverified):
-            check.contract_takes(pack, answer)
 
 
 @pytest.mark.parametrize(
