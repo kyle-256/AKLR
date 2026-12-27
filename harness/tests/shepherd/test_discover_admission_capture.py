@@ -364,16 +364,20 @@ class Evidence(harness.Sampling):
         }
         record |= {"env": {"AKLR_DISABLE": "0"} | manifest["switches"], "imports": {**identity, "aklr": aklr}}
         record |= {"aiter": {"interface": True, "enabled": ["aklr"]}}
-        harness.write(out / "processes/process.11.json", json.dumps(record))
-        harness.write(out / "server/preflight/runtime_check.json", json.dumps({"processes": [record]}))
+        # one process a card, each with its record
+        records = [record | {"pid": 11 + rank, "rank": rank} for rank in range(self.plan["gpus"])]
+        for said in records:
+            harness.write(out / f"processes/process.{said['pid']}.json", json.dumps(said))
+        harness.write(out / "server/preflight/runtime_check.json", json.dumps({"processes": records}))
         (work / "versions/A").mkdir(parents=True)  # the measurement makes the version again
         self._log(out / "server/server.log", results, True, 1)
         if self.left_out != "route record":
             route = {"kind": "op", "file": "routes.py", "function": "route", "line": 1}
             route |= {"target": ["kernel"], "groups": []}
-            path = out / f"route_attrs/route_attrs.{record['pid']}.json"
-            said = {"pid": record["pid"], "rank": 0, "errors": [], "routes": [route]}
-            harness.write(path, json.dumps(said))
+            for one in records:
+                path = out / f"route_attrs/route_attrs.{one['pid']}.json"
+                said = {"pid": one["pid"], "rank": one["rank"], "errors": [], "routes": [route]}
+                harness.write(path, json.dumps(said))
 
     def _measure(self, out, work):
         (work / "versions/A").mkdir(parents=True)

@@ -28,6 +28,13 @@ REHEARSAL = (
 # GitHub takes 65536 characters in one comment.
 LIMIT = 64_000
 READY = {"reuse": "interface reuse", "kernel": "kernel needed"}
+# What a question that is not ready still lacks, where the ranked list says it.
+NEEDED = {
+    "kernel": "kernel to write",
+    "measurement": "measurement needed",
+    "faster_kernel": "faster kernel needed",
+    "warming": "warm-up needed",
+}
 
 
 def plain(text):
@@ -63,6 +70,12 @@ def ordered(lists, names):
         return phases.index(phase), rank, -q["gain_bound_of_step"], q["id"]
 
     return sorted(rows, key=key)
+
+
+def kind(name, question):
+    """What the table calls a question to hand out. "kernel needed" is said only where the list says no more."""
+    needs = question.get("needs") if name == "kernel" else None
+    return ", ".join(dict.fromkeys(NEEDED.get(need, "held") for need in needs or ())) or READY[name]
 
 
 def share(value):
@@ -103,7 +116,7 @@ def summary(phases):
     ready = ordered(lists, READY)
     out += ["", f"### To hand out ({len(ready)})", ""]
     if ready:
-        rows = [[plain(q["priority"]), READY[name], *cells(p, q)] for p, name, q in ready]
+        rows = [[plain(q["priority"]), kind(name, q), *cells(p, q)] for p, name, q in ready]
         out += table(["Priority", "Kind", *columns], rows)
     else:
         out.append("Nothing to hand out. That is reported as it is and does not count as a finding.")

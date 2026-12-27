@@ -13,8 +13,8 @@ The checks, each of them said once:
                      is there, with the served sources; the folder holds no link
   baseline_present   two repetitions or more without the profiler, of the planned commit, launched and served as the
                      captured server was, and the manifest's launch block says those two launches
-  capture_check      the AITER is accounted for, and the evidence check finds nothing wrong with the sample but what
-                     lost_kernels covers
+  capture_check      the AITER is accounted for, the processes that ran the model say they loaded what was planned with
+                     AKLR on, and the evidence check finds nothing wrong with the sample but what lost_kernels covers
   lost_kernels       the evidence check read the sample and every kernel it has to have is recorded
   disturbance_gate   outside its windows the captured server ran as fast as the baseline (discover.gates)
   step_time          there is a step time that shares can be taken of
@@ -426,8 +426,8 @@ def launch_block(run, recorded, arguments, unproven):
         return differs, ["manifest.json's launch block has no reported_arguments"]
     if arguments is not None and (reported.get("differing"), reported.get("differing_allowed")) != arguments:
         differs.append("manifest.json's launch.reported_arguments are not what the server logs say")
-    listed = reported.get("unproven")
-    if arguments is not None and listed is not None and sorted(listed) != sorted(unproven):
+    listed = reported.get("unproven") or []
+    if arguments is not None and sorted(listed) != sorted(unproven):
         differs.append(f"manifest.json lists {listed} as unproven, the server logs leave {sorted(unproven)}")
     return differs, []
 
@@ -597,15 +597,67 @@ def aiter_account(run, served):
             for name, commit in named.items()
             if pinned and commit and not same_commit(commit, pinned)
         ]
-    if not served.get("path"):
+    if not (isinstance(served.get("path"), str) and served["path"]):
         untold.append("manifest.aiter does not say where the AITER was imported from")
     return differs, untold
+
+
+def cards_of(run):
+    cards = run.plan.get("gpus")
+    need(
+        type(cards) is int and cards >= 1, "cannot be verified: the plan does not say how many cards it takes"
+    )
+    return cards
+
+
+def model_processes(run, sample):
+    """What each process that ran the model said of itself. Of a plan of more than one card each says its rank."""
+    models = [said for said in run.check.stated_processes(sample) if said.get("model_process") is True]
+    need(models, "cannot be verified: the sample names no process that ran the model")
+    need(
+        all(type(said.get("pid")) is int for said in models),
+        "cannot be verified: a process that ran the model has no pid",
+    )
+    need(
+        cards_of(run) == 1 or all(type(said.get("rank")) is int for said in models),
+        f"cannot be verified: the plan takes {cards_of(run)} cards, and a process that ran the model says no rank",
+    )
+    return models
+
+
+def served_processes(run):
+    """Each process that ran the model says it loaded the engine, the AITER and AKLR, with the engine's AKLR plugin
+    registered and AKLR not disabled. There are no fewer of them than ranks with a decode trace: a process whose record
+    is gone is not one that did not run."""
+    sample = run.capture.load(run.out / "capture")
+    models = model_processes(run, sample)
+    pids = {said["pid"] for said in models}
+    ranks = {one["rank"] for one in sample.traces.get("decode", []) if one["rank"] is not None}
+    need(
+        len(pids) >= len(ranks),
+        f"cannot be verified: the decode traces are of {len(ranks)} ranks, and {len(pids)} processes say they ran "
+        "the model",
+    )
+    for said in models:
+        who = f"the model process {said['pid']}"
+        imports, env, plugin = (
+            held if isinstance(held := said.get(name), dict) else {} for name in ("imports", "env", "plugin")
+        )
+        unsaid = [
+            name
+            for name in (run.framework, "amd-aiter", "aklr")
+            if not (isinstance(imports.get(name), dict) and imports[name].get("file"))
+        ]
+        need(not unsaid, f"cannot be verified: {who} does not say where it loaded {', '.join(unsaid)} from")
+        need(plugin.get("registered") is True, f"{who} does not say the engine's AKLR plugin is registered")
+        need(env.get("AKLR_DISABLE") == "0", f"{who} does not say AKLR_DISABLE is 0")
 
 
 def capture_check(run):
     aiter = served_aiter(run)
     run.recorded["aiter"] = aiter
     agreed(*aiter_account(run, aiter))
+    served_processes(run)
     document, loaded = evidence_check(run)
     found = [row for row in document["problems"] if row["id"] != "kernel-records"]
     need(not found, "; ".join(f"[{row['id']}] {row['what']}" for row in found))
@@ -678,21 +730,33 @@ def route_record(run):
             f"cannot be verified: {name} does not list its errors",
         )
         said = "; ".join(errors)
+        routes = record.get("routes")
         need(
-            isinstance(record.get("routes"), list) and record["routes"],
+            isinstance(routes, list) and routes,
             f"cannot be verified: {name} records no route" + (f", and says: {said}" if said else ""),
+        )
+        need(
+            all(
+                isinstance(route, dict)
+                and all(
+                    isinstance(route.get(key), str) and route[key] for key in ("kind", "file", "function")
+                )
+                for route in routes
+            ),
+            f"cannot be verified: {name} has a route without its kind, file or function",
         )
     run.recorded["route_attr_errors"] = sorted(
         f"{name}: {one}" for name, record in records.items() for one in record["errors"]
     )
     sample = run.capture.load(run.out / "capture")
-    models = [said for said in run.check.stated_processes(sample) if said.get("model_process")]
-    need(models, "cannot be verified: the sample names no process that ran the model")
-    for pid in [said.get("pid") for said in models]:
-        need(type(pid) is int, "cannot be verified: a process that ran the model has no pid")
+    for pid in [said["pid"] for said in model_processes(run, sample)]:
         name = f"route_attrs.{pid}.json"
         need(name in records, f"cannot be verified: the model process {pid} left no {name}")
         need(records[name].get("pid") == pid, f"cannot be verified: {name} is not of the process {pid}")
+        need(
+            cards_of(run) == 1 or type(records[name].get("rank")) is int,
+            f"cannot be verified: the plan takes {cards_of(run)} cards, and {name} says no rank",
+        )
     phases = sorted(sample.traces)
     documents = [run.routes.document(folder, run.out / "capture/manifest.json", phase) for phase in phases]
     numbers = {"files": len(files), "routes": max(len(d["routes"]) for d in documents)}

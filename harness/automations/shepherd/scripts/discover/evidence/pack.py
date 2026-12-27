@@ -17,7 +17,6 @@ contracts/) is made by the checker's program, so it is there only when --campaig
 """
 
 import argparse
-import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -27,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -43,6 +43,8 @@ import times  # noqa: E402
 import under  # noqa: E402
 
 SECRET = ("ANTHROPIC", "KEY", "TOKEN", "SECRET", "PASSWORD")
+# what one of the programs a pack is made with may take
+PROGRAM_SECONDS = 7200
 
 
 class Stopped(Exception):
@@ -63,6 +65,12 @@ def environment(tree=None):
     return env
 
 
+def answered(what, returncode, stdout, stderr):
+    if returncode:
+        raise Stopped(f"{what} failed (rc {returncode}): {(stderr or stdout)[-1200:]}")
+    return stdout
+
+
 def program(what, argv, env=None):
     done = subprocess.run(
         [sys.executable, "-B", *map(str, argv)],
@@ -70,15 +78,44 @@ def program(what, argv, env=None):
         text=True,
         env=env or environment(),
         check=False,
-        timeout=7200,
+        timeout=PROGRAM_SECONDS,
     )
-    if done.returncode:
-        raise Stopped(f"{what} failed (rc {done.returncode}): {(done.stderr or done.stdout)[-1200:]}")
-    return done.stdout
+    return answered(what, done.returncode, done.stdout, done.stderr)
 
 
-# programs that run beside this one: nothing they write is read before their answer is taken
-BESIDE = concurrent.futures.ThreadPoolExecutor(2)
+@contextlib.contextmanager
+def beside():
+    """Programs that run beside this one, each a process of its own and none a thread: this process stays one that a
+    fork copies whole. Starting one hands back the call that waits for its answer. None outlives the block: whatever
+    ends it, a program still running is killed and waited for, before what it writes into is removed."""
+    started = []
+
+    def start(what, argv, env=None):
+        # files, not pipes: a program that says much does not wait to be read
+        said = [tempfile.TemporaryFile("w+", errors="replace") for _ in range(2)]
+        process = subprocess.Popen(
+            [sys.executable, "-B", *map(str, argv)], stdout=said[0], stderr=said[1], env=env or environment()
+        )
+        deadline = time.monotonic() + PROGRAM_SECONDS
+        started.append((process, said))
+
+        def answer():
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            for file in said:
+                file.seek(0)
+            return answered(what, process.returncode, said[0].read(), said[1].read())
+
+        return answer
+
+    try:
+        yield start
+    finally:
+        for process, said in started:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            for file in said:
+                file.close()
 
 
 def evidence_module():
@@ -109,7 +146,7 @@ def under_of(stacks, named, items, sources):
     return out
 
 
-def pack_phase(phase, out, traces, args, roots, sample, report, recipe, campaign, index_from):
+def pack_phase(phase, out, traces, args, roots, sample, report, recipe, campaign, index_from, start):
     framework = recipe["framework"]
     timed = {int(r): p for r, p in traces["timed"].items()}
     captures = traces["captures"]
@@ -122,8 +159,7 @@ def pack_phase(phase, out, traces, args, roots, sample, report, recipe, campaign
         # the contract index asks nothing of the traces: it is made while they are read, and moved in afterwards
         listing = index_from["scratch"] / "listed"
         listing.mkdir()
-        made = BESIDE.submit(
-            program,
+        made = start(
             "the contract index",
             [campaign / "check" / "contracts_index.py", "--tree", args.tree, "--out", listing],
         )
@@ -190,8 +226,7 @@ def pack_phase(phase, out, traces, args, roots, sample, report, recipe, campaign
             )
         release = ["--framework-version", said[0][0]]
     # reads the items as the evidence program wrote them: they are written again only once it has answered
-    routed = BESIDE.submit(
-        program,
+    routed = start(
         "the route program",
         [
             HERE / "route_decisions.py",
@@ -219,7 +254,7 @@ def pack_phase(phase, out, traces, args, roots, sample, report, recipe, campaign
     sources = {framework: ev.Source(framework, roots[framework])}
     for item_id, rows in under_of(stacks, named, items, sources).items():
         items[item_id]["under"] = rows
-    routed.result()
+    routed()
     providers.add(items, args.tree, roots["aiter"], switch, phase)
     for item_id, item in items.items():
         item.setdefault("under", [])
@@ -235,7 +270,7 @@ def pack_phase(phase, out, traces, args, roots, sample, report, recipe, campaign
         )
     )
     if listing:
-        made.result()
+        made()
         index_from["listed"] = listing
     if campaign:
         shutil.copytree(index_from["listed"] / "contracts", evidence / "contracts")
@@ -379,7 +414,11 @@ def write_pack(building, out, args, framework, roots, sample, report):
     recipe["model"] = check.served_model(args.tree, recipe)
     done = []
     try:
-        with tempfile.TemporaryDirectory(prefix="pack_tree_") as temp, contextlib.redirect_stdout(sys.stderr):
+        with (
+            tempfile.TemporaryDirectory(prefix="pack_tree_") as temp,
+            contextlib.redirect_stdout(sys.stderr),
+            beside() as start,  # ended first: nothing it runs writes into a directory that is being removed
+        ):
             served, scratch = Path(temp) / "tree", Path(temp) / "scratch"
             served.mkdir()
             scratch.mkdir()
@@ -399,6 +438,7 @@ def write_pack(building, out, args, framework, roots, sample, report):
                         recipe,
                         args.campaign,
                         shared,
+                        start,
                     )
                 )
     except Exception as error:  # whatever stopped it: the refusal is written down, and no half pack stays

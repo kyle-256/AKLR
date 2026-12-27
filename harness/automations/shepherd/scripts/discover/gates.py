@@ -42,6 +42,7 @@ Exit code: 0 the sample can be used; 3 a gate failed; 4 a gate could not be comp
 import calendar
 import gzip
 import json
+import math
 import re
 import statistics
 import sys
@@ -250,8 +251,12 @@ def baseline_ms(base: str, concurrency: int) -> tuple[str, float]:
     if not results:
         raise ValueError("no measured point")
     for name in LATENCIES:
-        if all(isinstance(result.get(name), int | float) for result in results):
-            return name, statistics.median(result[name] for result in results)
+        values = [result.get(name) for result in results]
+        # a time no token can take is not another metric's to stand in for: the step time would be of it
+        if any(v is not None and not (type(v) in (int, float) and 0 < v < math.inf) for v in values):
+            raise ValueError(f"a measured point's {name} is no positive number")
+        if all(v is not None for v in values):
+            return name, statistics.median(values)
     raise ValueError("the client's result holds no latency of a token")
 
 

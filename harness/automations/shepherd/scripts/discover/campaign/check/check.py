@@ -2133,7 +2133,10 @@ def statuses(pack, answer, spread=None):
     carried = frozenset(formats([*names, *(a.get("dtype") for a in answer["args"])]))
 
     def status(held, key):
-        return tree.point(held, key, carried, formats)["status"]
+        found = tree.point(held, key, carried, formats)
+        if spread is not None and found["status"] != "usable":
+            spread.setdefault("short", []).append((held, key, found))
+        return found["status"]
 
     if spread is not None:
         spread["statuses"] = [
@@ -2789,29 +2792,28 @@ def attached_at(pack, answer):
     return out | ({"elsewhere": True} if IN_AITER.search(said) else {})
 
 
-def every_one_usable(points, what):
-    """``points`` are (values not sampled, status): each combination of values needs a usable point of its own."""
+def by_value(points, what):
+    """``points`` are (values not sampled, status): each combination of values needs a usable point of its own. (What to
+    say where it has none, its statuses) of each."""
     by = {}
     for label, status in points:
         by.setdefault(label, set()).add(status)
     for label, held in by.items():
         said = ", ".join(f"{n}={v}" for n, v in label)
-        need(
-            "usable" in held,
-            f"{what}: {'with ' + said + ' ' if said else ''}no usable point ({sorted(held)})",
-        )
+        yield f"{what}: {'with ' + said + ' ' if said else ''}no usable point ({sorted(held)})", held
 
 
-def serves_now(pack, answer):
-    """ "ready" holds: a measured, passing point for the claimed call and for what the pack itself asked of the items,
-    whatever the values the sample does not show, unless a cited source line settles them."""
+def point_groups(pack, answer, spread):
+    """(what to say where it has no usable point, its statuses) of each group of keys that needs one of its own: the
+    claimed call as bound, each value the sample does not show, and what the pack itself asked of the items, whatever
+    the values the sample does not show, unless a cited source line settles them."""
     wanted = (answer["takeover"] or {}).get("contract")
     fixed, notes = passed_values(pack, answer)
-    spread = {"fixed": fixed, "open": {}, "keys": [], "names": {}}
+    spread |= {"fixed": fixed, "open": {}, "keys": [], "names": {}}
     held = statuses(pack, answer, spread)
-    need(
-        "usable" in held,
+    yield (
         f"none of the points these arguments fall on has a passing measurement ({sorted(set(held))})",
+        set(held),
     )
     unsettled = "; ".join(f"{n} (default {d})" for n, d in sorted(spread["open"].items()))
     unsettled = (
@@ -2819,7 +2821,7 @@ def serves_now(pack, answer):
         if unsettled
         else "with the arguments as given"
     )
-    every_one_usable(spread.get("statuses", []), "; ".join([unsettled, *notes]))
+    yield from by_value(spread.get("statuses", []), "; ".join([unsettled, *notes]))
     settled = {spread["names"].get(param, param): str(value) for param, value in fixed.items()}
     for i in answer["covers"]:
         asked = []
@@ -2833,30 +2835,108 @@ def serves_now(pack, answer):
                         continue
                     label = tuple(sorted((n, v) for n, v in unseen.items() if n not in settled))
                     asked.append((label, p["point"]["status"]))
-        every_one_usable(asked, f"{i}: {wanted} asked with the native arguments")
+        yield from by_value(asked, f"{i}: {wanted} asked with the native arguments")
+
+
+def serves_now(pack, answer):
+    """ "ready" holds: a measured, passing point for every group of keys the call falls on (``point_groups``)."""
+    for why, held in point_groups(pack, answer, {}):
+        need("usable" in held, why)
+
+
+# what is left to do before a call is served, by the status of its point; a usable one leaves nothing
+NEEDS = {
+    "no_schema": "kernel",
+    "no_workload": "kernel",
+    "no_point_same_precision": "kernel",
+    "not_measured": "measurement",
+    "not_warmed": "warming",
+    "not_qualified": "faster_kernel",
+    "inaccurate": "accuracy",
+    "schema_unreadable": "unread",
+}
+# where a call can be taken in more than one way, one usable point serves it: what is left is the work of the way
+# nearest to served, in this order. A failed accuracy check or an unread schema is not passed over for another way.
+NEAREST = (
+    "inaccurate",
+    "schema_unreadable",
+    "not_warmed",
+    "not_measured",
+    "not_qualified",
+    "no_point_same_precision",
+    "no_workload",
+    "no_schema",
+)
+
+
+def left_for(statuses):
+    """What is left to do for a group of keys without a usable point."""
+    nearest = min(statuses, key=lambda status: NEAREST.index(status) if status in NEAREST else len(NEAREST))
+    return NEEDS.get(nearest, "unread")
+
+
+def points_of(short):
+    """The points without a usable kernel, spelled out for whoever writes what is missing, each once."""
+    rows = []
+    for held, key, found in short:
+        point = held.codec.to_point(key)
+        row = {
+            "contract": point.contract_id,
+            "axes": point.axes,
+            "dtypes": {name: dtype for name, dtype in point.dtypes.items() if dtype is not None},
+            "attrs": point.attrs,
+            "layout": point.layout_variant_name,
+            **found,
+        }
+        if row not in rows:
+            rows.append(row)
+    return rows
 
 
 def wiring(pack, answer):
-    """A takeable entry says whether wiring alone serves it. "ready" that the points do not bear out becomes
-    "needs_points" with the reason; the entry itself stands."""
-    said = answer.get("after_wiring")
-    if said == "needs_points":
-        return answer
-    if said != "ready":
-        return answer | {
-            "after_wiring": "needs_points",
-            "after_wiring_note": "the answer gave neither ready nor needs_points; treated as needing additions",
-        }
+    """Whether wiring alone serves an entry is read from the schemas, whatever the answer says of it: its word is a
+    claim, and where the two differ the schemas' stands and the difference is written. An entry that says points are
+    missing where a passing one serves the call is not taken."""
+    claimed = answer.get("after_wiring")
+    takeable = answer["verdict"] in TAKEABLE
+    spread, rows = {}, []
     try:
-        serves_now(pack, answer)
-    except Exception as error:  # what cannot be checked is not ready either
+        groups = list(point_groups(pack, answer, spread))
+        rows = points_of(spread.get("short", []))
+        short = [(why, held) for why, held in groups if "usable" not in held]
+        why = "; ".join(why for why, _ in short)
+        # the claimed call's own keys say what is left; the further conditions only where those are served
+        own = groups[0][1]
+        asking = [own] if "usable" not in own else [held for _, held in short]
+        needs = sorted({left_for(held) for held in asking if held}) if short else []
+        if short and not needs:
+            needs = ["unread"]
+    except Exception as error:  # what cannot be read is neither ready nor known to be missing
         why = str(error) if isinstance(error, Unverified) else f"{type(error).__name__}: {str(error)[:160]}"
-        return answer | {
-            "after_wiring": "needs_points",
-            "after_wiring_claimed": "ready",
-            "after_wiring_note": why,
-        }
-    return answer
+        needs = ["unread"]
+    unstated = "" if claimed in AFTER_WIRING else "the answer gave neither ready nor needs_points; "
+    said = {}
+    if not needs:
+        if not takeable:
+            return answer | {
+                "claimed_verdict": answer["verdict"],
+                "verdict": "undecided",
+                "rejected_because": [
+                    "the schemas have a measured, passing point for the claimed call: no point is missing"
+                ],
+            }
+        if claimed != "ready":
+            said = {
+                "after_wiring_claimed": claimed,
+                "after_wiring_note": f"{unstated or 'the answer said needs_points; '}the schemas have a usable point",
+            }
+        return answer | {"after_wiring": "ready"} | said
+    out = answer | {"needs": needs, "points": rows, "points_note": why}
+    if takeable:
+        if claimed != "needs_points":
+            said = {"after_wiring_claimed": claimed}
+        out |= {"after_wiring": "needs_points", "after_wiring_note": unstated + why} | said
+    return out
 
 
 def launched_named(pack, answer):
@@ -3562,9 +3642,8 @@ def check(pack, answers):
                 answer, *rest = only_what_is_taken(pack, answer)
                 out += rest
         if answer["verdict"] in LISTED:
-            answer = compared(pack, cited_reason(pack, answer))
-            if answer["verdict"] in TAKEABLE:
-                answer = wiring(pack, answer)
+            answer = wiring(pack, compared(pack, cited_reason(pack, answer)))
+        if answer["verdict"] in LISTED:
             answer = ruled(pack, answer) | {"route_there": hangs_there(pack, answer)}
             if way := through_interface(pack, answer):
                 answer["interface"] = way

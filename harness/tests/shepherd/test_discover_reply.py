@@ -458,3 +458,34 @@ def test_two_runs_that_finish_rewrite_the_same_comments(tmp_path):
     assert len(github.comments) == count
     assert all("Run: URL-2" in body and publish.WITHDRAWN not in body for body in reports(github).values())
     untouched(github)
+
+
+@pytest.mark.parametrize(
+    "needs, kind",
+    [
+        (None, "kernel needed"),
+        (["kernel"], "kernel to write"),
+        (["measurement"], "measurement needed"),
+        (["faster_kernel"], "faster kernel needed"),
+        (["warming"], "warm-up needed"),
+        (["accuracy"], "held"),
+        (["unread"], "held"),
+        (["kernel", "measurement"], "kernel to write, measurement needed"),
+    ],
+)
+def test_the_table_says_what_is_left_to_do(tmp_path, needs, kind):
+    question = {
+        "id": "Q1",
+        "priority": "P1",
+        "call_site": {"function": "forward"},
+        "contract": "gemm@1.0",
+        "gain_bound_of_step": 0.02,
+        "gain_bound_of_request": 0.01,
+    } | ({"needs": needs} if needs else {})
+    records(tmp_path, ok=True)
+    ranked(tmp_path, kernel=[question])
+    built(tmp_path)
+    github = GitHub()
+    assert publish.publish(github, 7, tmp_path, "success", "URL")
+    [row] = [line for line in github.comments[0]["body"].splitlines() if line.startswith("| P1 |")]
+    assert row.split("|")[2].strip() == kind

@@ -263,6 +263,96 @@ def test_a_kernel_missing_behind_a_route_that_is_there_is_listed_as_work(world):
     assert ids(got, "kernel") == ["Q2"] and got["suggested"] == 1 and "not given" not in text
 
 
+def left(needs, status, verdict="route_missing", **row):
+    """A question whose entry the check found short of a point."""
+    point = {"contract": "gemm@1.0", "axes": {"m": 64, "k": 6144}, "dtypes": {"a": "bfloat16"}}
+    point |= {"attrs": {}, "layout": "default", "status": status} | row
+    one = {"needs": needs, "points": [point], "points_note": f"as given: no usable point (['{status}'])"}
+    one |= {"verdict": verdict, "covers": ["h2"]}
+    asked = question("Q2", ["h2"], ready="needs_points", one=one)
+    return asked | {"verdict": verdict, "needs": needs}
+
+
+@pytest.mark.parametrize(
+    "needs, status, note",
+    [
+        (["kernel"], "no_workload", "write a kernel or compile the point"),
+        (["measurement"], "not_measured", "measure the kernel"),
+        (["faster_kernel"], "not_qualified", "needs a faster kernel, not a measurement"),
+    ],
+)
+@pytest.mark.parametrize("verdict", ["route_missing", "points_missing"])
+def test_the_work_left_is_said_by_what_the_schemas_have(world, needs, status, note, verdict):
+    measured = (
+        {"speedup": 0.905, "threshold": 1.05, "kernels": ["gemm_k"]} if status == "not_qualified" else {}
+    )
+    got, text = world(left(needs, status, verdict, **measured))
+    [listed] = got["kernel"]
+    assert listed["needs"] == needs and note in listed["marks"]
+    assert "What is left to do" in text and "Once wired" not in text and f"status `{status}`" in text
+    assert "axes `" in text and "a kernel, a point or a measurement is missing" not in text
+    slow = "measured 0.91 times the native kernel's speed, below the 1.05 it has to reach"
+    assert (slow in text) is (status == "not_qualified") is (slow in listed["marks"])
+    assert ("the route is there already" in text) is (verdict == "points_missing")
+
+
+@pytest.mark.parametrize(
+    "needs, status, hold",
+    [(["accuracy"], "inaccurate", "accuracy_failed"), (["unread"], "schema_unreadable", "points_unread")],
+)
+def test_a_failed_or_unread_point_hands_nothing_out(world, needs, status, hold):
+    got, text = world(left(needs, status))
+    assert ids(got, "hold") == ["Q2"] and got["suggested"] == 0
+    assert hold in got["hold"][0]["holds"] and status in text
+
+
+def test_the_native_kernels_a_new_one_is_held_against_are_named(world):
+    path = world.pack / "items" / "h2.json"
+    item = json.loads(path.read_text()) | {"kernels": [{"name": "native::gemm_kernel"}]}
+    path.write_text(json.dumps(item))
+    times = world.pack / "time.json"
+    said = json.loads(times.read_text())
+    said["items"]["h2"]["launches_per_step"] = 3.0
+    times.write_text(json.dumps(said))
+    _, text = world(left(["kernel"], "no_workload"))
+    assert "Native kernels to hold it against (h2): `native::gemm_kernel`" in text
+    assert "40 us a step, 40.0 us a launch, 3 launches a step" in text
+
+
+def test_work_of_two_kinds_is_both_said(world):
+    both = left(["kernel"], "no_workload")
+    other = left(["faster_kernel"], "not_qualified", speedup=0.9, threshold=1.05)["originals"]
+    got, text = world(both | {"originals": both["originals"] + other, "needs": ["faster_kernel", "kernel"]})
+    [listed] = got["kernel"]
+    assert listed["needs"] == ["faster_kernel", "kernel"]
+    assert "write a kernel or compile the point" in listed["marks"]
+    assert "needs a faster kernel, not a measurement" in listed["marks"]
+
+
+@pytest.mark.parametrize(
+    "needs, status, kind",
+    [
+        (["kernel"], "no_workload", "kernel to write"),
+        (["measurement"], "not_measured", "measurement needed"),
+        (["faster_kernel"], "not_qualified", "faster kernel needed"),
+        (["warming"], "not_warmed", "warm-up needed"),
+    ],
+)
+def test_the_tables_call_the_work_by_what_is_left(world, needs, status, kind):
+    measured = {"speedup": 0.9, "threshold": 1.05} if status == "not_qualified" else {}
+    got, text = world(left(needs, status, **measured))
+    assert f"| Q2 | {kind} |" in text and f"(interface reuse 0, {kind} 1)" in text
+    assert ("### Kernel needed:" in text) is (needs == ["kernel"])
+    assert ("### Not served yet:" in text) is (needs != ["kernel"])
+    assert "| kernel needed |" not in text and ", kernel needed " not in text
+
+
+def test_a_question_that_says_no_more_is_still_called_kernel_needed(world):
+    got, text = world(question("Q2", ["h2"], ready="needs_points"))
+    assert "| Q2 | kernel needed |" in text and "(interface reuse 0, kernel needed 1)" in text
+    assert "### Kernel needed:" in text
+
+
 @pytest.mark.parametrize("beside, noted", [(None, False), (0.0, False), (3.9, False), (20.0, True)])
 def test_time_beside_the_main_stream_is_told(world, beside, noted):
     path = world.pack / "time.json"

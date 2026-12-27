@@ -124,6 +124,7 @@ def row(question, scrub):
         "gain_bound_of_step": number(question.get("gain_bound_of_step")),
         "gain_bound_of_request": number(question.get("gain_bound_of_request")),
         "marks": [scrub(mark) for mark in question.get("marks") or [] if isinstance(mark, str)],
+        "needs": [scrub(need) for need in question.get("needs") or [] if isinstance(need, str)],
     }
 
 

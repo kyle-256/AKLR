@@ -2,7 +2,8 @@
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """One server process's own statement of what it runs: AKLR's switches as the process has them, the engine, AITER and
-AKLR it imported (file, version, commit), and whether AKLR is a provider of AITER's plugin interface.
+AKLR it imported (file, version, commit), whether AKLR is a provider of AITER's plugin interface, and where it stands:
+its rank in torch.distributed and the cards it holds.
 
 sitecustomize.py calls start() where PS_PROCESS_RECORD_DIR is set. A process that has loaded AKLR or AITER writes
 process.<pid>.json there (schema aklr-server-process/1), again when what it would say changes, and at exit. Nothing is
@@ -109,9 +110,59 @@ def holds_a_card() -> bool:
         return False
 
 
+def rank_said() -> tuple[tuple[int, int] | None, str | None]:
+    """((rank, world size) of this process in torch.distributed, why it is not known)."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return None, "torch is not loaded"
+    try:
+        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+            return None, "torch.distributed is not initialized"
+        return (int(torch.distributed.get_rank()), int(torch.distributed.get_world_size())), None
+    except Exception as error:  # noqa: BLE001 -- one half imported, or a group that is gone
+        return None, f"{type(error).__name__}: {error}"[:200]
+
+
+def cards_said() -> tuple[list[str] | None, str | None]:
+    """(the UUIDs of the cards this process holds memory on, why they are not known). A card's number in the process says
+    nothing: an engine may show each process one card alone. Asking never starts CUDA."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return None, "torch is not loaded"
+    try:
+        if not torch.cuda.is_initialized():
+            return None, "CUDA is not initialized"
+        held = [card for card in range(torch.cuda.device_count()) if torch.cuda.memory_allocated(card) > 0]
+        return [str(torch.cuda.get_device_properties(card).uuid) for card in held], None
+    except Exception as error:  # noqa: BLE001
+        return None, f"{type(error).__name__}: {error}"[:200]
+
+
 class Record:
     def __init__(self, out: Path) -> None:
         self.out, self.written, self.model_process, self.failed = out, None, False, False
+        self.forget()
+
+    def forget(self) -> None:
+        self.rank, self.cards = None, set()
+
+    def place(self) -> dict:
+        """Where the process stands. What was read once stays: at exit the group is gone and the memory given back.
+        What was never read is null, with the reason in ``unread``."""
+        rank, why_rank = rank_said()
+        self.rank = rank or self.rank
+        cards, why_cards = cards_said()
+        self.cards.update(cards or ())
+        said = {"rank": None, "world_size": None, "cards": None, "unread": {}}
+        if self.rank:
+            said["rank"], said["world_size"] = self.rank
+        else:
+            said["unread"]["rank"] = why_rank
+        if self.cards or cards is not None:
+            said["cards"] = sorted(self.cards)
+        else:
+            said["unread"]["cards"] = why_cards
+        return said
 
     def statement(self) -> dict | None:
         # once true it stays: at exit the memory is given back
@@ -125,6 +176,7 @@ class Record:
             "env": {name: os.environ[name] for name in SWITCHES if name in os.environ},
             "imports": imported(),
             "plugin": {"registered": any(f"aklr.plugins.{f}" in sys.modules for f in ("sglang", "vllm"))},
+            **self.place(),
         }
         if "aiter" in sys.modules:
             said["aiter"] = aiter_said()
@@ -157,6 +209,7 @@ def start(out: str) -> Record:
 
     def listen() -> None:
         record.written, record.model_process = None, False  # a forked child speaks for itself
+        record.forget()
         threading.Thread(target=record.watch, name="process-record", daemon=True).start()
 
     listen()

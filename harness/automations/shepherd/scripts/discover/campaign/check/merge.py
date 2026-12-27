@@ -148,12 +148,14 @@ def holds_of(member):
 
 def parts(members):
     """The entries of one place, apart by what keeps each back by itself, so that an argument list that does not bind
-    or is not all written, or a missing field, keeps back only the entries that have it."""
+    or is not all written, or a missing field, keeps back only the entries that have it; and apart by what is left to
+    do before each is served, so that writing a kernel, measuring one and making one faster are not one question."""
     if members[0]["verdict"] not in check.LISTED:
         return [members]
     split = {}
     for member in members:
-        split.setdefault(tuple(h for h in OWN if h in holds_of(member)), []).append(member)
+        own = tuple(h for h in OWN if h in holds_of(member))
+        split.setdefault((own, tuple(member.get("needs") or ())), []).append(member)
     return list(split.values())
 
 
@@ -179,12 +181,14 @@ def question_of(pack, members, place=None):
     ready = bool(binding) and all(m.get("after_wiring") == "ready" for m in binding)
     rule = min((m.get("plugin_rule", "unclear") for m in place), key=check.RULES.index) if takeable else None
     counted = launches(pack, members, covers) if listed else {}
+    needs = sorted({need for m in members for need in m.get("needs") or ()}) if listed else []
     gone = removed(members, covers, counted) if listed else {}
     unsure = left_open(members, covers, gone) if listed else {}
     return {
         "verdict": members[0]["verdict"],
         **({"after_wiring": "ready" if ready else "needs_points"} if takeable else {}),
         **({"params_bind": bool(binding), "plugin_rule": rule} if takeable else {}),
+        **({"needs": needs} if needs else {}),
         **(
             {
                 "dispatch": together(

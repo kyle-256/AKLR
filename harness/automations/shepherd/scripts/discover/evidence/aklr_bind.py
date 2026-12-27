@@ -392,7 +392,9 @@ class Tree:
         if package not in self.schemas:
             self.schemas[package] = self.registry.read_schemas(package)
         passed, errors = self.schemas[package]
-        return [(p, s) for p, s in passed if s.contract_id == held.contract.contract_id], len(errors)
+        # a schema without kernel sources declares a scenario and serves nothing: the runtime leaves it out too
+        mine = [(p, s) for p, s in passed if s.contract_id == held.contract.contract_id and s.kernel.sources]
+        return mine, len(errors)
 
     def point(self, held, key, carried, formats):
         """What the dispatch table of the tree's schemas has at this key, the schemas that work in a reduced number
