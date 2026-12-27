@@ -190,12 +190,13 @@ def options_of_the_parser(command):
 PIDS = (11, 12, 13, 14)  # the model processes of the four cards, by rank
 
 
-def of_rank(file, rank, pid=None):
+def of_rank(file, rank, pid=None, world=None):
     """The trace at ``file`` as the process of ``rank`` would have written it: before the stand-in's events, what a
     trace says of its rank and a CPU operator with the process's pid. What an earlier call put there goes."""
     pid = PIDS[rank] if pid is None else pid
+    world = len(PIDS) if world is None else world
     said = {"ph": "X", "cat": "cpu_op", "name": "stand_in::who", "pid": pid, "tid": pid}
-    head = [f'"distributedInfo": {json.dumps({"backend": "nccl", "rank": rank, "world_size": len(PIDS)})}']
+    head = [f'"distributedInfo": {json.dumps({"backend": "nccl", "rank": rank, "world_size": world})}']
     head.append(json.dumps(said))
     held = gzip.decompress(file.read_bytes()).decode().split("\n")
     held = [line for line in held if "distributedInfo" not in line and "stand_in::who" not in line]
@@ -1957,13 +1958,14 @@ def swapped(out):
     "change, why",
     [
         (lambda out: unlisted(out, trace_of(out, 2)), "the decode window: not one trace of each"),
-        (lambda out: of_rank(trace_of(out, 2), 1), "without [(13, 2)], beyond them [(12, 1)]"),
-        (one_trace_more, "beyond them [(99, 0)]"),
-        (swapped, "without [(11, 0), (12, 1)], beyond them [(11, 1), (12, 0)]"),
+        (lambda out: of_rank(trace_of(out, 2), 1), "without [(13, 2, 4)], beyond them [(12, 1, 4)]"),
+        (one_trace_more, "beyond them [(99, 0, 4)]"),
+        (swapped, "without [(11, 0, 4), (12, 1, 4)], beyond them [(11, 1, 4), (12, 0, 4)]"),
         # the file's name and the manifest say rank 1, the trace itself says 0
-        (lambda out: of_rank(trace_of(out, 1), 0, pid=PIDS[1]), "beyond them [(12, 0)]"),
+        (lambda out: of_rank(trace_of(out, 1), 0, pid=PIDS[1]), "beyond them [(12, 0, 4)]"),
+        (lambda out: of_rank(trace_of(out, 1), 1, world=8), "beyond them [(12, 1, 8)]"),
         (lambda out: unlisted(out, graph_of(out, 3)), "the graph "),
-        (lambda out: of_rank(graph_of(out, 3), 0), "without [(14, 3)], beyond them [(11, 0)]"),
+        (lambda out: of_rank(graph_of(out, 3), 0), "without [(14, 3, 4)], beyond them [(11, 0, 4)]"),
         (lambda out: (out / "route_attrs/route_attrs.14.json").unlink(), "route records of the pids"),
         (lambda out: route(out, 1, pid=11), "route records of the pids"),
         (lambda out: [route(out, 0, rank=1), route(out, 1, rank=0)], "pid 11 says rank 1, its process"),
@@ -1976,6 +1978,15 @@ def swapped(out):
 def test_on_several_cards_each_trace_and_route_record_is_of_its_process(sampling, change, why):
     sampling.tamper["profile"] = change
     stopped_over_ranks(sampling, why)
+
+
+@needs_187
+def test_a_route_record_of_a_process_that_ran_no_model_does_not_stop_the_run(sampling):
+    sampling.tamper["profile"] = lambda out: write(
+        out / "route_attrs/route_attrs.99.json",
+        json.dumps({"schema": "route-attrs/1", "routes": [], "pid": 99}),
+    )
+    assert sampling.run() == 0, sampling.said()["failed"]
 
 
 @needs_187
@@ -2010,6 +2021,8 @@ def process_said(pid, rank, card, **more):
         ([process_said(1, 0, "u0"), process_said(2, 0, "u1")], "ranks {1: 0, 2: 0}"),
         ([process_said(1, 0, "u0")], "not 2 different cards"),
         ([], "not 2 different cards"),
+        ([process_said(1, 0, ""), process_said(2, 1, "u1")], "pid 1: cards [''] do not name each card"),
+        ([process_said(1, 0, "u0"), process_said(2, 1, None)], "pid 2: cards [None] do not name each card"),
     ],
 )
 def test_what_the_model_processes_of_two_cards_have_to_say(records, why):
@@ -2030,7 +2043,7 @@ def vllm_profile(out, windows):
             file = out / f"traces/{name}_{number}.pt.trace.json.gz"
             write(file, "")
             file.write_bytes(gzip.compress(b""))
-            of_rank(file, rank)
+            of_rank(file, rank, world=2)
             traces.append({"file": str(file.relative_to(out))})
         listed.append({"window": name, "phase": phase, "kind": kind, "traces": traces})
     write(out / "manifest.json", json.dumps({"windows": listed}))
@@ -2043,7 +2056,7 @@ def vllm_profile(out, windows):
 def test_timed_and_stack_windows_are_each_held_to_the_ranks(tmp_path, missing):
     names = ("decode-timed", "decode-stacks", "prefill-timed", "prefill-stacks")
     ranks = vllm_profile(tmp_path, {name: [0] if name == missing else [0, 1] for name in names})
-    wrong = capture.unlike_ranks(tmp_path, ranks)
+    wrong = capture.unlike_ranks(tmp_path, ranks, 2)
     if missing is None:
         assert wrong == []
     else:
@@ -2052,7 +2065,26 @@ def test_timed_and_stack_windows_are_each_held_to_the_ranks(tmp_path, missing):
 
 def test_a_window_without_any_trace_is_not_passed_over(tmp_path):
     ranks = vllm_profile(tmp_path, {"decode-timed": [0, 1], "decode-stacks": []})
-    assert capture.unlike_ranks(tmp_path, ranks)[0].startswith("the decode-stacks window")
+    assert capture.unlike_ranks(tmp_path, ranks, 2)[0].startswith("the decode-stacks window")
+
+
+def test_a_route_record_of_a_process_that_ran_no_model_is_not_read(tmp_path):
+    ranks = vllm_profile(tmp_path, {"decode-timed": [0, 1]})
+    # a process of the server that asks a route without running the model: the engine's main process
+    write(tmp_path / "route_attrs/route_attrs.99.json", json.dumps({"pid": 99, "rank": 7}))
+    assert capture.unlike_ranks(tmp_path, ranks, 2) == []
+    # and it does not stand in for a model process whose record is not there
+    (tmp_path / f"route_attrs/route_attrs.{PIDS[1]}.json").unlink()
+    assert capture.unlike_ranks(tmp_path, ranks, 2) == [
+        f"route records of the pids [{PIDS[0]}], not one of each model process [{PIDS[0]}, {PIDS[1]}]"
+    ]
+
+
+def test_a_trace_of_another_world_is_not_one_of_these_processes(tmp_path):
+    ranks = vllm_profile(tmp_path, {"decode-timed": [0, 1]})
+    of_rank(tmp_path / "traces/decode-timed_1.pt.trace.json.gz", 1, world=8)
+    (wrong,) = capture.unlike_ranks(tmp_path, ranks, 2)
+    assert f"without [({PIDS[1]}, 1, 2)], beyond them [({PIDS[1]}, 1, 8)]" in wrong
 
 
 @needs_187
@@ -2117,10 +2149,66 @@ def test_what_a_several_card_sample_cannot_hold_apart(command, options, replicat
 def test_a_trace_says_its_process_wherever_the_events_begin(tmp_path):
     event = {"ph": "X", "cat": "cpu_op", "name": 'a "quoted" {name}', "pid": 41, "tid": 41}
     kernel = {"ph": "X", "cat": "kernel", "name": "k", "pid": 2}
-    said = {"distributedInfo": {"backend": "nccl", "rank": 5, "pg_config": []}, "pad": "x" * (3 << 20)}
+    # as Kineto writes it for a process in several groups: objects stand before the rank is said
+    info = {"backend": "nccl", "pg_config": [{"ranks": [0, 5]}], "rank": 5, "world_size": 8}
+    said = {"distributedInfo": info, "pad": "x" * (3 << 20)}
     file = tmp_path / "one.trace.json.gz"
     file.write_bytes(gzip.compress(json.dumps(said | {"traceEvents": [kernel, event]}).encode()))
-    assert capture.trace_process(file) == (41, 5)
+    assert capture.trace_process(file) == (41, 5, 8)
+    # the operators of a second process, far behind the first one's
+    other = said | {"traceEvents": [event, {**event, "name": "x" * (3 << 20)}, {**event, "pid": 42}]}
+    file.write_bytes(gzip.compress(json.dumps(other).encode()))
+    with pytest.raises(ValueError, match="holds the CPU operators of 2 processes: 41, 42"):
+        capture.trace_process(file)
     file.write_bytes(gzip.compress(json.dumps({"traceEvents": [kernel, event]}).encode()))
     with pytest.raises(ValueError, match="does not say which process"):
+        capture.trace_process(file)
+
+
+READ_BYTES = 1 << 20  # what trace_process takes of a trace at a time
+TRACE_OPERATOR = '{"ph": "X", "cat": "cpu_op", "name": "aten::add", "pid": 4224, "tid": 1}'
+TRACE_HEAD = '{"distributedInfo": {"rank": 0, "world_size": 1}, "traceEvents": [\n'
+
+
+@pytest.mark.parametrize("digits", [1, 2, 3, 4])
+def test_a_read_that_ends_inside_a_pid_does_not_make_a_second_process(tmp_path, digits):
+    into = TRACE_OPERATOR.index("4224") + digits  # of the first operator, what the first read holds
+    text = (
+        TRACE_HEAD
+        + " " * (READ_BYTES - len(TRACE_HEAD) - into)
+        + TRACE_OPERATOR
+        + ",\n"
+        + TRACE_OPERATOR
+        + "\n]}"
+    )
+    assert text[:READ_BYTES].endswith("4224"[:digits])
+    file = tmp_path / "one.trace.json"
+    file.write_text(text)
+    assert capture.trace_process(file) == (4224, 0, 1)
+
+
+def test_the_digits_a_trace_ends_on_are_no_pid(tmp_path):
+    file = tmp_path / "cut.trace.json"  # cut off inside the pid of its second operator
+    file.write_text(TRACE_HEAD + TRACE_OPERATOR + ",\n" + TRACE_OPERATOR[: TRACE_OPERATOR.index("4224") + 2])
+    assert capture.trace_process(file) == (4224, 0, 1)
+
+
+def test_the_rank_is_read_where_a_read_ends_just_before_it(tmp_path):
+    head, key = '{"pad": "', '", "distributedInfo":'
+    text = head + "x" * (READ_BYTES - len(head) - len(key) - 2) + key + " " * 8
+    text += '{"rank": 1, "world_size": 2}, "traceEvents": [' + TRACE_OPERATOR + "]}"
+    assert text[:READ_BYTES].endswith(":  ")
+    file = tmp_path / "one.trace.json"
+    file.write_text(text)
+    assert capture.trace_process(file) == (4224, 1, 2)
+
+
+@pytest.mark.parametrize("damage", ["cut off", "overwritten"])
+def test_a_trace_that_does_not_unpack_is_named(tmp_path, damage):
+    whole = gzip.compress((TRACE_HEAD + TRACE_OPERATOR + "]}").encode())
+    broken = {"cut off": whole[: len(whole) // 2], "overwritten": whole[:10] + b"\xff" * (len(whole) - 10)}
+    file = tmp_path / "one.trace.json.gz"
+    file.write_bytes(broken[damage])
+    # what the sample catches, so that it stops in order and keeps what it has
+    with pytest.raises(ValueError, match="one.trace.json.gz does not unpack"):
         capture.trace_process(file)

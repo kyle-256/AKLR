@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from collections import Counter
 from pathlib import Path
 
@@ -75,8 +76,10 @@ REPEATS = 2  # how often the measurement runs, each time on a server of its own
 UNPASSED_LIMIT = 2 << 30  # bytes a card of the run; past it a stopped run keeps its logs and results alone
 # What a trace says of the process that wrote it: torch.distributed's rank, and the pid on its CPU operators (on the GPU
 # events a pid is a card's number). Both stand before the bulk of the events.
-TRACE_RANK = re.compile(r'"distributedInfo"\s*:\s*\{[^{}]*?"rank"\s*:\s*(\d+)')
-TRACE_PID = re.compile(r'"cat"\s*:\s*"cpu_op",\s*"name"\s*:\s*"(?:[^"\\]|\\.)*",\s*"pid"\s*:\s*(\d+)')
+TRACE_INFO = re.compile(r'"distributedInfo"\s*:\s*')  # its value is parsed, whatever it nests
+TRACE_PID = re.compile(
+    r'"cat"\s*:\s*"cpu_op",\s*"name"\s*:\s*"(?:[^"\\]|\\.)*",\s*"pid"\s*:\s*(\d+)(?=\D)'
+)  # not the digits a read cut
 GRAPH_OF_RANK = re.compile(
     r"_rank\d+(?=\.)"
 )  # taken off a graph capture's name to tell the graphs apart, no more
@@ -564,7 +567,11 @@ def ranks_of(records, count, replicas):
     ranks, held = {}, {}
     for pid, said in models.items():
         rank, world, cards = said["rank"], said["world_size"], said["cards"]
-        if type(pid) is not int or type(rank) is not int or type(world) is not int or type(cards) is not list:
+        named = type(cards) is list and all(isinstance(card, str) and card for card in cards)
+        if cards is not None and not named:
+            wrong.append(f"pid {pid}: cards {cards} do not name each card")
+            continue
+        if type(pid) is not int or type(rank) is not int or type(world) is not int or not named:
             why = said["unread"] or "no such field: the tree's process record states neither"
             wrong.append(f"pid {pid}: the record does not say its rank and cards ({why})")
             continue
@@ -581,23 +588,46 @@ def ranks_of(records, count, replicas):
 
 
 def trace_process(file):
-    """``(pid, rank)`` of the process that wrote a trace, as the trace says."""
+    """``(pid, rank, world size)`` of the process that wrote a trace, as the trace says: the rank and world of its
+    distributedInfo and the pid on its CPU operators, every one of them. A trace with the operators of two processes is
+    of neither. The whole trace is read for that: 9 s for the 107 traces of a real one-card sample."""
     opener = gzip.open if file.name.endswith(".gz") else open
-    said, rank, pid = "", None, None
-    with opener(file, "rt", errors="replace") as text:
-        while not (rank and pid) and (chunk := text.read(1 << 20)):
-            said = said[-4096:] + chunk
-            rank, pid = rank or TRACE_RANK.search(said), pid or TRACE_PID.search(said)
-    if not (rank and pid):
+    said, value, info, pids = "", None, None, set()
+    try:
+        with opener(file, "rt", errors="replace") as text:
+            while chunk := text.read(1 << 20):
+                said = said[-4096:] + chunk  # an operator that a read cut is whole in this
+                pids.update(TRACE_PID.findall(said))
+                if info is not None:
+                    continue
+                if value is not None:
+                    value += chunk
+                elif found := TRACE_INFO.search(said):
+                    value = said[found.end() :]
+                if value is not None:
+                    try:
+                        info = json.JSONDecoder().raw_decode(value.lstrip())[0]
+                    except ValueError:
+                        if len(value) > 1 << 24:
+                            raise ValueError(f"the distributedInfo of {file.name} does not end") from None
+    except (EOFError, zlib.error) as error:  # gzip's, of a file cut off or overwritten
+        raise ValueError(f"{file.name} does not unpack: {error}") from None
+    rank, world = (info.get("rank"), info.get("world_size")) if isinstance(info, dict) else (None, None)
+    if type(rank) is not int or type(world) is not int or not pids:
         raise ValueError(f"{file.name} does not say which process and rank wrote it")
-    return int(pid[1]), int(rank[1])
+    if len(pids) != 1:
+        raise ValueError(
+            f"{file.name} holds the CPU operators of {len(pids)} processes: {', '.join(sorted(pids))}"
+        )
+    return int(pids.pop()), rank, world
 
 
-def unlike_ranks(profile, ranks):
+def unlike_ranks(profile, ranks, world):
     """What keeps the traces and route records of ``profile`` from being one each of every model process of ``ranks``
-    ({pid: rank}): each window, timed or with stacks, each captured graph, and the route records. A trace says its
-    process and rank itself; its name and what the manifest says of it are not read for that. A route record's rank is
-    held to the process's where it states one."""
+    ({pid: rank}) of a world of ``world``: each window, timed or with stacks, each captured graph, and the route
+    records. A trace says its process, rank and world itself; its name and what the manifest says of it are not read for
+    that. A route record's rank is held to the process's where it states one; the record of a process that is no model
+    process is not read."""
     manifest = json.loads((profile / "manifest.json").read_text())
     traced = {}
     for window in manifest.get("windows") or []:  # vLLM lists its traces by window, SGLang one list by phase
@@ -609,21 +639,22 @@ def unlike_ranks(profile, ranks):
         graph = GRAPH_OF_RANK.sub("", Path(capture["file"]).name)
         traced.setdefault(f"the graph {graph}", []).append(capture["file"])
     wrong = [] if traced else ["the profile's manifest names no window"]
-    every = Counter(ranks.items())
+    every = Counter((pid, rank, world) for pid, rank in ranks.items())
     for what, files in traced.items():
         found = Counter(trace_process(profile / file) for file in files)
         if found != every:
             missing, extra = sorted((every - found).elements()), sorted((found - every).elements())
             wrong.append(
-                f"{what}: not one trace of each model process (pid, rank): without {missing}, beyond them {extra}"
+                f"{what}: not one trace of each model process (pid, rank, world size): without {missing}, beyond them {extra}"
             )
     routes = [json.loads(path.read_text()) for path in profile.glob("route_attrs/route_attrs.*.json")]
-    pids = [route.get("pid") for route in routes]
+    routes = [route for route in routes if route.get("pid") in ranks]
+    pids = [route["pid"] for route in routes]
     if Counter(pids) != Counter(list(ranks)):  # Counter(ranks) would take the ranks for counts
         wrong.append(f"route records of the pids {pids}, not one of each model process {sorted(ranks)}")
     for route in routes:
         pid, rank = route.get("pid"), route.get("rank")
-        if type(rank) is int and pid in ranks and rank != ranks[pid]:
+        if type(rank) is int and rank != ranks[pid]:
             wrong.append(f"the route record of pid {pid} says rank {rank}, its process record {ranks[pid]}")
     return wrong
 
@@ -1331,7 +1362,7 @@ def sample(run, plan, args, work):
             said_of_server = said_arguments(work / "profile/server/server.log", REPORTED[framework][0])
             replicas = int(said_of_server.get(REPLICAS[framework], "1"))
             ranks, unlike = ranks_of(records, plan["gpus"], replicas)
-            wrong += unlike or unlike_ranks(work / "profile", ranks)
+            wrong += unlike or unlike_ranks(work / "profile", ranks, plan["gpus"] // replicas)
         except (OSError, ValueError, KeyError, TypeError) as error:
             wrong.append(f"the traces and route records cannot be held to the ranks: {error}")
     # an AITER without the plugin interface is sampled only where the request says that the image's is meant
