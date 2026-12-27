@@ -877,7 +877,15 @@ def either(request, tmp_path):
     return request.param, Path(shutil.copytree(complete, tmp_path / "out", symlinks=True))
 
 
+def needs_aklr():
+    """Skips where the tree's AKLR cannot load. Admission of a whole sample loads it, which takes torch and pydantic:
+    the shepherd tests' job installs neither, and the job with CPU torch runs these files too."""
+    pytest.importorskip("pydantic")
+    pytest.importorskip("torch")
+
+
 def admit(out):
+    needs_aklr()
     record = out / "admission.json"
     code = admission.main([str(out / "plan.json"), str(out), str(record), "--tree", str(REPOSITORY)])
     document = json.loads(record.read_text())

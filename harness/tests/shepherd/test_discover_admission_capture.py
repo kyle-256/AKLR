@@ -427,6 +427,7 @@ def digests(out):
 
 def admitted(tmp_path, monkeypatch, framework, left_out=None):
     """One sample, sampled and then judged: (exit code of admission, the checks that did not pass, {id: why})."""
+    beside.needs_aklr()
     sampling = Evidence(tmp_path, monkeypatch, framework, left_out)
     stack = sampling.plan["aiter_stack"] == "stack"
     aiter = {"from": "stack", "commit": harness.STACK_COMMIT} if stack else {}
