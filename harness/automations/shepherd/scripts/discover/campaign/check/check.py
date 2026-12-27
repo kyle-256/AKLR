@@ -2911,6 +2911,12 @@ def wiring(pack, answer):
         needs = sorted({left_for(held) for held in asking if held}) if short else []
         if short and not needs:
             needs = ["unread"]
+        # a kernel beside a slow one that failed accuracy is said, and the point lacks more than speed
+        slow = [row for row in rows if row.get("status") == "not_qualified" and row.get("inaccurate")]
+        if "faster_kernel" in needs and slow:
+            needs = sorted({*needs, "accuracy"})
+        if failed := sorted({name for row in rows for name in row.get("inaccurate", ())}):
+            why = "; ".join(filter(None, [why, f"failed accuracy at these points: {', '.join(failed)}"]))
     except Exception as error:  # what cannot be read is neither ready nor known to be missing
         why = str(error) if isinstance(error, Unverified) else f"{type(error).__name__}: {str(error)[:160]}"
         needs = ["unread"]

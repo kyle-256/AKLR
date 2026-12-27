@@ -1011,6 +1011,53 @@ def test_the_work_left_is_of_the_claimed_call_first(tmp_path, monkeypatch, group
     assert got.get("needs", []) == needs
 
 
+@pytest.mark.parametrize(
+    "beside, status, inaccurate, unmeasured",
+    [
+        (None, "not_qualified", None, None),
+        ((3.0, "failed"), "not_qualified", ["k1"], None),
+        ((None, None), "not_measured", None, ["k1"]),
+    ],
+)
+def test_a_slow_kernel_is_not_all_that_is_said_of_its_point(tmp_path, beside, status, inaccurate, unmeasured):
+    """A faster kernel that failed accuracy is not counted as speed and is named; one nobody measured comes first."""
+    binding(tmp_path).one(MISSING)
+    tree = sys.modules["aklr_bind"].Tree()
+    held = next(c for c in tree.contracts if c.contract.contract_id == "gemm@1.0")
+    schema = next(s for _, s in tree.schemas_of(held)[0] if s.workloads)
+    there = schema.workloads[0]
+    kernels = [(1.02, "passed")] + ([beside] if beside else [])
+    tree.schemas[held.contract.op_package] = (
+        [
+            (
+                f"{n}.json",
+                schema.model_copy(
+                    update={
+                        "name": f"k{n}",
+                        "workloads": [there.model_copy(update={"speedup": speedup, "accuracy": accuracy})],
+                    }
+                ),
+            )
+            for n, (speedup, accuracy) in enumerate(kernels)
+        ],
+        [],
+    )
+    key = held.codec.to_fast_key(schema.point(there.axes))
+    found = tree.point(held, key, frozenset(), lambda names: set())
+    assert (found["status"], found["speedup"]) == (status, 1.02)
+    assert (found.get("inaccurate"), found.get("unmeasured")) == (inaccurate, unmeasured)
+
+
+def test_a_failed_kernel_beside_a_slow_one_is_more_than_a_matter_of_speed(tmp_path, monkeypatch):
+    world = binding(tmp_path)
+    next(check.bound(world.opened(), MISSING))
+    found = {"status": "not_qualified", "kernels": ["a", "b"], "speedup": 1.02, "threshold": 1.05}
+    monkeypatch.setattr(sys.modules["aklr_bind"].Tree, "point", lambda *_: found | {"inaccurate": ["b"]})
+    got = world.one(changed(MISSING, after_wiring="needs_points"))
+    assert got["needs"] == ["accuracy", "faster_kernel"]
+    assert "failed accuracy at these points: b" in got["points_note"]
+
+
 def test_a_declared_scenario_without_a_kernel_is_no_kernel(tmp_path):
     binding(tmp_path).one(MISSING)
     tree = sys.modules["aklr_bind"].Tree()
