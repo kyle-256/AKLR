@@ -84,7 +84,35 @@ HOLDS = {
     "doubted": "the analysis itself has doubts",
     "not_confirmed": "the independent review did not confirm it",
     "changed": "the second answer changed the verdict: the two rounds disagree",
+    "accuracy_failed": "the kernel at this point failed its accuracy check",
+    "points_unread": "what the schemas have for this call could not be read",
 }
+# what is left to do before a call is served, as the check read it from the schemas: (the short note a table shows, what
+# the report says of it, how to verify the work)
+LEFT = {
+    "kernel": (
+        "write a kernel or compile the point",
+        "no compiled kernel serves this point: a kernel has to be written, or the point of one compiled",
+        "Write the kernel or compile the point for these sizes, then measure it on one GPU",
+    ),
+    "measurement": (
+        "measure the kernel",
+        "a kernel is compiled at this point and is not measured: it has to be measured",
+        "Measure the kernel that is there for these sizes on one GPU",
+    ),
+    "warming": (
+        "register the kernel for warm-up",
+        "the kernel at this point is not registered for warm-up",
+        "Register the point for warm-up and see in the log that it is warmed",
+    ),
+    "faster_kernel": (
+        "needs a faster kernel, not a measurement",
+        "the kernel is measured here and is too slow: a faster kernel is needed, not a measurement",
+        "Write a faster kernel for these sizes and measure it on one GPU",
+    ),
+}
+# what is left that hands nothing out: the question is held
+HELD = {"accuracy": HOLDS["accuracy_failed"], "unread": HOLDS["points_unread"]}
 
 
 def plain(text):
@@ -281,9 +309,34 @@ def priority(which, gain):
     return "P2" if gain >= 0.01 else "P3"
 
 
+def left_of(question):
+    """(what is left to do, the rows of the points that are short, the check's words for it) over a question's entries."""
+    entries = question["originals"]
+    needs = sorted({need for one in entries for need in one.get("needs") or ()})
+    rows = [row for one in entries for row in one.get("points") or ()]
+    said = "; ".join(dict.fromkeys(one["points_note"] for one in entries if one.get("points_note")))
+    return needs, rows, said
+
+
+def slowness(rows):
+    """What was measured of the kernels that are too slow, each once."""
+    return list(
+        dict.fromkeys(
+            f"measured {row['speedup']:.2f} times the native kernel's speed, below the {row['threshold']} it has to reach"
+            for row in rows
+            if row.get("status") == "not_qualified" and row.get("speedup") is not None
+        )
+    )
+
+
 def list_of(question, holds, gain, facts, compared):
     """(the list a question belongs to, what is not compared yet). A question of several parts is handed out as one: a
     part whose kernel exists is compared first, also where another part still needs its kernel."""
+    needs, _, said = left_of(question)
+    if "accuracy" in needs:
+        holds["accuracy_failed"] = said or None
+    if "unread" in needs:
+        holds["points_unread"] = said or None
     is_whole = question.get("after_wiring") == "ready"
     exist = [one for one in question["originals"] if is_whole or one.get("after_wiring") == "ready"]
     if not exist:
@@ -316,6 +369,7 @@ def ranked(pack, merged, times, facts, compared):
                 "id": question["id"],
                 "verdict": question["verdict"],
                 "after_wiring": question.get("after_wiring"),
+                **({"needs": left_of(question)[0]} if left_of(question)[0] else {}),
                 "covers": question["covers"],
                 "share_of_kernel_time": question["share"],
                 "share_of_step": round(share, 6),
@@ -337,6 +391,11 @@ def ranked(pack, merged, times, facts, compared):
                 "args": one.get("args") or [],
                 "why_native": why_native(one),
                 "stack": stack_of(pack, question),
+                **(
+                    {"native_kernels": native_kernels(pack, question["covers"])}
+                    if left_of(question)[0]
+                    else {}
+                ),
                 "originals": question["originals"],
                 "review": question.get("review"),
                 "earlier": question.get("earlier") or [],
@@ -356,7 +415,11 @@ def marks_of(question, listed):
     work starts, by its author's word or by the reviewer's, and which questions count launches that this one counts."""
     said = {kind for one in question["settle_first"] for kind in (one["kind"], one["review_kind"])}
     kinds = sorted(said, key=SETTLE.index)
-    out = [f"settle first: {', '.join(kinds).replace('_', ' ')}"] if kinds else []
+    needs, rows, _ = left_of(question)
+    out = [LEFT[need][0] for need in needs if need in LEFT]
+    if slow := slowness(rows):
+        out.append("; ".join(slow))
+    out += [f"settle first: {', '.join(kinds).replace('_', ' ')}"] if kinds else []
     beside = {}
     for other in listed:
         if other is not question and (shared := share_launches(question, other)):
@@ -398,6 +461,65 @@ VERIFY = {
     "kernel": "Measure the kernel for these sizes on one GPU first: its error not above the native kernel's and no slower than "
     "it; then wire the route and compare the outputs and the step time",
 }
+
+
+def native_kernels(pack, covers):
+    """{item: the names of the native kernels it launches}, for those that name one."""
+    named = {
+        i: [kernel["name"] for kernel in read_in(pack, f"items/{i}.json").get("kernels", [])] for i in covers
+    }
+    return {i: names for i, names in named.items() if names}
+
+
+def left_lines(one, times, native):
+    """What is left to do for one entry, the points it is left at and the native kernels to hold a new one against."""
+    rows = one.get("points") or []
+    said = [LEFT[need][1] if need in LEFT else HELD[need] for need in one["needs"]]
+    if one.get("after_wiring_claimed") == "ready":
+        said.append("the answer said wiring alone serves it; the schemas do not bear that out")
+    out = [f"- **What is left to do**: {'; '.join(said + slowness(rows))}"]
+    if one.get("points_note"):
+        out.append(f"  - As the schemas have it: {plain(one['points_note'])}")
+    for row in rows:
+        facts = [f"contract {code(row['contract'])}", f"axes {code(json.dumps(row['axes']))}"]
+        facts += [f"dtypes {code(json.dumps(row['dtypes']))}", f"layout {code(row['layout'])}"]
+        if row.get("attrs"):
+            facts.append(f"attributes {code(json.dumps(row['attrs']))}")
+        facts.append(f"status {code(row['status'])}")
+        if row.get("kernels"):
+            facts.append(f"kernels {code(', '.join(row['kernels']))}")
+        out.append(f"  - Point: {', '.join(facts)}")
+    for i in one.get("covers") or []:
+        if i in native and i in times.items:
+            of = times.items[i]
+            a_step = of.get("launches_per_step")
+            out.append(
+                f"  - Native kernels to hold it against ({i}): {', '.join(code(name) for name in native[i])}; "
+                f"{of['us_per_step']:.0f} us a step, {of['one_launch_us_median']:.1f} us a launch"
+                + ("" if a_step is None else f", {a_step:g} launches a step")
+            )
+    return out
+
+
+def how_to_verify(question, which):
+    """The verification of a question: by what is left to do where the check said it, else by its list."""
+    needs, rows, _ = left_of(question)
+    work = [LEFT[need][2] for need in needs if need in LEFT]
+    if which != "kernel" or not work:
+        return VERIFY[which]
+    bar = sorted({row["threshold"] for row in rows if row.get("threshold")})
+    speed = (
+        f"at least {bar[-1]} times its speed" if bar else "faster than it by the margin the dispatch asks for"
+    )
+    then = (
+        "the route is there already: see in the log that the kernel serves"
+        if question["originals"][0]["verdict"] == "points_missing"
+        else "only then wire the route"
+    )
+    return (
+        f"{'. '.join(work)}: its error not above the native kernel's and {speed}; {then}, and compare the outputs and "
+        "the step time"
+    )
 
 
 def details(question, which, times):
@@ -511,14 +633,18 @@ def details(question, which, times):
             out.append(f"  - Argument mapping: {code(json.dumps(takeover['params'], ensure_ascii=False))}")
         out.append(f"- **Why it is not served now**: {why_native(one)}")
         note = one.get("after_wiring_note")
-        out.append(
-            "- **Once wired**: "
-            + (
-                "a measured point that passes exists and can serve"
-                if one.get("after_wiring") == "ready"
-                else "a kernel, a point or a measurement is missing" + (f" ({plain(note)})" if note else "")
+        if one.get("needs"):
+            out += left_lines(one, times, question["native_kernels"])
+        else:
+            out.append(
+                "- **Once wired**: "
+                + (
+                    "a measured point that passes exists and can serve"
+                    if one.get("after_wiring") == "ready"
+                    else "a kernel, a point or a measurement is missing"
+                    + (f" ({plain(note)})" if note else "")
+                )
             )
-        )
         out.append(f"- **Cost**: {plain(one.get('cost')) or 'not given'}")
         out.append(f"- **Risk**: {plain(one.get('risk')) or 'not given'}")
         if isinstance(one.get("numerics"), dict):
@@ -540,7 +666,7 @@ def details(question, which, times):
     if question["not_compared"]:
         out.append(f"- **Not compared yet**: {plain(question['not_compared'])}")
     if which in VERIFY:
-        out.append(f"- **How to verify**: {VERIFY[which]}")
+        out.append(f"- **How to verify**: {how_to_verify(question, which)}")
     if question["stack"]:
         frames = "\n".join(f"{file}:{line} {function}" for file, line, function in question["stack"])
         out += [
