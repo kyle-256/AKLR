@@ -268,8 +268,12 @@ not pass: no launch or AITER block in the manifest, a server that did not print 
 from the run records and from the line in which each server prints its arguments. The baseline is the two runs `1-A` and
 `2-A` with every request done; each server has to show the command it was started with, option by option; and the captured
 server may differ from a measured one only in the port, the random seed, the profiler's switch and configuration and the
-key of its control calls. An option vLLM leaves out because the command gives its default (`--tensor-parallel-size 1`)
-is recorded as unproven, not as alike. The AITER is held the same way: the preflight's record, the check made again on
+key of its control calls. vLLM leaves out an option whose value is its default (`--tensor-parallel-size 1`,
+`--moe-backend auto`). Such an option passes only where the sample's own vLLM sources give the command's value as that
+default, and the record says that the logs cannot show it, and which files and lines do (`engine_defaults.py`). The
+sources are read as syntax trees, not run. A default is read only where it is a literal, `Field(default=literal)` or
+`OtherClass.field` followed at most twice, and every place that gives it has to say the same; anything else (an option the
+sources do not register, a computed or factory default, two different defaults) cannot be verified. The AITER is held the same way: the preflight's record, the check made again on
 the machine and what was found installed have to name one source, version and commit. Of a plan of more than one card,
 the processes' own records (`capture/processes/`) have to name one process a card, each with its rank, its world size
 and one card, and each phase's traces of each kind of window and each graph's captures have to be one of each of those

@@ -27,7 +27,7 @@ pytest.importorskip(
 
 import test_discover_admission as beside  # noqa: E402
 import test_discover_capture as harness  # noqa: E402
-from discover import admission, capture  # noqa: E402
+from discover import admission, capture, engine_defaults  # noqa: E402
 
 PROCESS_RECORD = REPOSITORY / "benchmarks/workload/process_record"
 
@@ -117,27 +117,34 @@ def printed(framework, beside):
     return BASE[framework] | beside
 
 
+@pytest.fixture(scope="module")
+def sources(tmp_path_factory):
+    """A vLLM sample's sources with the parser, for an option that vLLM does not print."""
+    return engine_defaults.Sources(beside.write_parser_sources(tmp_path_factory.mktemp("sources")))
+
+
 @pytest.mark.parametrize("framework, words, beside, good", pairs())
-def test_admission_reads_a_statement_as_it_is_meant(framework, words, beside, good):
+def test_admission_reads_a_statement_as_it_is_meant(sources, framework, words, beside, good):
     command = [*SERVE[framework].split(), *words.split()]
     said = {name: repr(value) for name, value in printed(framework, beside).items()}
-    differs, untold, _ = admission.command_shown(framework, command, said)
+    differs, untold, _ = admission.command_shown(framework, command, said, sources=sources)
     assert (not differs and not untold) is good, (differs, untold)
 
 
-def unproven_by_admission(framework, command, said, draft=None):
+def unproven_by_admission(framework, command, said, sources=None, draft=None):
     shown = {name: repr(value) for name, value in said.items()}
-    return sorted(one.split("=")[0] for one in admission.command_shown(framework, command, shown, draft)[2])
+    found = admission.command_shown(framework, command, shown, draft, sources)
+    return sorted(one.split("=")[0] for one in found[2])
 
 
 @pytest.mark.parametrize("framework, words, beside, good", pairs())
-def test_the_sampling_program_reads_it_the_same(tmp_path, framework, words, beside, good):
+def test_the_sampling_program_reads_it_the_same(tmp_path, sources, framework, words, beside, good):
     command = [*SERVE[framework].split(), *words.split()]
     said = printed(framework, beside)
     result = harness.compared(tmp_path, said, said, said, command=command, framework=framework)
     assert (result["verdict"] == "same") is good, result
     if good:
-        assert result["unproven"] == unproven_by_admission(framework, command, said)
+        assert result["unproven"] == unproven_by_admission(framework, command, said, sources)
 
 
 # the architectures of the draft's config.json, what the server states for NEXTN, whether that is the command's
@@ -347,6 +354,8 @@ class Evidence(harness.Sampling):
     def _profile(self, out, work):
         written = self._synthetic().write(self.root / "synthetic", self.tree)
         shutil.copytree(written, out)
+        if self.framework == "vllm":  # the served sources hold the parser, whose defaults admission reads
+            beside.write_parser_sources(out / "sources/vllm")
         results = self._results(work, "captured")
         profiled = {"arguments": [], "env": {"TORCH_PROFILER_DIR": str(out / "traces")}}
         if self.framework == "sglang":

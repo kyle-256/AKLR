@@ -16,7 +16,7 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 SCRIPTS = REPOSITORY / "harness" / "automations" / "shepherd" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from discover import admission, gates, registry, verdicts  # noqa: E402
+from discover import admission, engine_defaults, gates, registry, verdicts  # noqa: E402
 
 NEEDED = ("evidence/check.py", "evidence/tests/synthetic.py", "evidence/tests/synthetic_vllm.py")
 MISSING = [name for name in NEEDED if not (SCRIPTS / "discover" / name).is_file()]
@@ -83,6 +83,280 @@ def test_only_the_listed_arguments_may_differ():
     assert admission.served_apart("vllm", {"random_seed": "1"}, {"random_seed": "2"}) == ["random_seed"]
 
 
+# A parser laid out as vLLM's is, as far as the defaults of its arguments go. It is read, never run.
+PARSER_SOURCES = {
+    "vllm/engine/arg_utils.py": """\
+class EngineArgs:
+    tensor_parallel_size: int = ParallelConfig.tensor_parallel_size
+    data_parallel_size: int = ParallelConfig.data_parallel_size
+    moe_backend: str = KernelConfig.moe_backend
+
+    @staticmethod
+    def add_cli_args(parser):
+        parallel_kwargs = get_kwargs(ParallelConfig)
+        parser.add_argument("--tensor-parallel-size", "-tp", **parallel_kwargs["tensor_parallel_size"])
+        parser.add_argument("--data-parallel-size", "-dp", **parallel_kwargs["data_parallel_size"])
+        kernel_kwargs = get_kwargs(KernelConfig)
+        moe_backend_kwargs = kernel_kwargs["moe_backend"]
+        moe_backend_kwargs["type"] = str
+        parser.add_argument("--moe-backend", **moe_backend_kwargs)
+        parser.add_argument("--enable-autotune", **kernel_kwargs["enable_autotune"])
+        return parser
+""",
+    "vllm/entrypoints/common/cli_args.py": """\
+class FrontendArgs:
+    response_role: str | None = None
+
+    @classmethod
+    def add_cli_args(cls, parser):
+        frontend_kwargs = get_kwargs(cls)
+        frontend_kwargs = cls._customize_cli_kwargs(frontend_kwargs)
+        for key, value in frontend_kwargs.items():
+            parser.add_argument(f"--{key.replace('_', '-')}", **value)
+        return parser
+
+    @classmethod
+    def _customize_cli_kwargs(cls, frontend_kwargs):
+        frontend_kwargs["response_role"]["type"] = str
+        return frontend_kwargs
+
+
+def make_arg_parser(parser):
+    parser.add_argument("model_tag", nargs="?")
+    parser.add_argument("--headless", action="store_true", default=False)
+    parser.add_argument("--api-server-count", type=int, default=2)
+    parser = FrontendArgs.add_cli_args(parser)
+    parser = EngineArgs.add_cli_args(parser)
+    return parser
+""",
+    "vllm/config/parallel.py": """\
+class ParallelConfig:
+    tensor_parallel_size: int = Field(default=1, ge=1)
+    data_parallel_size: int = 1
+""",
+    "vllm/config/kernel.py": """\
+class KernelConfig:
+    moe_backend: str = "auto"
+    enable_autotune: bool = False
+""",
+}
+
+
+def write_parser_sources(folder):
+    """A sample's sources/vllm with the parser above in it; its defaults: tensor_parallel_size and data_parallel_size 1,
+    moe_backend "auto"."""
+    for name, text in PARSER_SOURCES.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    return folder
+
+
+def rewritten(folder, file, old, new):
+    text = (folder / file).read_text()
+    assert old in text, old
+    (folder / file).write_text(text.replace(old, new, 1))
+
+
+ENGINE, KERNEL = "vllm/engine/arg_utils.py", "vllm/config/kernel.py"
+
+
+@pytest.mark.parametrize(
+    "option, words, value",
+    [
+        ("moe_backend", ["auto"], "auto"),
+        ("tensor_parallel_size", ["1"], 1),
+        ("data_parallel_size", ["1"], 1),
+        ("no_enable_autotune", [], False),
+        ("api_server_count", ["2"], 2),
+        ("response_role", ["None"], None),
+    ],
+)
+def test_a_default_is_read_from_the_sample_sources(tmp_path, option, words, value):
+    sources = engine_defaults.Sources(write_parser_sources(tmp_path))
+    if (
+        value is None
+    ):  # None is no word of a command: what the engine makes of "None" is not read from a default
+        with pytest.raises(engine_defaults.Unread, match="not the default"):
+            engine_defaults.unprinted(sources, option, words)
+        return
+    proof = engine_defaults.unprinted(sources, option, words)
+    assert (proof["option"], proof["value"]) == (option, value)
+    assert all(re.fullmatch(r"vllm/[\w/]+\.py:\d+", place) for place in proof["sources"]), proof
+    assert len(proof["sources"]) >= 1
+
+
+def test_a_default_names_every_file_and_line_it_was_read_from(tmp_path):
+    sources = engine_defaults.Sources(write_parser_sources(tmp_path))
+    assert engine_defaults.unprinted(sources, "moe_backend", ["auto"])["sources"] == [
+        "vllm/engine/arg_utils.py:14",  # the argument's registration
+        "vllm/config/kernel.py:2",  # the config class's field
+        "vllm/engine/arg_utils.py:4",  # EngineArgs' own field, which refers to it
+    ]
+
+
+def refers(*chain):
+    """Classes A, B, ... whose field each refers to the next, the last one saying the value."""
+    return "".join(f"class {name}:\n    x: str = {value}\n\n\n" for name, value in chain)
+
+
+REFUSED = {
+    "the command gives another value": ("moe_backend", ["triton"], [], "not the default"),
+    "the command gives another number": ("tensor_parallel_size", ["4"], [], "not the default"),
+    "a flag that is not the default": ("enable_autotune", [], [], "not the default"),
+    "a switch that is off without it": ("headless", [], [], "not the default"),
+    "a value written as a variable": ("moe_backend", ["${BACKEND}"], [], "can be held"),
+    "a value written as JSON": ("moe_backend", ["{}"], [], "can be held"),
+    "the field has another name": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, "moe_backend: str", "backend_of_moe: str")],
+        "declares no field moe_backend",
+    ),
+    "the argument has another name": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, '"--moe-backend"', '"--moe-kernel"')],
+        "no argument",
+    ),
+    "the default is an operation": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', '"au" + "to"')],
+        "not a written value",
+    ),
+    "the default is a module's constant": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "AUTO")],
+        "not a written",
+    ),
+    "the default is a call": ("moe_backend", ["auto"], [(KERNEL, '"auto"', "choose()")], "made by a call"),
+    "the default is a factory": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "Field(default_factory=str)")],
+        "made by a call",
+    ),
+    "the field has no default": ("moe_backend", ["auto"], [(KERNEL, ' = "auto"', "")], "no default"),
+    "the default is three references away": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "A.x\n\n\n" + refers(("A", "B.x"), ("B", "C.x"), ("C", '"auto"')))],
+        "more than 2 references",
+    ),
+    "the references go round": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "A.x\n\n\n" + refers(("A", "KernelConfig.moe_backend")))],
+        "refers back",
+    ),
+    "a reference leads nowhere": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "Elsewhere.x")],
+        "no class named",
+    ),
+    "two classes have the name": (
+        "moe_backend",
+        ["auto"],
+        [
+            (
+                KERNEL,
+                "class KernelConfig:",
+                'class KernelConfig:\n    moe_backend: str = "auto"\n\n\nclass KernelConfig:',
+            )
+        ],
+        "2 classes named",
+    ),
+    "add_argument writes another default": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, "**moe_backend_kwargs)", '**{**moe_backend_kwargs, "default": "triton"})')],
+        "different defaults",
+    ),
+    "EngineArgs says another default": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, "moe_backend: str = KernelConfig.moe_backend", 'moe_backend: str = "triton"')],
+        "different defaults",
+    ),
+    "the keywords are given another default": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, 'moe_backend_kwargs["type"] = str', 'moe_backend_kwargs["default"] = "triton"')],
+        "different defaults",
+    ),
+    "the keywords are changed by a call": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, 'moe_backend_kwargs["type"] = str', "moe_backend_kwargs.update(other)")],
+        "by a call",
+    ),
+    "the keywords are handed to a call": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, 'moe_backend_kwargs["type"] = str', "adjust(moe_backend_kwargs)")],
+        "hands the argument's keywords",
+    ),
+    "the parser's default is set afterwards": (
+        "moe_backend",
+        ["auto"],
+        [
+            (
+                ENGINE,
+                "        return parser",
+                '        parser.set_defaults(moe_backend="triton")\n        return parser',
+            )
+        ],
+        "sets defaults",
+    ),
+    "it is registered twice": (
+        "moe_backend",
+        ["auto"],
+        [
+            (
+                ENGINE,
+                "        return parser",
+                '        parser.add_argument("--moe-backend", default="auto")\n        return parser',
+            )
+        ],
+        "more than once",
+    ),
+    "a name is computed": (
+        "moe_backend",
+        ["auto"],
+        [
+            (
+                ENGINE,
+                "        return parser",
+                '        parser.add_argument(f"--{other}", default=1)\n        return parser',
+            )
+        ],
+        "is computed",
+    ),
+    "the file cannot be parsed": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, "class EngineArgs:", "class (")],
+        "parsed",
+    ),
+}
+
+
+@pytest.mark.parametrize("option, words, edits, why", REFUSED.values(), ids=REFUSED)
+def test_a_default_that_cannot_be_read_one_way_shows_nothing(tmp_path, option, words, edits, why):
+    folder = write_parser_sources(tmp_path)
+    for file, old, new in edits:
+        rewritten(folder, file, old, new)
+    with pytest.raises(engine_defaults.Unread, match=why):
+        engine_defaults.unprinted(engine_defaults.Sources(folder), option, words)
+
+
+def test_a_sample_without_the_parser_s_sources_shows_nothing(tmp_path):
+    with pytest.raises(engine_defaults.Unread, match="cannot be read"):
+        engine_defaults.unprinted(engine_defaults.Sources(tmp_path), "moe_backend", ["auto"])
+
+
 VLLM_SAID = {
     "model": "'/m'",
     "served_model_name": "['a/b']",
@@ -102,11 +376,29 @@ VLLM_SAID = {
         ("--enforce-eager", 0, 1, []),
         ("--tensor-parallel-size 1", 0, 0, ["tensor_parallel_size=1"]),
         ("--tensor-parallel-size 2", 0, 1, []),
+        ("--moe-backend auto", 0, 0, ["moe_backend=auto"]),
+        ("--moe-backend triton", 0, 1, []),
+        ("--no-enable-autotune", 0, 0, ["no_enable_autotune"]),
     ],
 )
-def test_a_statement_has_to_show_the_command(words, differs, untold, unprinted):
-    got = admission.command_shown("vllm", ["vllm", "serve", "${MODEL}", *words.split()], VLLM_SAID)
+def test_a_statement_has_to_show_the_command(tmp_path, words, differs, untold, unprinted):
+    command = ["vllm", "serve", "${MODEL}", *words.split()]
+    sources, proofs = engine_defaults.Sources(write_parser_sources(tmp_path)), {}
+    got = admission.command_shown("vllm", command, VLLM_SAID, sources=sources, proofs=proofs)
     assert (len(got[0]), len(got[1]), got[2]) == (differs, untold, unprinted), got
+    assert sorted(proofs) == sorted(one.split("=")[0] for one in unprinted)
+
+
+def test_without_the_sources_an_option_that_is_not_printed_shows_nothing():
+    got = admission.command_shown("vllm", ["vllm", "serve", "--tensor-parallel-size", "1"], VLLM_SAID)
+    assert got[1] == ["tensor_parallel_size is not printed"] and got[2] == []
+
+
+def test_sglang_prints_every_argument_so_no_source_stands_in_for_one(tmp_path):
+    sources = engine_defaults.Sources(write_parser_sources(tmp_path))
+    said = {"model_path": "'/m'", "tp_size": "1", "ep_size": "1", "dp_size": "1"}
+    got = admission.command_shown("sglang", ["s", "--moe-backend", "auto"], said, sources=sources)
+    assert "moe_backend is not printed" in got[1] and got[2] == []
 
 
 SGLANG_SAID = {
@@ -451,6 +743,8 @@ def build(framework, out):
     synthetic = builder("synthetic")
     made = synthetic if framework == "sglang" else builder("synthetic_vllm")
     capture = made.write(out, REPOSITORY)
+    if framework == "vllm":  # what alone shows that an option vLLM did not print is its default
+        write_parser_sources(capture / "sources/vllm")
     (out / "step_time.json").unlink(missing_ok=True)
     commit = synthetic.commit_of(REPOSITORY) or "0" * 40
     workload, concurrency = made.WORKLOAD, 48
@@ -665,6 +959,12 @@ def test_a_complete_sample_passes_all_seven(either):
     # vLLM prints what differs from its default; the one option that cannot be seen so is said to be unproven
     unproven = document["recorded"].get("launch_the_logs_cannot_prove")
     assert unproven == (["tensor_parallel_size=1"] if framework == "vllm" else None)
+    shown = document["recorded"].get("defaults_the_sample_sources_show")
+    if framework == "vllm":
+        assert [(one["option"], one["value"]) for one in shown] == [("tensor_parallel_size", 1)]
+        assert "vllm/config/parallel.py:2" in shown[0]["sources"]
+    else:
+        assert shown is None
 
 
 @needs_parts
@@ -899,6 +1199,30 @@ def test_one_thing_wrong_keeps_the_sample_out(sample, change, failing, why):
 
 def test_every_check_has_a_sample_it_keeps_out():
     assert set().union(*(failing for _, failing, _ in ONE_WRONG)) == set(ALL)
+
+
+@needs_parts
+@pytest.mark.parametrize(
+    "file, old, new, why",
+    [
+        ("vllm/config/parallel.py", "tensor_parallel_size: int", "tp: int", "declares no field"),
+        ("vllm/config/parallel.py", "default=1, ge=1", "default=2, ge=1", "not the default"),
+        ("vllm/config/parallel.py", "Field(default=1, ge=1)", "len(devices)", "made by a call"),
+        ("vllm/engine/arg_utils.py", None, None, "cannot be read"),
+    ],
+)
+def test_an_option_vllm_did_not_print_needs_the_sample_s_sources(
+    complete_vllm, tmp_path, file, old, new, why
+):
+    out = Path(shutil.copytree(complete_vllm, tmp_path / "out", symlinks=True))
+    if old is None:
+        (out / "capture/sources/vllm" / file).unlink()
+    else:
+        rewritten(out / "capture/sources/vllm", file, old, new)
+    said, noted = one_check(admission.baseline_present, out)
+    # the manifest, written where the option was accepted, is said to disagree as well
+    assert "cannot be verified: " in said and "tensor_parallel_size is not printed" in said, said
+    assert why in said and "defaults_the_sample_sources_show" not in noted, said
 
 
 @needs_parts

@@ -29,7 +29,9 @@ only the first passes:
   - the baseline is the two measured runs 1-A and 2-A, each with its server log and a result with every request done
   - the commands and the environments the two runs recorded are the same
   - what each server printed of itself shows the command it was started with, option by option; a value written as
-    ${...} or as JSON only has to be there
+    ${...} or as JSON only has to be there. vLLM leaves out an option whose value is its default: such an option passes
+    only where the sample's own vLLM sources give that value as the default (engine_defaults.py), and the record says
+    which files and lines, since the logs cannot show it
   - the captured server and each measured one printed the same, but for the arguments listed below
 The served AITER is held against three records: the dependency check made before dispatch (preflight.json), the one
 made on the machine before anything was installed (manifest.json, aiter.dependency_check) and what was found installed
@@ -53,7 +55,7 @@ import re
 import sys
 from pathlib import Path
 
-from discover import gates, registry, verdicts
+from discover import engine_defaults, gates, registry, verdicts
 
 HERE = Path(__file__).resolve().parent
 # the measured runs a baseline is made of
@@ -112,8 +114,6 @@ REWRITTEN = {"vllm": set(), "sglang": {"mem_fraction_static"}}
 GEMMA4_DRAFTS = {"Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM"}
 # the algorithms, as printed, whose handler makes the draft tokens the steps and one where top-k is one
 LINEAR_WIDTH = {"'EAGLE'", "'EAGLE3'", "'STANDALONE'"}
-# options vLLM leaves out because the command gives their default: the log cannot prove them, and the record says so
-UNPRINTED = {"vllm": {"tensor_parallel_size": ["1"]}, "sglang": {}}
 # a quoted string, or the text an object prints of itself (<...>), in the order they come
 TOKENS = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|<(?:[^<>]|<[^<>]*>)*>""")
 COLOUR = re.compile(r"\x1b\[[0-9;]*m")
@@ -305,9 +305,11 @@ def other_spellings(framework, name, word, said):
     return []
 
 
-def command_shown(framework, command, said, draft=None):
+def command_shown(framework, command, said, draft=None, sources=None, proofs=None):
     """How far a server's statement shows that it was started with ``command``: (what it contradicts, what it cannot
-    show, what the command gives that the statement cannot prove: not printed, or put over by the engine)."""
+    show, what the command gives that the statement cannot prove: not printed, or put over by the engine). ``sources``:
+    the sample's vLLM sources, which alone can show that an option vLLM did not print is its default; ``proofs`` is
+    filled with where they show it."""
     differs, untold, unprinted = [], [], []
     for names in REQUIRED[framework]:
         if all(said.get(name) in (None, "None", "''") for name in names):
@@ -322,10 +324,18 @@ def command_shown(framework, command, said, draft=None):
         if name is None and not words and option.startswith("no_"):
             name, off = field_of(framework, option[3:], said), True
         if name not in said:
-            if option in UNPRINTED[framework] and words == UNPRINTED[framework][option]:
-                unprinted.append(f"{option}={words[0]}")
-            else:
+            # only vLLM leaves an argument out, where it is the default; SGLang prints every one
+            if framework != "vllm" or sources is None:
                 untold.append(f"{option} is not printed")
+                continue
+            try:
+                proof = engine_defaults.unprinted(sources, option, words)
+            except engine_defaults.Unread as why:
+                untold.append(f"{option} is not printed, and {why}")
+                continue
+            unprinted.append(f"{option}={' '.join(words)}" if words else option)
+            if proofs is not None:
+                proofs[option] = proof
             continue
         if name in REWRITTEN[framework] or any("${" in word or word.startswith(("{", "[")) for word in words):
             continue
@@ -483,14 +493,17 @@ def baseline_present(run):
     repetitions = measured_runs(run, differs, untold)
     servers = [("the captured server", run.out / "capture/server/server.log", command)]
     servers += [(path.name, path / "server.log", their_command) for path in repetitions]
-    said = {}
+    said, proofs = {}, {}
+    sources = engine_defaults.Sources(run.out / "capture/sources/vllm") if run.framework == "vllm" else None
     for name, log, started in servers:
         try:
             said[name] = server_arguments(run.framework, log)
         except Failed as failed:
             untold.append(f"{name}: {failed}")
             continue
-        against, unknown, left_out = command_shown(run.framework, started, said[name], draft_config(run))
+        against, unknown, left_out = command_shown(
+            run.framework, started, said[name], draft_config(run), sources, proofs
+        )
         differs += [f"{name}: {one}" for one in against]
         untold += [f"{name}: {one}" for one in unknown]
         unprinted |= set(left_out)
@@ -510,6 +523,8 @@ def baseline_present(run):
 
     if unprinted:
         run.recorded["launch_the_logs_cannot_prove"] = sorted(unprinted)
+    if proofs:  # engine defaults: the logs cannot show them, the sample's own sources do
+        run.recorded["defaults_the_sample_sources_show"] = [proofs[option] for option in sorted(proofs)]
     agreed(differs, untold)
     return f"{len(repetitions)} repetitions, launched and served alike", {"repetitions": len(repetitions)}
 
