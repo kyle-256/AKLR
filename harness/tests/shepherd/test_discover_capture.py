@@ -110,6 +110,10 @@ def checkout(root):
     )
     write(root / "stack.json", (REPOSITORY / "stack.json").read_text())
     write(root / "benchmarks/workload/preflight.py", PREFLIGHT)
+    cli = Path(
+        "benchmarks/workload/__main__.py"
+    )  # read for the switches it takes; the commands are this repository's
+    write(root / cli, (REPOSITORY / cli).read_text())
     record = PROCESS_RECORD / "ps_process_record.py"
     if record.is_file():
         write(root / record.relative_to(REPOSITORY), record.read_text())
@@ -321,6 +325,7 @@ class Sampling:
             "measure": {},
         }  # what a server says of its arguments beside the common ones
         self.ran = []
+        self.asked = []  # what the sampling is asked for beside its files
         self.fail = None
         # what the server of a failing command leaves in its log
         self.last_words = "the server's last words\n"
@@ -515,6 +520,7 @@ class Sampling:
         asked = write(self.out / "preflight_request.json", json.dumps(asked | request))
         argv = [plan, self.out, "--tree", self.tree, "--request", asked, "--tracelens", self.tracelens]
         argv += ["--warm-cache", self.warm] if self.warm else []
+        argv += self.asked
         return capture.main([str(word) for word in argv])
 
     def said(self):
@@ -2685,3 +2691,143 @@ def test_a_run_that_stops_still_saves_what_was_built(warming):
     warming.fail = "measure"
     stops(warming, "baseline", "exit code 1")
     assert warming.said()["warm_cache"]["saved"]["entries"]["aklr-kernels/hip"] == 1
+
+
+DISPATCH = {"AKLR_TRACE", "AKLR_EXPORT", "AKLR_EXPORT_DIR"}
+
+
+def started(monkeypatch):
+    """(its log, its AKLR variables) of each server a run starts."""
+    from e2e_perf import runtime
+
+    seen, real = [], runtime.start_server
+
+    def start_server(command, env, log, cwd=None):
+        seen.append((Path(log), {name: value for name, value in env.items() if name.startswith("AKLR_")}))
+        return real(command, env, log, cwd)
+
+    monkeypatch.setattr(runtime, "start_server", start_server)
+    return seen
+
+
+def said_of(reason):
+    result = "served" if reason == "-" else "fallback"
+    return (
+        f"[aklr op] pid=7 contract=moe@1.0 scenario=moe point=n=8 result={result} kernel=- reason={reason}\n"
+    )
+
+
+def dispatching(sampling, profiled="-", timed="-", records="{}\n"):
+    """Both servers log one dispatch, with the reason given (None: no line), and the profiled one writes ``records``."""
+    sampling.asked = ["--dispatch-records"]
+
+    def say(log, reason):
+        if reason is not None:
+            with open(log, "a") as lines:
+                lines.write(said_of(reason))
+
+    def of_the_profiled(out):
+        say(out / "server/server.log", profiled)
+        write(out / "call_records/calls.pid7.run.jsonl", records)
+
+    def of_the_timed(out):
+        for log in out.glob("repetitions/*/server.log"):
+            say(log, timed)
+
+    sampling.tamper = {"profile": of_the_profiled, "measure": of_the_timed}
+
+
+def recorded(sampling):
+    return json.loads((sampling.out / "capture/manifest.json").read_text())["dispatch_records"]
+
+
+@needs_187
+def test_no_server_logs_or_keeps_its_dispatches_unless_asked(sampling, monkeypatch):
+    seen = started(monkeypatch)
+    assert sampling.run() == 0
+    assert len(seen) == 3  # the profiled server and two timed ones
+    assert not any(DISPATCH & set(env) for _, env in seen)
+    assert not {"--trace-dispatch", "--call-records"} & {
+        word for _, words, _ in sampling.ran for word in words
+    }
+    assert recorded(sampling) == {"on": False}
+    assert "extra_env" not in json.loads((sampling.out / "capture/results.json").read_text())
+
+
+@needs_187
+def test_both_servers_log_their_dispatches_and_the_profiled_one_alone_keeps_them(sampling, monkeypatch):
+    seen = started(monkeypatch)
+    dispatching(sampling)
+    assert sampling.run() == 0
+    (first, profiled), *timed = seen
+    assert (profiled["AKLR_TRACE"], profiled["AKLR_EXPORT"]) == ("op", "1")
+    assert Path(profiled["AKLR_EXPORT_DIR"]) == first.parents[1] / "call_records"
+    assert [sorted(DISPATCH & set(env)) for _, env in timed] == [["AKLR_TRACE"]] * 2
+    assert recorded(sampling) == {"on": True, "compared": "same", "distinct": 1, "records": "call_records"}
+    assert (sampling.out / "capture/call_records/calls.pid7.run.jsonl").read_text() == "{}\n"
+    assert sampling.said()["warnings"] == []
+
+
+@needs_187
+def test_records_of_a_server_that_dispatches_otherwise_are_not_the_samples(sampling):
+    dispatching(sampling, profiled="no_workload")
+    assert sampling.run() == 0  # the rest of the sample is judged as before
+    said = recorded(sampling)
+    assert said["compared"] == "differs" and "records" not in said
+    assert said["only_profiled"] == ["moe@1.0 moe fallback no_workload"]
+    assert said["only_timed"] == ["moe@1.0 moe served -"]
+    assert not (sampling.out / "capture/call_records").exists()
+    assert (sampling.out / "logs/call_records_not_the_services/calls.pid7.run.jsonl").is_file()
+    assert "were not held to the timed server" in sampling.said()["warnings"][-1]
+
+
+@needs_187
+@pytest.mark.parametrize("silent", ["profiled", "timed"])
+def test_records_that_could_not_be_held_to_the_timed_server_say_so(sampling, silent):
+    dispatching(sampling, **{silent: None})
+    assert sampling.run() == 0
+    said = recorded(sampling)
+    assert said["compared"] == "unchecked" and silent in said["why"]
+    assert said["records"] == "call_records" and (sampling.out / "capture/call_records").is_dir()
+    assert "were not held to the timed server" in sampling.said()["warnings"][-1]
+
+
+@needs_187
+def test_records_over_their_limit_are_left_out(sampling, monkeypatch):
+    monkeypatch.setattr(capture.dispatch_records, "RECORDS_LIMIT", 2)
+    dispatching(sampling)
+    assert sampling.run() == 0
+    assert recorded(sampling)["records_left_out"] == "3 bytes, over the limit of 2"
+    assert not (sampling.out / "capture/call_records").exists()
+
+
+@needs_187
+def test_nothing_is_turned_on_where_a_plugin_reads_the_export_flag(sampling, monkeypatch):
+    write(
+        sampling.tree / "aklr/plugins/sglang/route.py",
+        "from aklr.core.platform import env\nX = env.AKLR_EXPORT\n",
+    )
+    git(sampling.tree, "add", "-A")
+    git(sampling.tree, "commit", "-qm", "a route that reads it")
+    sampling.plan["commit"] = git(sampling.tree, "rev-parse", "HEAD")
+    seen = started(monkeypatch)
+    sampling.asked = ["--dispatch-records"]
+    assert sampling.run() == 0
+    assert not any(DISPATCH & set(env) for _, env in seen)
+    assert recorded(sampling) == {
+        "on": False,
+        "why": "a plugin this server loads reads AKLR_EXPORT: aklr/plugins/sglang/route.py:2",
+    }
+    assert any(warning.startswith("no dispatch records") for warning in sampling.said()["warnings"])
+
+
+@needs_187
+def test_nothing_is_turned_on_in_a_tree_whose_workload_does_not_take_the_switches(sampling, monkeypatch):
+    write(sampling.tree / "benchmarks/workload/__main__.py", 'command.add_argument("--route-record")\n')
+    git(sampling.tree, "commit", "-qam", "an older workload")
+    sampling.plan["commit"] = git(sampling.tree, "rev-parse", "HEAD")
+    seen = started(monkeypatch)
+    sampling.asked = ["--dispatch-records"]
+    assert sampling.run() == 0
+    assert not any(DISPATCH & set(env) for _, env in seen)
+    assert recorded(sampling)["on"] is False and "does not take --trace-dispatch" in recorded(sampling)["why"]

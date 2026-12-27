@@ -49,7 +49,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
-from discover import warm_cache
+from discover import dispatch_records, warm_cache
 from discover.new_sample import RESOLVE
 
 PLAN_SCHEMA = "discover-new-sample-plan/1"
@@ -1265,8 +1265,55 @@ def copy_files(source, target, only=None):
                 raise ValueError(f"{path.relative_to(source)} is neither a file nor a directory")
 
 
+def keep_records(run, work, records):
+    """Hold the two servers' dispatch lines to one another, and leave the profiled server's call records in its output
+    for the sample only if they may stand for the service: ``records`` says which, and why not."""
+
+    def lines(top, wanted):
+        for relative, file in plain_files(top):
+            if relative.name == "server.log" and wanted(relative.parts):
+                yield from (line.decode(errors="replace") for line in file)
+
+    profiled = lines(work / "profile", lambda parts: parts[0] == "server")
+    records |= dispatch_records.compare(
+        profiled, lines(work / "baseline", lambda parts: parts[0] == "repetitions")
+    )
+    top = work / "profile" / dispatch_records.RECORDS
+    sizes = [os.fstat(file.fileno()).st_size for _, file in plain_files(top)]  # none where top is a link
+    size, left_out = sum(sizes), None
+    if not sizes:
+        left_out = "the profiled server wrote none"
+    elif size > dispatch_records.RECORDS_LIMIT:
+        left_out = f"{size} bytes, over the limit of {dispatch_records.RECORDS_LIMIT}"
+    elif records["compared"] == "differs":
+        left_out = "the two servers dispatch differently; kept with the run's logs alone"
+        for relative, file in plain_files(top):
+            save_file(file, run.logs / "call_records_not_the_services" / relative)
+    if left_out:
+        records["records_left_out"] = left_out
+        if top.is_symlink() or not top.is_dir():
+            top.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(top)
+    else:
+        records["records"] = dispatch_records.RECORDS
+    if records["compared"] != "same":
+        why = records.get("why", "they differ")
+        run.said["warnings"].append(f"the call records were not held to the timed server: {why}")
+
+
 def assemble(
-    work, out, framework, aiter, launch, commit, tracelens, warm=None, unchecked=(), registered=None
+    work,
+    out,
+    framework,
+    aiter,
+    launch,
+    commit,
+    tracelens,
+    warm=None,
+    unchecked=(),
+    registered=None,
+    records=None,
 ):
     """Write <out>/baseline and then <out>/capture, each whole or not at all. ``registered``: (what the plan took of
     a runner's registration, its digest); the sample holds it, as whoever reads the sample does not have that file."""
@@ -1279,6 +1326,7 @@ def assemble(
     added = {"aiter": aiter, "launch": launch, "tracelens_commit": tracelens}
     added |= {"warm_cache": warm} if warm else {}
     added |= {"graphs_unchecked": list(unchecked)} if unchecked else {}
+    added |= {"dispatch_records": records} if records else {}
     if registered:
         record, sha256 = registered
         (capture / "registered").mkdir()
@@ -1461,6 +1509,12 @@ def sample(run, plan, args, work):
         raise Stopped("setup", f"the tree is at {head}, not the planned {plan['commit']}")
     if said_by(["git", "-C", str(tree), "status", "--porcelain"], env, tree):
         raise Stopped("setup", "the tree has uncommitted changes")
+    dispatches = {"on": args.dispatch_records}  # AKLR's own record of them, where asked for
+    if args.dispatch_records and (why := dispatch_records.unfit(tree, framework)):
+        dispatches = {"on": False, "why": why}
+        run.said["warnings"].append(f"no dispatch records: {why}")
+    run.said["dispatch_records"] = dispatches
+    traced = ["--trace-dispatch"] if dispatches["on"] else []
     said = resolve(tree, plan, env)
     of_recipe = {
         "recipe_sha256": (said["recipe_sha256"], plan["recipe_sha256"]),
@@ -1611,6 +1665,7 @@ def sample(run, plan, args, work):
 
     run.step("profile")
     probes = ["--tracelens", tool, "--keep-sources", "--route-record", "--waves-before-window", "1"]
+    probes += [*traced, "--call-records"] if dispatches["on"] else []
     profiled = workload("profile", work / "profile", *probes)
     # held at once: what fails here would fail again after both measurements
     command = profiled["versions"]["A"]["launch"]["command"]
@@ -1663,7 +1718,7 @@ def sample(run, plan, args, work):
 
     run.step("baseline")
     shutil.rmtree(shared / "versions")  # made again by the measurement, under the same names
-    measured = workload("measure", work / "baseline", "--repeats", str(REPEATS))
+    measured = workload("measure", work / "baseline", "--repeats", str(REPEATS), *traced)
 
     run.step("launch")
     launch, differing = launches(profiled, measured)
@@ -1678,9 +1733,13 @@ def sample(run, plan, args, work):
         raise Stopped("launch", f"the profiled server and the measured ones {'; and '.join(why)}")
 
     run.step("assemble")
+    if dispatches["on"]:
+        keep_records(run, work, dispatches)
     warm = run.warm and run.warm.count()
     tracelens = run.said["tracelens_commit"]
-    assemble(work, run.out, framework, aiter, launch, plan["commit"], tracelens, warm, unchecked, taken)
+    assemble(
+        work, run.out, framework, aiter, launch, plan["commit"], tracelens, warm, unchecked, taken, dispatches
+    )
     run.done(ok=True)
 
 
@@ -1713,6 +1772,12 @@ def main(argv=None):
     parser.add_argument("--tracelens", type=Path, help=f"default: a clone at {TRACELENS_COMMIT[:12]}")
     parser.add_argument("--grant", type=Path, help="what the workload's owner allows to override")
     parser.add_argument("--warm-cache", type=Path, help="kept kernels and modules, restored and saved")
+    parser.add_argument(
+        "--dispatch-records",
+        action="store_true",
+        help="have the servers log what AKLR dispatches (AKLR_TRACE=op) and the profiled one keep its calls "
+        "(AKLR_EXPORT); not turned on where a plugin reads AKLR_EXPORT",
+    )
     args = parser.parse_args(argv)
     out = args.out.resolve()
     try:

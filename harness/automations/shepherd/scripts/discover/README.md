@@ -263,6 +263,14 @@ built again although restored. One left alone was read from the entry, or no ser
 A restore that fails half way takes back what it had put in place, or names what it could not. The directory is trusted
 as the tree is: what it holds is loaded. None of this fails a sampling.
 
+With `--dispatch-records`, off by default, the sample also says what AKLR dispatched (`dispatch_records.py`): both
+servers run with `AKLR_TRACE=op`, and the profiled one with `AKLR_EXPORT`, whose call records go to
+`capture/call_records/`. It stays off where a plugin the server loads reads `AKLR_EXPORT` (vLLM's do), or where the
+sampled tree's `workload` does not take the switches. A route could still take another path while exporting, so the two
+servers' dispatch lines are compared by contract and scenario: where they differ the records are left out of the sample,
+and where they cannot be compared they are kept and marked `unchecked`. The manifest says all of it under
+`dispatch_records`, and the step-time record what the logging takes of a step.
+
 A run that stops keeps what it had sampled in `unpassed/`, with the step and the reason in `unpassed/stopped.json`; it
 is no sample, and past 2 GiB for each card of the run (so up to 16 GiB under `<out>` on eight cards) the logs and
 results alone are kept. The program stops, naming the step in
@@ -405,6 +413,7 @@ commit of the run. The command is read from that branch too, so it works once th
 | `new_sample.py`, `registry.py`, `verdicts.py`, `weights_first.py` | taking a new sample, keeping it, and what it has to show |
 | `capture.py` | sampling on the machine |
 | `warm_cache.py` | what one sampling compiled, kept for the next |
+| `dispatch_records.py` | what AKLR dispatched in the two servers of a sample, where asked |
 | `admission.py`, `gates.py` | holding a new sample to its checks, the two against its baseline among them |
 | `provider.py`, `fake_machine.py`, `standins/` | the machine a sample is taken on, and what rehearses it |
 | `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |
