@@ -269,13 +269,14 @@ def test_a_trace_whose_launches_and_frames_disagree_is_not_written(
 
 def test_the_launches_settle_what_the_marks_leave_open(stacks, tmp_path):
     # the launch ends 3 ns after the frame as the marks place it, which they cannot tell from inside it
-    recording, plain = recorded(stacks, tmp_path, launches=[(29.903, 7)])
+    # the operator keeps the frame from having run wholly before the launch
+    recording, plain = recorded(stacks, tmp_path, launches=[(29.903, 7)], operators=[(28.9, 1.05)])
     events = json.loads(plain.read_text())
     next(e for e in events["traceEvents"] if e["cat"] == "cuda_runtime")["dur"] = 0.1
     plain.write_text(json.dumps(events, indent=1))
     said = stacks.write(recording, plain, tmp_path / "trace.json")
     assert said["clock_shift_ns"] == said["clock_offset_ns"] > 3
-    assert said["launches_outside"] == 0 and said["clock_plateau_ns"] >= stacks.PLATEAU_NS
+    assert said["launches_outside"] == 0 and said["calls_crossing"] == 0 and said["clock_plateau_ns"] > 0
     (frame,) = [
         e
         for e in json.loads((tmp_path / "trace.json").read_text())["traceEvents"]
@@ -296,37 +297,105 @@ def layers(count=20, start=1500, end=200, later=lambda layer: 0):
     return frames, launches
 
 
+def busy(launches, start=1500, end=200):
+    """Other calls of the thread around the layers of ``layers``, none closer than 2000 ns to where a built-in's frame
+    belongs: without them a frame could be moved clean off its launch and cross nothing."""
+    calls = []
+    for layer, (began, ended) in enumerate(launches):
+        step = 400 + layer * 37 % 90
+        before, after = began - start - 2000, ended + end + 2000
+        for first, last in ((before - 3200, before - 300), (after, after + 23_000)):
+            calls.extend((at, at + 300) for at in range(first, last, step))
+    return calls
+
+
+def fitted(stacks, frames, launches, error, launchers=(), **around):
+    """fit_moves on these layers: (move at the first call, at the last, width, crossing)."""
+    calls = sorted(launches + busy(launches, **around))
+    return stacks.fit_moves([(began, ended) for began, ended, _ in frames], calls, launches, launchers, error)
+
+
 @pytest.mark.parametrize("off", [-1000, -300, 0, 400, 1200])
-def test_frames_are_moved_to_where_the_launches_fit_them(stacks, off):
+def test_frames_are_moved_to_where_no_call_crosses_them(stacks, off):
     frames, launches = layers(later=lambda layer: off)
-    shift, width = stacks.fit_launches(frames, launches, 2000)
     # the innermost frames hold their launches for moves of -200 to 1500 ns from where they were, and the marks allow
     # 2000 ns either way: the middle of what both allow
-    assert (shift, width) == ((max(-200 - off, -2000) + min(1500 - off, 2000)) // 2, 1700)
+    first, last, width, crossing = fitted(stacks, frames, launches, 2000)
+    assert (first, last, crossing) == (first, first, 0) and width == 1700
+    assert first == (max(-200 - off, -2000) + min(1500 - off, 2000)) // 2
 
 
 def test_frames_are_moved_no_further_than_the_marks_allow(stacks):
-    # moves of 100 ns and more keep the launches in their frames, and the marks allow 450 ns either way
+    # moves of 100 ns and more keep the launches whole, and the marks allow 450 ns either way
     frames, launches = layers(later=lambda layer: -300)
-    assert stacks.fit_launches(frames, launches, 450)[0] == 275
+    assert fitted(stacks, frames, launches, 450)[0] == 275
 
 
-def test_frames_stay_where_no_allowed_offset_would_change_what_holds_a_launch(stacks):
-    frames, launches = layers(count=3, start=20_000, end=30_000)
-    assert stacks.fit_launches(frames, launches, 500)[0] == 0
+def test_frames_stay_where_every_allowed_move_keeps_the_calls_whole(stacks):
+    frames, launches = layers(count=3, start=1900, end=1900)
+    assert fitted(stacks, frames, launches, 500, start=1900, end=1900)[0] == 0
+
+
+def test_a_drift_that_the_marks_got_wrong_is_found_from_the_calls(stacks):
+    # each layer's frames are 100 ns further back than the layer before's: no single move keeps them all whole
+    frames, launches = layers(count=40, later=lambda layer: -100 * layer)
+    first, last, _, crossing = fitted(stacks, frames, launches, 6000)
+    assert crossing == 0 and last - first == pytest.approx(3900, abs=200)
+    for layer, (began, ended) in enumerate(launches):
+        inner_began, inner_ended, _ = frames[2 * layer + 2]
+        move = first + (last - first) * (began - launches[0][0]) / (launches[-1][0] - launches[0][0])
+        assert inner_began + move <= began and ended <= inner_ended + move
+
+
+def test_the_launchers_own_frames_have_to_agree_with_the_calls(stacks):
+    frames, launches = layers()
+    inner = [(began, ended) for began, ended, _ in frames[2::2]]
+    assert fitted(stacks, frames, launches, 500, inner)[0] == 150
+    with pytest.raises(stacks.StacksError, match="outside the frame of the built-in that makes them"):
+        fitted(stacks, frames, launches, 500, [(began + 2500, ended + 2500) for began, ended in inner])
 
 
 @pytest.mark.parametrize(
     "kwargs, error, said",
     [
-        ({"later": lambda layer: 2500 if layer >= 10 else 0}, 2000, "offsets of the clocks"),
-        ({"start": 100}, 2000, "agree on the clocks' offset only within 300 ns"),
+        (
+            {"count": 40, "later": lambda layer: 5000 if layer >= 20 else 0},
+            6000,
+            "keeps the thread's calls whole|two separate moves",
+        ),
         ({"later": lambda layer: 2200}, 500, "only further off than the marks allow"),
     ],
 )
-def test_launches_that_cannot_settle_the_offset_are_refused(stacks, kwargs, error, said):
+def test_calls_that_cannot_settle_the_move_are_refused(stacks, kwargs, error, said):
+    frames, launches = layers(**kwargs)
     with pytest.raises(stacks.StacksError, match=said):
-        stacks.fit_launches(*layers(**kwargs), error)
+        fitted(stacks, frames, launches, error)
+
+
+def test_frames_running_at_the_start_last_as_long_as_the_recording(stacks):
+    pytest.importorskip("torch")  # the marks are torch calls
+    recording = stacks.Stacks()
+    profiler = {}
+    source = "def step(recording):\n    recording.start()\n"
+    exec(compile(source, "/site/torch/profiler/profiler.py", "exec"), profiler)
+
+    def context():  # a context manager's generator, which starts the recording and yields while it runs
+        profiler["step"](recording)
+        yield
+
+    def run():
+        entered = context()
+        next(entered)
+        divmod(1, 1)  # what runs under it
+        recording.stop()
+
+    run()
+    frames = {name.rsplit(" ", 1)[-1]: (began, ended) for began, ended, name, *_ in recording.frames()}
+    called, step, yielded, ran = frames["divmod>"], frames["step"], frames["context"], frames["run"]
+    # torch's tracer writes what was running at the start to the end of the recording, the profiler's own excepted
+    assert yielded[1] > recording.ended > called[1] and yielded[0] < called[0]
+    assert ran[0] < yielded[0] and ran[1] > yielded[1]
+    assert step[1] < called[0]
 
 
 @pytest.mark.parametrize("mode", ["", "inference_mode"])

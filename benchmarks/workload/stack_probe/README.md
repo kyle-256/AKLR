@@ -31,14 +31,21 @@ prefill window replayed, so a refused prefill recording of such a bucket fails t
 What differs from torch's tracer:
 
 - Of the other threads only the stacks they were in when the recording began are written, not what they called later.
+- A frame that was running when the recording began lasts to its end, as torch writes it, also where it returns or
+  yields earlier; only the profiler's own frames and the probes' end when they return. A reader that nests a trace's
+  operators, annotations and frames by time finds them where torch's tracer would have put them.
 - The frames' times are Python's clock, set against the profiler's in two steps. Five marks at each end of a recording,
   each around one operator call that the profiler times, leave them up to `clock_error_ns` apart. A frame can outlast the
-  launch it makes by a few hundred ns, so a mistake of that size would leave the innermost frames off their launches
-  unnoticed: the frames are then moved, by no more than that error, to where the kernel launches together sit in the
-  most of them (`clock_shift_ns`; `clock_plateau_ns` is how wide the range of moves that does as well is).
-- A trace is written without stacks when the launches agree on no such move (fewer than 500 ns of them, its first and
-  second half apart, or only beyond the error), or when a launch then sits in no recorded frame or in a frame its
-  operator crosses.
+  launch it makes by a few hundred ns, so a mistake of that size takes the innermost frames off their launches, or cuts
+  the operators that a reader nests with them, and nothing shows it. The calls the thread made settle it: a Python frame
+  cannot partly overlap an operator or runtime call, so the frames are moved, by no more than the marks allow, to where
+  the fewest do (`clock_shift_ns`; `clock_plateau_ns` is how wide the range of moves that does as well is;
+  `calls_crossing` of `calls_checked` still cross there). Where no one move does, the marks' drift is wrong: a drift is
+  fitted to stretches of the recording (`clock_shift_drift_ns`). The frames of `<built-in function launch>`, one launch
+  each, are a second witness by name.
+- A trace is written without stacks when more than a few calls cross at every move and drift, when two moves apart do as
+  well, when the fitting moves lie beyond the marks' error, when the launches' own frames disagree with the move, or when
+  a launch then sits in no recorded frame or in a frame its operator crosses.
 - A thread that already has a profile function keeps it: torch takes that capture's stacks, the manifest says why, and
   the function, which torch's tracer would drop, is put back.
 

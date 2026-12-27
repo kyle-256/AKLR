@@ -11,13 +11,14 @@ under it. https://github.com/pytorch/pytorch/pull/178551 removed the swapping: f
 The names are the tracer's: ``file(line): function`` with the same path prefixes taken off, ``nn.Module: Class_n`` for
 a module's call, the repr of a built-in function. Of the other threads only the stacks they were in when the recording
 began are written, not what they called afterwards. The frames' times are Python's clock, set against the profiler's by
-marks both see and then by the launches themselves; a trace whose launches do not sit in the frames after that gets no
-frames at all."""
+marks both see and then by the calls the thread made, which no Python frame can partly overlap; a trace whose calls no
+move of the frames keeps whole gets no frames at all."""
 
 from __future__ import annotations
 
 import bisect
 import gzip
+import itertools
 import json
 import statistics
 import sys
@@ -33,8 +34,17 @@ MARKS = 5  # at each end of a recording
 # What an operator may reach over the edge of a frame that holds its launch, beyond the clocks' own error, before the two
 # clocks are taken to disagree.
 TOLERANCE_NS = 1000
-# The narrowest range of moves of the frames that the launches may agree on (fit_launches).
-PLATEAU_NS = 500
+# A Python frame holds a call its thread made, or ran before it or after it: it cannot partly overlap one. The frames
+# are moved to where the fewest (frame, call) pairs do (fit_moves). A few may still do there, for the clocks' jitter and
+# for a call that one frame begins and another ends (_allowed): up to CROSSING, or one call in CROSSING_SHARE.
+CROSSING = 16
+CROSSING_SHARE = 1000
+CALLS = 6000  # the calls held against the frames: every launch and an even share of the rest, for the time it takes
+PARTS = 8  # the stretches of a recording fitted apart, to find a drift of the clocks that the marks got wrong
+LAUNCHER = "<built-in function launch>"  # a built-in call that makes one launch: a second witness of the move
+# The frames that start a recording: torch's profiler and the probes around it. They are the ones a recording finds
+# running that it writes as ending when they return (Stacks.frames).
+_OF_THE_PROFILER = ("ps_stacks.py", "ps_graph_stacks.py", "ps_prefill_capture.py", "sitecustomize.py")
 STEP_NS = 20  # apart from one another the frames that were already running are made to begin and to end
 _MODULE = -1  # in the log, in place of a line: the entry is a module's call
 _RUNTIME = ("cuda_runtime", "cuda_driver")
@@ -49,6 +59,12 @@ def _module_call():
 
     module = getattr(getattr(torch, "nn", None), "Module", None)
     return getattr(vars(module).get("__call__"), "__code__", None) if module else None
+
+
+def _of_the_profiler(what, line) -> bool:
+    """Whether a frame of a stack (what it runs, its line) is of torch's profiler or of a probe around it."""
+    file = "" if line == _MODULE else what.co_filename
+    return "/torch/profiler/" in file or Path(file).name in _OF_THE_PROFILER
 
 
 def _trimmer():
@@ -77,6 +93,7 @@ class Stacks:
         self.marks: tuple[list, list] = ([], [])
         self.others: list[list] = []  # the stacks other threads were in at the start, outermost first
         self.hook = None
+        self.whole = 0  # how many of the outermost frames running at the start are not the profiler's own
         self.problem: str | None = None
         self.began = self.ended = 0
         self.trim = None
@@ -117,6 +134,9 @@ class Stacks:
         own = threading.get_ident()
         self.others = [stack(frame) for ident, frame in sys._current_frames().items() if ident != own]
         held = stack(sys._getframe(0))
+        self.whole = len(held)
+        while self.whole and _of_the_profiler(*held[self.whole - 1]):
+            self.whole -= 1
         self.began = time.time_ns()
         for at, (what, line) in enumerate(held):
             self.log.extend((self.began - STEP_NS * (len(held) - at), what, line))
@@ -181,6 +201,10 @@ class Stacks:
         running: list[
             tuple
         ] = []  # (index in out, or None for one left out; whether all under it is left out too)
+        # As torch's tracer writes them, a frame that was running at the start lasts as long as the recording, also
+        # where it returns or yields before its end: what a reader of the trace nests by time stays under it.
+        whole: list[int] = []  # their places in out, outermost first
+        found = 0  # the frames running at the start that have been read
         times, whats, lines = self.log[0::3], self.log[1::3], self.log[2::3]
         for at, what, line in zip(times, whats, lines):
             if what is None:
@@ -189,6 +213,10 @@ class Stacks:
                     if index is not None:
                         out[index][1] = at
                 continue
+            if at < self.began:
+                found += 1
+                if found <= self.whole and not own(what, line):
+                    whole.append(len(out))
             under = bool(running) and running[-1][1]
             if under or own(what, line):
                 # a call made while recording hides what it calls; a frame that was running at the start only itself
@@ -201,6 +229,8 @@ class Stacks:
         for depth, (index, _) in enumerate(running):
             if index is not None:
                 out[index][1] = self.ended + STEP_NS * (len(running) - depth)
+        for depth, index in enumerate(whole):  # past every other frame's end, the outermost the furthest
+            out[index][1] = self.ended + STEP_NS * (len(running) + len(whole) - depth)
         for held in self.others:
             above = None
             for depth, (what, line) in enumerate(held):
@@ -279,70 +309,168 @@ def _span(event: dict) -> tuple[int, int]:
     return began, began + round(event.get("dur", 0) * 1000)
 
 
-def _holds(frames: list[tuple], starts: list[int], began: int, ended: int, reach: int):
-    """For one launch: of each frame that holds it once the frames are moved later by at most ``reach`` either way,
-    the moves (low, high) with which it does. ``frames``: (began, ended, parent), as they began, ``starts``."""
-    first = bisect.bisect_right(starts, began - reach)
-    near, index = [], first - 1 if first else None
-    while index is not None:  # running when the range of moves begins: a frame and those it was called from
-        near.append(index)
-        index = frames[index][2]
-    near.extend(range(first, bisect.bisect_right(starts, began + reach)))
-    for index in near:
-        low, high = max(ended - frames[index][1], -reach), min(began - frames[index][0], reach)
-        if low <= high:
-            yield low, high
+def _crossing(frames: list[tuple], calls: list[tuple[int, int]], reach: int) -> list[int]:
+    """Per move s of the frames from -reach to reach, at index s + reach: how many (frame, call) pairs partly overlap
+    once every frame is s later. ``frames``: (began, ended), as they began."""
+    begins = [began for began, _ in frames]
+    ends, of_ends = zip(*sorted((ended, began) for began, ended in frames))
+    steps = [0] * (2 * reach + 2)
+    for began, ended in calls:
+        # a frame that began before the call and ends inside it
+        for at in range(bisect.bisect_left(ends, began - reach), bisect.bisect_right(ends, ended + reach)):
+            low = max(began - ends[at] + 1, -reach)
+            high = min(began - of_ends[at] - 1, ended - ends[at] - 1, reach)
+            if low <= high:
+                steps[low + reach] += 1
+                steps[high + reach + 1] -= 1
+        # one that begins inside it and ends after it
+        first, last = bisect.bisect_left(begins, began - reach), bisect.bisect_right(begins, ended + reach)
+        for at in range(first, last):
+            since, until = frames[at]
+            low = max(began - since + 1, ended - until + 1, -reach)
+            high = min(ended - since - 1, reach)
+            if low <= high:
+                steps[low + reach] += 1
+                steps[high + reach + 1] -= 1
+    return list(itertools.accumulate(steps))[:-1]
 
 
-def _deepest(ranges: list[tuple[int, int]]) -> tuple[int, list[tuple[int, int]]]:
-    """Of closed ranges of integers: the most that hold one number, and the ranges of the numbers that as many hold."""
-    steps = sorted([(low, 1) for low, _ in ranges] + [(high + 1, -1) for _, high in ranges])
-    most, at_most, held = 0, [], 0
-    for index, (at, step) in enumerate(steps[:-1]):
-        held += step
-        until = steps[index + 1][0] - 1
-        if until < at or held < max(most, 1):
+def _allowed(calls: int) -> int:
+    """Of this many calls, the pairs that may still cross at the best move: one in 50 of a few calls."""
+    return max(1, calls // CROSSING_SHARE, min(CROSSING, calls // 50))
+
+
+def _stretches(counts: list[int], reach: int, calls: int) -> list[tuple[int, int]]:
+    """The stretches of moves with which about as few pairs cross as with any. Less than 100 ns apart they are one."""
+    level = min(counts) + min(max(4, calls // (2 * CROSSING_SHARE)), calls // 100)
+    out: list[tuple[int, int]] = []
+    for move, count in enumerate(counts, -reach):
+        if count <= level:
+            if out and move - out[-1][1] <= 100:
+                out[-1] = (out[-1][0], move)
+            else:
+                out.append((move, move))
+    return out
+
+
+def _held(frames: list[tuple], launches: list[tuple[int, int]]):
+    """For a stretch of moves: in how many frames, all launches together, the launches sit at its middle."""
+    begins = [began for began, _ in frames]
+    ends = sorted(ended for _, ended in frames)
+
+    def held(stretch: tuple[int, int]) -> int:
+        move = (stretch[0] + stretch[1]) // 2
+        # the frames that hold a launch are those begun by its start, less those ended before its end
+        return sum(
+            bisect.bisect_right(begins, b - move) - bisect.bisect_left(ends, e - move) for b, e in launches
+        )
+
+    return held
+
+
+def _drift(frames: list[tuple], calls: list[tuple[int, int]], launches: set, reach: int) -> float:
+    """The move per ns that no single move can stand for: PARTS stretches of the recording are fitted apart, and a line
+    is laid through the middles of those that fit. So few calls can also be cleared by moving frames off their launches:
+    of a part's fitting moves the one is taken with which its launches sit in the most frames."""
+    points = []
+    for number in range(PARTS):
+        part = calls[number * len(calls) // PARTS : (number + 1) * len(calls) // PARTS]
+        if not part:
             continue
-        if held > most:
-            most, at_most = held, [(at, until)]
-        elif at_most[-1][1] + 1 >= at:
-            at_most[-1] = (at_most[-1][0], until)
-        else:
-            at_most.append((at, until))
-    return most, at_most
+        counts = _crossing(frames, part, reach)
+        if min(counts) > _allowed(len(part)):
+            continue
+        held = _held(frames, [launch for launch in part if launch in launches])
+        low, high = max(_stretches(counts, reach, len(part)), key=lambda x: (held(x), x[1] - x[0]))
+        points.append((statistics.fmean(began for began, _ in part), (low + high) / 2))
+    if len({at for at, _ in points}) < 2:
+        return 0.0
+    return statistics.linear_regression(*zip(*points)).slope
 
 
-def fit_launches(frames: list[tuple], launches: list[tuple[int, int]], error: int) -> tuple[int, int | None]:
-    """(how much later to move the frames, the width of the range of moves that does as well), both in ns.
+def fit_moves(
+    frames: list[tuple], calls: list[tuple[int, int]], launches: list[tuple[int, int]], launchers: list[tuple],
+    error: int,
+) -> tuple[int, int, int, int]:  # fmt: skip
+    """(how much later to move the frames at the first call, the same at the last, the width of the range of moves that
+    does as well, the pairs that still cross there), in ns. ``frames``: (began, ended) of the recording thread, as they
+    began; ``calls``: the spans of that thread's calls that are held against them, as they began; ``launches``: the
+    launches among them; ``launchers``: (began, ended) of the frames of LAUNCHER.
 
     The marks leave the clocks up to ``error`` apart, while a frame outlasts the launch it makes by a few hundred ns
-    only: a smaller mistake than that would take the innermost frames off their launches and nothing would show it.
-    The launches say more: the frames are moved to where the launches together sit in the most frames, to the middle of
-    the moves that keep them there and that the marks allow."""
+    only: a smaller mistake than that takes the innermost frames off their launches and nothing shows it. The calls say
+    more: at the right move no frame partly overlaps one, and a few hundred ns off hundreds do."""
+    if not frames or not calls:
+        return 0, 0, 0, 0  # nothing to go by; _place says what is wrong with such a trace
     reach = error + TOLERANCE_NS
-    starts = [frame[0] for frame in frames]
-    halves: tuple[list, list] = ([], [])
-    for number, (began, ended) in enumerate(sorted(launches)):
-        halves[number >= len(launches) // 2].extend(_holds(frames, starts, began, ended, reach))
-    most, ranges = _deepest(halves[0] + halves[1])
-    if not most:  # nothing to go by; _place says what is wrong with such a trace
-        return 0, None
-    if len(ranges) > 1:
-        raise StacksError("the launches fit two separate offsets of the clocks equally well")
-    ((low, high),) = ranges
-    # each half of the launches has to be as deep there as anywhere near: far off, frames that ran before a launch can
-    # be moved over it, so a half's best over the whole reach says nothing
-    near = (low - TOLERANCE_NS, high + TOLERANCE_NS)
-    if most < sum(_deepest([(max(a, near[0]), min(b, near[1])) for a, b in half if a <= near[1] and b >= near[0]])[0]
-                  for half in halves):  # fmt: skip
-        raise StacksError("the first and the second half of the launches fit different offsets of the clocks")
-    if low <= -error and high >= error:
-        return 0, high - low  # every offset the marks allow puts the launches in the same frames
-    if high - low < PLATEAU_NS:
-        raise StacksError(f"the launches agree on the clocks' offset only within {high - low} ns")
-    if high < -error or low > error:
-        raise StacksError(f"the launches fit the frames only further off than the marks allow, {error} ns")
-    return (max(low, -error) + min(high, error)) // 2, high - low  # no further than the marks allow
+    limit = _allowed(len(calls))
+    start, drift = calls[0][0], 0.0
+    counts = _crossing(frames, calls, reach)
+    if min(counts):
+        # the marks at the two ends are each off by up to ``error``, and so is the drift taken from them
+        slope = _drift(frames, calls, set(launches), reach)
+
+        def straight(spans: list[tuple]) -> list[tuple]:
+            return [(b + round(slope * (b - start)), e + round(slope * (e - start))) for b, e in spans]
+
+        if slope and min(moved := _crossing(straight(frames), calls, reach)) < min(counts):
+            drift, counts, launchers = slope, moved, straight(launchers)
+            frames = straight(frames)
+    least = min(counts)
+    if least > limit:
+        raise StacksError(
+            f"no move of the frames keeps the thread's calls whole: {least} of {len(calls)} cross a frame at best"
+        )
+    stretches = _stretches(counts, reach, len(calls))
+    if len(stretches) > 1:
+        # off their launches the frames can sit where no call crosses them; every launch then lacks a frame there
+        held = _held(frames, launches)
+        ranked = sorted(((held(stretch), stretch) for stretch in stretches), reverse=True)
+        if ranked[0][0] - ranked[1][0] <= len(launches) // 2:
+            raise StacksError("the thread's calls fit two separate moves of the frames equally well")
+        stretches = [ranked[0][1]]
+    ((low, high),) = stretches
+    across = round(
+        drift * (calls[-1][0] - start)
+    )  # how much more the frames move at the last call than at the first
+    allowed = (-error - min(across, 0), error - max(across, 0))
+    if high < allowed[0] or low > allowed[1]:
+        raise StacksError(
+            f"the thread's calls fit the frames only further off than the marks allow, {error} ns"
+        )
+    move = (max(low, allowed[0]) + min(high, allowed[1])) // 2
+    # a second witness, by name: a launcher's frame with one launch anywhere near it has to hold that launch
+    starts = [began for began, _ in launches]
+    pairs = apart = 0
+    for began, ended in launchers:
+        near = range(bisect.bisect_left(starts, began - reach), bisect.bisect_right(starts, ended + reach))
+        if len(near) == 1:
+            launched, done = launches[near[0]]
+            pairs += 1
+            apart += not (began + move <= launched and done <= ended + move)
+    if apart > max(2, pairs // 1000):
+        raise StacksError(
+            f"the calls and the launches' own frames disagree: {apart} of {pairs} launches are outside the frame of "
+            "the built-in that makes them"
+        )
+    return move, move + across, high - low, counts[move + reach]
+
+
+def _calls(events: list[dict], thread: tuple, window: tuple[int, int]) -> tuple[list, list]:
+    """(the spans of the thread's calls that no frame may cross, those of its launches), both as they began: the
+    launches and an even share of the operators and runtime calls made while the recording ran."""
+    launches = sorted(_span(e) for e in _launches(events) if (e["pid"], e["tid"]) == thread)
+    others = sorted(
+        span
+        for event in events
+        if event.get("ph") == "X"
+        and event.get("cat") in ("cpu_op", *_RUNTIME)
+        and (event.get("pid"), event.get("tid")) == thread
+        for span in [_span(event)]
+        if window[0] <= span[0] and span[1] <= window[1]
+    )
+    share = others[:: max(1, len(others) // CALLS)]
+    return sorted(set(share).union(launches)), launches
 
 
 def _place(events: list[dict], frames: list[tuple], thread: tuple, error: int) -> dict:
@@ -421,12 +549,19 @@ def write(stacks: Stacks, plain: Path, out: Path) -> dict:
     frames = stacks.frames()
     for frame in frames:
         frame[0], frame[1] = profilers(frame[0]), profilers(frame[1])
-    mine = [(frame[0], frame[1], frame[4]) for frame in frames if frame[5]]
-    own = [_span(launch) for launch in _launches(events) if (launch["pid"], launch["tid"]) == thread]
-    shift, plateau = fit_launches(mine, own, error)
+    calls, launches = _calls(events, thread, (profilers(stacks.began), profilers(stacks.ended)))
+    own = [(frame[0], frame[1]) for frame in frames if frame[5]]
+    launchers = [(frame[0], frame[1]) for frame in frames if frame[5] and frame[2] == LAUNCHER]
+    first_move, last_move, plateau, crossing = fit_moves(own, calls, launches, launchers, error)
+    start, length = (calls[0][0], calls[-1][0] - calls[0][0]) if calls else (0, 0)
+
+    def moved(at: int) -> int:
+        return at + first_move + (round((last_move - first_move) * (at - start) / length) if length else 0)
+
     for frame in frames:
-        frame[0], frame[1] = frame[0] + shift, frame[1] + shift
-    mine = [(began + shift, ended + shift, above) for began, ended, above in mine]
+        frame[0], frame[1] = moved(frame[0]), moved(frame[1])
+    mine = [(frame[0], frame[1], frame[4]) for frame in frames if frame[5]]
+    shift = (first_move + last_move) // 2
     placed = _place(events, mine, thread, error)
     said = {
         "by": "thread",
@@ -435,8 +570,11 @@ def write(stacks: Stacks, plain: Path, out: Path) -> dict:
         "clock_offset_ns": first[0]
         + shift,  # the one used: what the marks say, and what the launches add to it
         "clock_error_ns": error,
-        "clock_shift_ns": shift,
+        "clock_shift_ns": shift,  # halfway through the recording
+        "clock_shift_drift_ns": last_move - first_move,
         "clock_plateau_ns": plateau,
+        "calls_checked": len(calls),
+        "calls_crossing": crossing,
         "clock_drift_ns": drift,
     }
     if placed["launches_outside"] or placed["launches_crossing"]:
