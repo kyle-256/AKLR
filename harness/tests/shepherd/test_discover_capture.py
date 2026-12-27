@@ -8,9 +8,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,6 +59,7 @@ for file in ${FAKE_INSTALL_WRITES:-}; do
   echo 'WRITTEN = True' >> "$file"
 done
 printf 'TRITON_CACHE_DIR=%s/triton\\nAKLR_COMPAT_PATCHES_STRICT=1\\n' "$1" > "$1/aklr.env"
+[[ -z ${FAKE_INSTALL_SAYS:-} ]] || printf '%s\\n' "$FAKE_INSTALL_SAYS" "unbuffered=${PYTHONUNBUFFERED:-}"
 exit ${FAKE_INSTALL_EXIT:-0}
 """
 
@@ -315,6 +318,8 @@ class Sampling:
         }  # what a server says of its arguments beside the common ones
         self.ran = []
         self.fail = None
+        # what the server of a failing command leaves in its log
+        self.last_words = "the server's last words\n"
         self.tamper = {}  # what is done to a command's output after it ended
         self._stand_ins()
         self.plan = self._plan()
@@ -379,7 +384,7 @@ class Sampling:
         self.ran.append((command, argv[5:], env))
         if self.fail == command:
             out = Path(argv[argv.index("--out") + 1])
-            write(out / "server/server.log", "the server's last words\n")
+            write(out / "server/server.log", self.last_words)
             return 1
         client = {"total_token_throughput": 4000.0}
         self.host.set_client(client, point_s=30 if command == "profile" else 0)
@@ -691,6 +696,123 @@ def test_a_command_that_fails_keeps_its_logs(sampling, command, step):
     name = "profile" if command == "profile" else "baseline"
     assert "last words" in (sampling.out / f"logs/{name}/server/server.log").read_text()
     assert not (sampling.out / "baseline").exists()
+
+
+# What an SGLang server left whose scheduler took a segmentation fault, as far as the reason is read from it: the
+# interpreter's line follows a progress bar, its dump names the crashed thread's frames, and the parent says what it lost
+CRASHED = """Capturing batches:  23%|##        | 8/35 [00:47<02:35]Fatal Python error: Segmentation fault
+
+Thread 0x1 (most recent call first):
+  File "/usr/lib/python3.12/threading.py", line 655 in wait
+
+Thread 0x2 (most recent call first):
+  File !!!!!!! Segfault encountered !!!!!!!
+  File "<unknown>", line 0, in PyEval_SetProfile
+  File "<unknown>", line 0, in tracer::start(RecordQueue*)
+
+Traceback (most recent call last):
+  File "/engine/connection.py", line 399, in _recv
+    raise EOFError
+EOFError
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/engine/launch_server.py", line 69, in <module>
+    run_server(server_args)
+RuntimeError: Rank 0 scheduler died during initialization (exit code: -11).
+"""
+
+# vLLM puts its process and logger before each line of a message
+LOGGED = "(EngineCore pid=7) ERROR 01-02 03:04:05 [core.py:845] "
+RAISED = "".join(
+    LOGGED + line + "\n"
+    for line in (
+        "EngineCore failed to start.",
+        "Traceback (most recent call last):",
+        '  File "/engine/core.py", line 820, in run_engine_core',
+        "    engine_core = EngineCoreProc()",
+        '  File "/engine/model_runner.py", line 90, in load',
+        "    self.model.load_weights()",
+        "ValueError: the weights have another shape",
+    )
+) + (
+    "Traceback (most recent call last):\n"
+    '  File "/engine/launch.py", line 5, in <module>\n'
+    "RuntimeError: Engine core initialization failed.\n"
+)
+
+
+def test_what_a_crashed_server_left_is_read_from_its_log(tmp_path):
+    said = capture.crash_in(CRASHED.splitlines())
+    assert said["fatal"] == "Segmentation fault"
+    assert said["frames"] == [
+        'File "<unknown>", line 0, in PyEval_SetProfile',
+        'File "<unknown>", line 0, in tracer::start(RecordQueue*)',
+    ]
+    assert said["error"] == "RuntimeError: Rank 0 scheduler died during initialization (exit code: -11)."
+
+    # of a measurement's servers, the log written last is the one that was running
+    for repetition, log, written in ((1, RAISED, 2000), (2, "served and stopped\n", 1000)):
+        kept = tmp_path / f"baseline/repetitions/{repetition}/server.log"
+        kept.parent.mkdir(parents=True)
+        kept.write_text(log)
+        os.utime(kept, (written, written))
+    said = capture.server_said(tmp_path / "baseline")
+    assert said.pop("log") == "baseline/repetitions/1/server.log"
+    assert "fatal" not in said and said["raised"] == "ValueError: the weights have another shape"
+    assert said["frames"] == [
+        'File "/engine/core.py", line 820, in run_engine_core',
+        'File "/engine/model_runner.py", line 90, in load',
+    ]
+    assert said["error"] == "RuntimeError: Engine core initialization failed."
+
+    assert capture.crash_in(["the server's last words", "exit"]) == {}
+
+
+@needs_187
+def test_a_crashed_server_is_said_to_have_crashed_without_opening_its_log(sampling):
+    sampling.fail, sampling.last_words = "profile", CRASHED
+    stops(sampling, "profile", "exit code 1")
+    failed = sampling.said()["failed"]
+    assert "fatal: Segmentation fault" in failed["why"] and "(exit code: -11)" in failed["why"]
+    assert failed["server"]["log"] == "profile/server/server.log" and failed["server"]["frames"]
+    stopped = json.loads((sampling.out / "unpassed/stopped.json").read_text())
+    assert (stopped["why"], stopped["server"]) == (failed["why"], failed["server"])
+
+
+@needs_187
+def test_a_failed_command_whose_server_says_nothing_is_reported_as_before(sampling):
+    sampling.fail = "profile"
+    stops(sampling, "profile", "exit code 1")
+    assert sampling.said()["failed"] == {"step": "profile", "why": "exit code 1, see logs/profile.log"}
+    assert "server" not in json.loads((sampling.out / "unpassed/stopped.json").read_text())
+
+
+@needs_187
+def test_the_installs_log_and_parts_carry_their_times(sampling, monkeypatch):
+    monkeypatch.setenv("FAKE_INSTALL_SAYS", "fetched\nbuilt")
+    assert sampling.run() == 0
+    lines = (sampling.out / "logs/install.log").read_text().splitlines()
+    assert [line.split(" ", 1)[1] for line in lines] == ["fetched", "built", "unbuffered=1"]
+    assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\dZ", line.split(" ")[0]) for line in lines)
+    install = next(step for step in sampling.said()["steps"] if step["step"] == "install")
+    assert list(install["parts_s"]) == ["read_before", "script", "read_after"]
+    assert not list((sampling.out / "logs").glob(".*"))
+
+
+def test_a_line_is_stamped_when_it_is_printed(tmp_path):
+    """The script's Python prints as it goes, so the gap between two lines is in their times."""
+    log = tmp_path / "install.log"
+    program = "import time; print('first'); time.sleep(1.2); print('second'); print('no newline', end='')"
+    env = dict(os.environ) | {"PYTHONUNBUFFERED": "1"}
+    with capture.stamped(log) as output:
+        assert capture.call([sys.executable, "-c", program], output, env, tmp_path, 60) == 0
+    stamps, lines = zip(*(line.split(" ", 1) for line in log.read_text().splitlines()))
+    assert lines == ("first", "second", "no newline")
+    at = [datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ") for stamp in stamps]
+    assert (at[1] - at[0]).total_seconds() > 0.8
+    assert [path.name for path in tmp_path.iterdir()] == ["install.log"]
 
 
 def aiter_at(commit):

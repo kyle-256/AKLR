@@ -259,6 +259,13 @@ results alone are kept. The program stops, naming the step in
   the installed vLLM's sources, read as `engine_defaults.py` reads a sample's for admission, show the same default; where
   the parser and the sources do not give it alike the run stops before anything serves, naming the option.
 
+The log of the install, `logs/install.log`, carries the time of each line (UTC), and `capture_run.json` says under the
+step's `parts_s` how long the reading of the image before it, the script and the reading after it took: time spent
+downloading, compiling or reading the installed packages can then be told apart. Where the profile or a measurement
+fails and its server's log tells of a server that did not run on, `capture_run.json` and `unpassed/stopped.json` say so
+under `server`, and the reason names it: the interpreter's fatal error with the first frames of the thread it names, or
+the first traceback's last frames and exception, and what the last traceback raised (as `error`).
+
 What the program does not show:
 
 - The measured servers are not asked what they loaded. That they loaded what the profiled one did rests on one version
