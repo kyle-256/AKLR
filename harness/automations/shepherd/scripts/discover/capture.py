@@ -1,7 +1,7 @@
 """Sample a workload on the machine the provider gave: what a runner names as ``programs.capture``.
 
     python3 -m discover.capture <plan.json> <out> --tree <AKLR checkout> --request <preflight_request.json>
-        [--tracelens <TraceLens checkout>] [--grant <file>]
+        [--tracelens <TraceLens checkout>] [--grant <file>] [--warm-cache <directory>]
 
 It runs in the plan's image and calls the tree's own commands: the dependency preflight, scripts/install_aklr.sh, then
 `python3 -m workload profile` (traces, with its probes) and `python3 -m workload measure --repeats 2` (step times, with
@@ -21,10 +21,16 @@ AKLR_EXECUTION_FILE says what the image is (benchmarks/utils/image.py); where it
 registry, which needs skopeo. --grant is the workload owner's file of permitted overrides
 (benchmarks/workload/README.md): a vLLM recipe that does not run eager cannot be profiled without it. It is never made
 here.
+
+--warm-cache is a directory that later samplings reach too: kernels and AITER modules an earlier one built are put into
+the cache directory both servers are given, and what this one builds is saved there (discover.warm_cache says what may
+be taken). capture_run.json and capture/manifest.json say under "warm_cache" what was restored, hit and built. Nothing of
+it fails a sampling.
 """
 
 import argparse
 import ast
+import contextlib
 import errno
 import gzip
 import hashlib
@@ -37,11 +43,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from collections import Counter
 from pathlib import Path
 
+from discover import warm_cache
 from discover.new_sample import RESOLVE
 
 PLAN_SCHEMA = "discover-new-sample-plan/1"
@@ -74,6 +82,15 @@ EAGER = "enforce-eager"
 AITER = "amd-aiter"
 REPEATS = 2  # how often the measurement runs, each time on a server of its own
 UNPASSED_LIMIT = 2 << 30  # bytes a card of the run; past it a stopped run keeps its logs and results alone
+# What a server log says of a server that did not run on. faulthandler's line may follow a progress bar on its own line.
+FATAL = "Fatal Python error: "
+# the frames of the thread it names follow the first of these that stands after it
+CRASHED_THREAD = ("Segfault encountered", "Current thread ", "Stack (most recent call first)", "Thread 0x")
+TRACEBACK = "Traceback (most recent call last):"
+# what vLLM puts before each line of one message: the process, and the logger's own words
+LOGGED = re.compile(r"^(?:\([\w-]+ pid=\d+\) ?)?(?:(?:ERROR|WARNING|INFO) \d\d-\d\d [\d:]{8} \[[^]]+\] )?")
+# frames and characters kept of them, and bytes of the log's end that are read
+FRAMES, LINE, TAIL = 12, 300, 8 << 20
 # What a trace says of the process that wrote it: torch.distributed's rank, and the pid on its CPU operators (on the GPU
 # events a pid is a card's number). Both stand before the bulk of the events.
 TRACE_INFO = re.compile(r'"distributedInfo"\s*:\s*')  # its value is parsed, whatever it nests
@@ -260,11 +277,11 @@ verify_image(image, json.loads(path.read_text()))
 
 
 class Stopped(Exception):
-    """A step that did not pass; no later one runs."""
+    """A step that did not pass; no later one runs. ``server``: what its server's log says of it (server_said)."""
 
     def __init__(self, step, why):
         super().__init__(f"{step}: {why}")
-        self.step, self.why = step, why
+        self.step, self.why, self.server = step, why, None
 
 
 def now():
@@ -299,6 +316,38 @@ def call(argv, log, env, cwd, seconds):
             return process.wait(timeout=seconds)
         finally:
             end(process)
+
+
+def stamp(source, log, done):
+    """Append the lines of ``source`` to ``log`` as they come, each behind the time it was read; until ``done``."""
+    with open(source, "rb") as read, open(log, "ab") as write:
+        part, over = b"", False
+        while not over:
+            over = done.wait(0.2)
+            *lines, part = (part + read.read()).split(b"\n")
+            if over and part:
+                lines.append(part)
+            at = time.time()
+            second = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at))
+            stamped_at = f"{second}.{int(at % 1 * 10)}Z ".encode()
+            write.writelines(stamped_at + line + b"\n" for line in lines)
+            write.flush()
+
+
+@contextlib.contextmanager
+def stamped(log):
+    """A file for a command to write to, as it would to ``log``; its lines reach ``log`` each behind its time."""
+    source = log.with_name(f".{log.name}.unstamped")
+    source.write_bytes(b"")
+    done = threading.Event()
+    writer = threading.Thread(target=stamp, args=(source, log, done), daemon=True)
+    writer.start()
+    try:
+        yield source
+    finally:
+        done.set()
+        writer.join()
+        source.unlink()
 
 
 def said_by(argv, env, cwd, seconds=600):
@@ -1094,7 +1143,7 @@ def copy_files(source, target, only=None):
                 raise ValueError(f"{path.relative_to(source)} is neither a file nor a directory")
 
 
-def assemble(work, out, framework, aiter, launch, commit, tracelens):
+def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None):
     """Write <out>/baseline and then <out>/capture, each whole or not at all."""
     capture, baseline = out / "capture.partial", out / "baseline.partial"
     for partial in (capture, baseline):
@@ -1103,6 +1152,7 @@ def assemble(work, out, framework, aiter, launch, commit, tracelens):
     copy_files(work / "baseline", baseline, only=("results.json", "repetitions"))
     manifest = json.loads((capture / "manifest.json").read_text())
     added = {"aiter": aiter, "launch": launch, "tracelens_commit": tracelens}
+    added |= {"warm_cache": warm} if warm else {}
     if draft := launch.get("reported_arguments", {}).get("draft_config"):
         data = Path(draft["file"]).read_bytes()
         if hashlib.sha256(data).hexdigest() != draft["sha256"]:
@@ -1121,7 +1171,62 @@ def assemble(work, out, framework, aiter, launch, commit, tracelens):
     capture.rename(out / "capture")
 
 
-def keep_unpassed(work, out, step, why, gpus=1):
+def logged(path):
+    """The lines at the end of a server log, without what the logger put before them."""
+    path.seek(max(0, os.fstat(path.fileno()).st_size - TAIL))
+    return [LOGGED.sub("", line) for line in path.read().decode(errors="replace").splitlines()]
+
+
+def raised(lines, start):
+    """``(frames, the exception line)`` of the traceback whose head is ``lines[start]``."""
+    frames = []
+    for line in lines[start + 1 :]:
+        if line.lstrip().startswith('File "'):
+            frames.append(line.strip()[:LINE])
+        elif line and not line[0].isspace():
+            return frames[-FRAMES:], line[:LINE]
+    return frames[-FRAMES:], None
+
+
+def crash_in(lines):
+    """What a server log's ``lines`` say of a server that did not run on: "fatal", the interpreter's error, with the
+    "frames" of the thread it names, innermost first; without one, the "frames" of the first traceback, innermost last,
+    and what it "raised"; "error", what the last traceback raised. Empty where they say none of these."""
+    said, heads = {}, [at for at, line in enumerate(lines) if TRACEBACK in line]
+    fatal = next((at for at, line in enumerate(lines) if FATAL in line), None)
+    if fatal is not None:
+        said["fatal"] = lines[fatal].split(FATAL, 1)[1][:LINE]
+        after = lines[fatal + 1 :]
+        for mark in CRASHED_THREAD:
+            if (at := next((at for at, line in enumerate(after) if mark in line), None)) is not None:
+                frames = []
+                for line in after[at + 1 :]:
+                    if not line.lstrip().startswith('File "'):
+                        break
+                    frames.append(line.strip()[:LINE])
+                said["frames"] = frames[:FRAMES]
+                break
+    elif heads:
+        said["frames"], said["raised"] = raised(lines, heads[0])
+    if heads and (error := raised(lines, heads[-1])[1]):
+        said["error"] = error
+    return said
+
+
+def server_said(top):
+    """crash_in of the server log written last below ``top``, and which log that is; None where it says nothing."""
+    found = None
+    for relative, file in plain_files(top):
+        if relative.name == "server.log":
+            written = os.fstat(file.fileno()).st_mtime
+            if not found or written > found[0]:
+                found = written, relative, crash_in(logged(file))
+    if not found or not found[2]:
+        return None
+    return {"log": f"{top.name}/{found[1].as_posix()}"} | found[2]
+
+
+def keep_unpassed(work, out, step, why, gpus=1, server=None):
     """What a run that stopped had sampled, under a name no reader of a sample takes: the card time is spent, and
     whether the stop was right can still be looked at. Plain files alone, no link followed; the manifest goes by another
     name, so nothing loads the directory as a sample; past ``UNPASSED_LIMIT`` a card the logs and results alone. Returns
@@ -1140,6 +1245,7 @@ def keep_unpassed(work, out, step, why, gpus=1):
     target = out / "unpassed"
     target.mkdir()
     said = {"step": step, "why": why, "bytes": sum(sizes), "kept": "all" if whole else "logs and results"}
+    said |= {"server": server} if server else {}
     write_json(target / "stopped.json", said)  # first: a copy that fails still says of what run it is
     for top in tops:
         for relative, file in plain_files(top):
@@ -1162,6 +1268,7 @@ class Run:
         self.said |= {"commit": plan["commit"], "image": plan["image"], "steps": [], "warnings": []}
         self.said["failed"] = None
         self.began = None
+        self.warm = None
 
     def save(self):
         write_json(self.out / "capture_run.json", self.said)
@@ -1184,10 +1291,23 @@ class Run:
             raise Stopped(self.current, "no time is left of the plan's limit for sampling")
         return seconds
 
-    def call(self, argv, env, cwd, log=None):
-        log = self.logs / (log or f"{self.current}.log")
+    @contextlib.contextmanager
+    def part(self, name):
+        """Record under the step that is running how long this part of it took."""
+        began = time.time()
         try:
-            code = call([str(word) for word in argv], log, env, cwd, self.left())
+            yield
+        finally:
+            self.said["steps"][-1].setdefault("parts_s", {})[name] = round(time.time() - began, 1)
+            self.save()
+
+    def call(self, argv, env, cwd, log=None, timed=False):
+        """Run ``argv``; its output goes to the step's log, with ``timed`` each line behind the time it came."""
+        log = self.logs / (log or f"{self.current}.log")
+        seconds = self.left()
+        try:
+            with stamped(log) if timed else contextlib.nullcontext(log) as output:
+                code = call([str(word) for word in argv], output, env, cwd, seconds)
         except subprocess.TimeoutExpired as error:
             raise Stopped(self.current, f"passed its time limit of {error.timeout:.0f} s") from error
         if code:
@@ -1294,11 +1414,17 @@ def sample(run, plan, args, work):
     run.said["tracelens_commit"] = at[1]
 
     run.step("install")
-    before = image_identity(tree, framework, env, work)
+    # The log's lines carry their times, and what the script does not do is timed here: what of the step was
+    # download, compile or the reading of the image can then be told apart.
+    with run.part("read_before"):
+        before = image_identity(tree, framework, env, work)
     source, cache = plan["aiter_stack"], work / "cache"
-    run.call(["bash", tree / "scripts/install_aklr.sh", cache, framework, source], env, tree)
+    with run.part("script"):
+        script = ["bash", tree / "scripts/install_aklr.sh", cache, framework, source]
+        run.call(script, env | {"PYTHONUNBUFFERED": "1"}, tree, timed=True)  # its lines as they are printed
     env |= dict(line.split("=", 1) for line in (cache / "aklr.env").read_text().splitlines() if line)
-    installed = image_identity(tree, framework, env, work)
+    with run.part("read_after"):
+        installed = image_identity(tree, framework, env, work)
     if any(before[framework][key] != installed[framework][key] for key in ("version", "commit")):
         raise Stopped("install", f"the install replaced the image's {framework}")
     held = before[framework].get("checkout"), installed[framework].get("checkout")
@@ -1315,6 +1441,16 @@ def sample(run, plan, args, work):
     run.said["installed"], run.said["aiter"] = installed, aiter
     if wrong:
         raise Stopped("install", "; ".join(wrong))
+    if (
+        args.warm_cache
+    ):  # before anything serves, so that the profiled server and the measured ones find the same
+        served_env = env | said["recipe"]["launch"].get("env", {})
+        identity = warm_cache.identify(
+            tree, plan["image"], aiter["commit"], aiter["source"], installed["versions"]
+        )
+        jit = warm_cache.modules_directories(served_env, installed[AITER]["file"])
+        run.warm = warm_cache.Warm(args.warm_cache.resolve(), tree, cache, jit, identity)
+        run.said["warm_cache"] = run.warm.restore()
 
     version = work / "version.json"
     write_json(version, {"checkout": str(tree), "new_kernels": [], "overrides": overrides})
@@ -1328,8 +1464,13 @@ def sample(run, plan, args, work):
         argv += ["--grant", args.grant.resolve()] if args.grant else []
         try:
             run.call([*argv, *more], with_path(env, tree / "benchmarks"), tree / "benchmarks")
-        except Stopped:
+        except Stopped as stopped:
             run.keep_logs(work, out.name)
+            if server := server_said(work / out.name):  # so that nobody has to look for it in the log
+                stopped.server = server
+                said_of = [f"fatal: {server['fatal']}" if "fatal" in server else None, server.get("error")]
+                if words := "; ".join(filter(None, said_of)):
+                    stopped.why += f"; {server['log']} says: {words}"
             raise
         return json.loads((out / "results.json").read_text())
 
@@ -1395,8 +1536,23 @@ def sample(run, plan, args, work):
         raise Stopped("launch", f"the profiled server and the measured ones {'; and '.join(why)}")
 
     run.step("assemble")
-    assemble(work, run.out, framework, aiter, launch, plan["commit"], run.said["tracelens_commit"])
+    warm = run.warm and run.warm.count()
+    assemble(work, run.out, framework, aiter, launch, plan["commit"], run.said["tracelens_commit"], warm)
     run.done(ok=True)
+
+
+def save_built(run, plan, whole):
+    """Save what was built for a later sampling. ``whole``: every server ended on its own; AITER's modules are saved
+    only then. The run ends as it would without this."""
+    if run.warm is None:
+        return
+    made_by = {
+        "aklr_commit": plan["commit"],
+        "workload": plan["workload"],
+        "concurrency": plan["concurrency"],
+    }
+    run.warm.save(with_modules=whole, made_by=made_by)
+    run.save()
 
 
 def interrupted(_signal, _frame):
@@ -1413,6 +1569,7 @@ def main(argv=None):
     parser.add_argument("--request", required=True, type=Path, help="the preflight's request for this sample")
     parser.add_argument("--tracelens", type=Path, help=f"default: a clone at {TRACELENS_COMMIT[:12]}")
     parser.add_argument("--grant", type=Path, help="what the workload's owner allows to override")
+    parser.add_argument("--warm-cache", type=Path, help="kept kernels and modules, restored and saved")
     args = parser.parse_args(argv)
     out = args.out.resolve()
     try:
@@ -1428,12 +1585,14 @@ def main(argv=None):
         print(f"capture: {error}", file=sys.stderr)
         return EXIT["setup"]
     before = signal.signal(signal.SIGTERM, interrupted)
+    server = None
     with tempfile.TemporaryDirectory(prefix="aklr-capture-", ignore_cleanup_errors=True) as work:
         try:
             sample(run, plan, args, Path(work).resolve())
+            save_built(run, plan, whole=True)
             return 0
         except Stopped as stopped:
-            step, why = stopped.step, stopped.why
+            step, why, server = stopped.step, stopped.why, stopped.server
         except KeyboardInterrupt:
             step, why = run.current, "interrupted"
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, shutil.Error) as error:
@@ -1441,15 +1600,16 @@ def main(argv=None):
         finally:
             signal.signal(signal.SIGTERM, before)
         run.done(ok=False)
-        run.said["failed"] = {"step": step, "why": why}
+        run.said["failed"] = {"step": step, "why": why} | ({"server": server} if server else {})
         run.save()
         try:
-            left = keep_unpassed(Path(work), out, step, why, plan.get("gpus", 1))
+            left = keep_unpassed(Path(work), out, step, why, plan.get("gpus", 1), server)
         except OSError as error:  # the stop stays the run's reason and code
             left = [f"what was sampled could not be kept: {error}"]
         if left:
             run.said["warnings"] += left
             run.save()
+        save_built(run, plan, whole=False)  # what was compiled by then is as good as after a whole run
         print(f"capture stopped at {step}: {why}", file=sys.stderr)
         return EXIT[step]
 

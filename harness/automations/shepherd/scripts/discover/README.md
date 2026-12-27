@@ -230,6 +230,22 @@ stages, is not sampled: replicas repeat the ranks, and their graph captures and 
 other's file names. On one card nothing of this is asked. `capture_run.json` lists what each model process said under
 `model_processes`.
 
+With `--warm-cache <directory>`, a directory later samplings reach too, what an earlier one compiled is put into the
+cache directory before a server starts, and what this one compiles is saved there (`warm_cache.py`). An entry is used
+only where its manifest names the run's image, AITER commit, where that AITER came from (the image or `stack.json`) and
+toolchain. It may be of another AKLR commit: HIP
+extensions are named by their sources, and FlyDSL's and Triton's own caches are taken only where the entry holds the
+kernels they were built from, each in the tree unchanged and taking nothing of AKLR's from beyond its sources. Triton
+names the files of a compiled kernel by their whole paths, so the restore points them at the run's own cache directory;
+a kernel one of whose files is not beside the others is left as it is, and built again.
+
+`capture_run.json` and the sample's `manifest.json` say under `warm_cache` which entry was used or why none, and what
+was restored, hit, built, rewritten and saved. `rewritten` counts the restored compiled files that were written again:
+built again although restored. One left alone was read from the entry, or no server asked for it.
+
+A restore that fails half way takes back what it had put in place, or names what it could not. The directory is trusted
+as the tree is: what it holds is loaded. None of this fails a sampling.
+
 A run that stops keeps what it had sampled in `unpassed/`, with the step and the reason in `unpassed/stopped.json`; it
 is no sample, and past 2 GiB for each card of the run (so up to 16 GiB under `<out>` on eight cards) the logs and
 results alone are kept. The program stops, naming the step in
@@ -258,6 +274,13 @@ results alone are kept. The program stops, naming the step in
   they cannot be). An option that repeats one is recorded as unproven, the log cannot bear it out, and passes only where
   the installed vLLM's sources, read as `engine_defaults.py` reads a sample's for admission, show the same default; where
   the parser and the sources do not give it alike the run stops before anything serves, naming the option.
+
+The log of the install, `logs/install.log`, carries the time of each line (UTC), and `capture_run.json` says under the
+step's `parts_s` how long the reading of the image before it, the script and the reading after it took: time spent
+downloading, compiling or reading the installed packages can then be told apart. Where the profile or a measurement
+fails and its server's log tells of a server that did not run on, `capture_run.json` and `unpassed/stopped.json` say so
+under `server`, and the reason names it: the interpreter's fatal error with the first frames of the thread it names, or
+the first traceback's last frames and exception, and what the last traceback raised (as `error`).
 
 What the program does not show:
 
@@ -353,6 +376,7 @@ commit of the run. The command is read from that branch too, so it works once th
 | `intake.py`, `job.py`, `publish.py` | the steps of the workflow |
 | `new_sample.py`, `registry.py`, `verdicts.py`, `weights_first.py` | taking a new sample, keeping it, and what it has to show |
 | `capture.py` | sampling on the machine |
+| `warm_cache.py` | what one sampling compiled, kept for the next |
 | `admission.py`, `gates.py` | holding a new sample to its checks, the two against its baseline among them |
 | `provider.py`, `fake_machine.py`, `standins/` | the machine a sample is taken on, and what rehearses it |
 | `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |
