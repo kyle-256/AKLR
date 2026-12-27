@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rank import KINDS, LISTED, NAMES, code, plain  # noqa: E402
+from rank import KINDS, LISTED, NAMES, code, handed, kind_of, plain  # noqa: E402
 
 HEAD = [
     "| # | Priority | Question | Phase | Kind | Call site | Contract | At most of the step | At most of a request | Note |",
@@ -63,7 +63,7 @@ def overview(phases):
         "",
     ]
     counts = "; ".join(
-        f"{p}: {s['suggested']} to hand out (interface reuse {len(s['reuse'])}, kernel needed {len(s['kernel'])}), "
+        f"{p}: {s['suggested']} to hand out ({handed(s)}), "
         f"{len(s['check'])} to compare first, on hold {len(s['hold'])}, low gain {len(s['low'])}"
         for p, s in phases.items()
     )
@@ -98,7 +98,7 @@ def overview(phases):
         request = f"{q['gain_bound_of_request']:.2%}" if q["gain_bound_of_request"] is not None else "—"
         out.append(
             f"| {n} | {q['priority']} | {q['id']} | {phase} | "
-            f"{KINDS[which]} | {code(q['call_site']['function'])} | "
+            f"{kind_of(which, q)} | {code(q['call_site']['function'])} | "
             f"{code(q['contract'])} | {q['gain_bound_of_step']:.2%} | {request} | "
             f"{plain('; '.join(q.get('marks') or [])) or '—'} |"
         )

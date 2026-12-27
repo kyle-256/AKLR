@@ -26,6 +26,7 @@ sample take: its time in the step x (1 - launch floor / its median launch). It i
 """
 
 import argparse
+import collections
 import hashlib
 import json
 import math
@@ -42,6 +43,13 @@ COMMENT_LIMIT = 60000  # GitHub takes 65536 characters in one comment
 LISTED = ("declined", "route_missing", "points_missing")
 LISTS = ("reuse", "kernel", "check", "hold", "low")
 KINDS = {"reuse": "interface reuse", "kernel": "kernel needed", "check": "compare first"}
+# What the tables call a question to hand out that is not ready, by what is left to do.
+NEEDED = {
+    "kernel": "kernel to write",
+    "measurement": "measurement needed",
+    "faster_kernel": "faster kernel needed",
+    "warming": "warm-up needed",
+}
 # What two kernels' errors against one reference are compared in: each is 0 for no error and grows with it. A ratio in dB
 # or a similarity runs the other way. The largest error and an average are both asked for: one kernel can be better in
 # one of them and worse in the other.
@@ -711,6 +719,26 @@ def at_most(questions, times):
     return {item: most for item, (_, most) in together(questions, times).items()}
 
 
+def kind_of(which, question):
+    """What a table calls a question. "kernel needed" is said only where the question does not say more."""
+    needs = question.get("needs") if which == "kernel" else None
+    return ", ".join(dict.fromkeys(NEEDED.get(need, "held") for need in needs or ())) or KINDS[which]
+
+
+def handed(lists):
+    """The questions to hand out, counted by what the tables call them."""
+    counted = collections.Counter(kind_of("kernel", question) for question in lists["kernel"])
+    rest = ", ".join(f"{kind} {n}" for kind, n in counted.items()) or f"{KINDS['kernel']} 0"
+    return f"{KINDS['reuse']} {len(lists['reuse'])}, {rest}"
+
+
+def title_of(which, questions):
+    """A section's heading. It does not say "Kernel needed" over questions that lack something else."""
+    if which == "kernel" and any(question.get("needs") not in (None, ["kernel"]) for question in questions):
+        return "Not served yet: the contract takes the call, and each question says what is left to do"
+    return TITLES[which]
+
+
 def report(lists, merged, times, about):
     given = lists["reuse"] + lists["kernel"]
     out = ["## What AKLR could take over in this sample", ""]
@@ -724,7 +752,7 @@ def report(lists, merged, times, about):
     )
     out += [
         "",
-        f"**{len(given)} to hand out** (interface reuse {len(lists['reuse'])}, kernel needed {len(lists['kernel'])}), "
+        f"**{len(given)} to hand out** ({handed(lists)}), "
         f"together at most {total:.2%} of the step{unsure}; {len(lists['check'])} to compare first, on hold {len(lists['hold'])}, "
         f"low gain {len(lists['low'])}.",
     ]
@@ -749,7 +777,7 @@ def report(lists, merged, times, about):
         ]
         for which in KINDS:
             out += [
-                f"| {q['priority']} | {q['id']} | {KINDS[which]} | "
+                f"| {q['priority']} | {q['id']} | {kind_of(which, q)} | "
                 f"{code(q['call_site']['function'])} | {code(q['contract'])} | {q['gain_bound_of_step']:.2%} | "
                 f"{plain('; '.join(q['marks'])) or '—'} |"
                 for q in lists[which]
@@ -757,7 +785,7 @@ def report(lists, merged, times, about):
         out.append("")
     for which in LISTS:
         if lists[which]:
-            out += [f"### {TITLES[which]} ({len(lists[which])})", ""]
+            out += [f"### {title_of(which, lists[which])} ({len(lists[which])})", ""]
             for question in lists[which]:
                 out += [*details(question, which, times), ""]
     out += ["### The other hotspots", "", "| Verdict | Questions | Kernel time |", "|---|---|---|"]

@@ -329,6 +329,30 @@ def test_work_of_two_kinds_is_both_said(world):
     assert "needs a faster kernel, not a measurement" in listed["marks"]
 
 
+@pytest.mark.parametrize(
+    "needs, status, kind",
+    [
+        (["kernel"], "no_workload", "kernel to write"),
+        (["measurement"], "not_measured", "measurement needed"),
+        (["faster_kernel"], "not_qualified", "faster kernel needed"),
+        (["warming"], "not_warmed", "warm-up needed"),
+    ],
+)
+def test_the_tables_call_the_work_by_what_is_left(world, needs, status, kind):
+    measured = {"speedup": 0.9, "threshold": 1.05} if status == "not_qualified" else {}
+    got, text = world(left(needs, status, **measured))
+    assert f"| Q2 | {kind} |" in text and f"(interface reuse 0, {kind} 1)" in text
+    assert ("### Kernel needed:" in text) is (needs == ["kernel"])
+    assert ("### Not served yet:" in text) is (needs != ["kernel"])
+    assert "| kernel needed |" not in text and ", kernel needed " not in text
+
+
+def test_a_question_that_says_no_more_is_still_called_kernel_needed(world):
+    got, text = world(question("Q2", ["h2"], ready="needs_points"))
+    assert "| Q2 | kernel needed |" in text and "(interface reuse 0, kernel needed 1)" in text
+    assert "### Kernel needed:" in text
+
+
 @pytest.mark.parametrize("beside, noted", [(None, False), (0.0, False), (3.9, False), (20.0, True)])
 def test_time_beside_the_main_stream_is_told(world, beside, noted):
     path = world.pack / "time.json"
