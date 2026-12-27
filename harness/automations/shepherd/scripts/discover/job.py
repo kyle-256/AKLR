@@ -124,7 +124,11 @@ def pack_sample(entry, out):
     if "regression" in entry.get("kind", ""):  # a sample kept for that is not held to the admission line
         options.append("--regression")
     reads = [PACK.parent, OP_CENSUS, CAMPAIGN, entry["capture"], *checkouts, *step_times(entry["capture"])]
-    reads += [place for checkout in checkouts for place in sandbox.git_places(checkout)]
+    # git is asked about the runner's checkouts alone: a directory of the sample can say it borrows any other
+    sample = Path(entry["capture"]).resolve()
+    for checkout in checkouts:
+        if not Path(checkout).resolve().is_relative_to(sample):
+            reads += sandbox.git_places(checkout)
     # one input, one pack: a resumed run depends on it
     env = {"PYTHONHASHSEED": "0"}
     done = run.run_apart(lambda made: [*command, str(made), *options], reads, out, 3600, env)

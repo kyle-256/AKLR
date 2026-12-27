@@ -131,6 +131,19 @@ def test_a_sample_that_links_out_of_itself_is_refused(tmp_path):
     assert str(tmp_path) not in stopped.value.public
 
 
+@pytest.mark.parametrize("link", ["sources", "sources/aiter"])
+def test_a_sample_whose_sources_are_a_link_out_of_it_is_refused(tmp_path, link):
+    """What the sandbox is given to read is given by path: a link there would give what it leads to."""
+    entry = sample(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "aiter").mkdir(parents=True)
+    made = Path(entry["capture"]) / link
+    made.parent.mkdir(exist_ok=True)
+    made.symlink_to(elsewhere)
+    with pytest.raises(job.Failed, match="leads outside"):
+        job.check_sample(entry)
+
+
 def test_a_missing_part_is_named(tmp_path, monkeypatch):
     monkeypatch.setattr(job, "HERE", tmp_path)
     monkeypatch.setattr(job, "PACK", tmp_path / "evidence/pack.py")

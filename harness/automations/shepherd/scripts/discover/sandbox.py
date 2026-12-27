@@ -340,6 +340,14 @@ def apart(command, reads, target, seconds, env=()):
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
             raise
+        # The program may write anywhere below ``place``: with a link where made/ was, publish would copy what it leads
+        # to, which the program itself could not read. All its processes have ended: nothing changes it from here on.
+        try:
+            held = os.lstat(place / "made").st_mode
+        except OSError:
+            held = 0
+        if not stat.S_ISDIR(held):
+            raise ValueError("the program replaced the directory it was to write in")
         if os.path.lexists(made):
             publish(made, target)
     said, complained = (text.replace(str(made), str(target)) for text in (said, complained))

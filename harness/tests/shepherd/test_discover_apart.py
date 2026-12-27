@@ -388,6 +388,47 @@ def test_the_packer_is_given_the_step_times_beside_the_capture_and_no_link(place
     assert (places.out / "check.json").read_text() == ("the step times" if kind == "a file" else "refused")
 
 
+@pytest.mark.parametrize("left", ["a link to what it cannot read", "nothing"])
+def test_a_program_that_replaces_the_directory_it_writes_in_hands_nothing_back(places, left):
+    """It may write anywhere below that directory's parent: with a link there, the job would copy out what the program
+    itself could not read."""
+    (places.kept / places.out.name).write_text("sealed")
+    code = "import os, sys\nfolder = os.path.dirname(sys.argv[1])\nos.chdir('/')\nos.rmdir(folder)\n"
+    code += "os.symlink(sys.argv[2], folder)\n" if left != "nothing" else ""
+    program = [sys.executable, "-B", "-c", code]
+    with pytest.raises(ValueError, match="directory it was to write in"):
+        sandbox.apart(lambda made: [*program, str(made), str(places.kept)], [], places.out, 60)
+    assert not places.out.exists()
+    assert (places.kept / places.out.name).read_text() == "sealed"
+
+
+def test_a_sample_that_says_it_borrows_git_objects_gets_no_other_file_read(places, monkeypatch):
+    """A directory in a sample made to look like a checkout that borrows another directory's objects: git is not asked
+    about what a sample holds, so what it names is not added to what the packer reads."""
+    capture = places.given / "capture"
+    sources = capture / "sources/aiter"
+    for made in (sources / ".git/refs", sources / ".git/objects/info"):
+        made.mkdir(parents=True)
+    (sources / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    (sources / ".git/objects/info/alternates").write_text(f"{places.kept}\n")
+    assert str(places.kept) in sandbox.git_places(sources)  # what asking git about it would hand out
+    packer = places.programs / "pack.py"
+    packer.write_text(
+        "import sys\nfrom pathlib import Path\nout = Path(sys.argv[5])\nout.mkdir()\n"
+        f"try:\n    said = Path({str(places.kept / 'answer')!r}).read_text()\n"
+        "except OSError:\n    said = 'refused'\n(out / 'check.json').write_text(said)\n"
+    )
+    monkeypatch.setattr(job, "PACK", packer)
+    monkeypatch.setattr(job, "CAMPAIGN", places.programs)
+    asked, git_places = [], sandbox.git_places
+    monkeypatch.setattr(sandbox, "git_places", lambda path: asked.append(str(path)) or git_places(path))
+    where = {"path": str(places.programs)}
+    entry = {"capture": str(capture), "tree": where, "sglang": where, "aiter": {"path": str(sources)}}
+    job.pack_sample(entry, places.out)
+    assert (places.out / "check.json").read_text() == "refused"
+    assert asked == [str(places.programs), str(places.programs)]
+
+
 def test_a_checker_of_a_run_is_given_no_other_file(places):
     """``run.merge`` as a run calls it, with a checker that goes looking: it finds the answers and not the rest."""
     stage = SimpleNamespace(inputs=places.given / "in", stack_aiter=[])
