@@ -2376,6 +2376,8 @@ def test_what_a_run_built_is_restored_to_the_next(warming, tmp_path):
     assert warming.run() == 0
     first = warming.said()["warm_cache"]
     assert first["used"] is None and first["saved"]["entries"]["aklr-kernels/hip"] == 1
+    manifest = json.loads((warming.warm / first["saved"]["entry"] / "manifest.json").read_text())
+    assert manifest["aiter_source"] == "image"
     warming.out = tmp_path / "again"
     assert warming.run() == 0
     second = warming.said()["warm_cache"]

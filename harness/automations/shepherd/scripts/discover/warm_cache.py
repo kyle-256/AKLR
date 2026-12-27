@@ -3,7 +3,8 @@
 A store is a directory that both runs reach, trusted as the tree is: what it holds is loaded. Each entry is a directory
 with cache.tar and manifest.json, written under another name and renamed when whole. An entry is used only where its
 manifest names the image, the AITER and the toolchain this run has: with one difference, or one of them left out, none
-of it is used. AITER's commit and the toolchain are compared by the tree's own benchmarks/workload/jit_cache.py, which
+of it is used. Where AITER came from, the image or stack.json, is part of which AITER it is: the image's checkout may
+carry changes, so the same commit is not the same source. AITER's commit and the toolchain are compared by the tree's own benchmarks/workload/jit_cache.py, which
 also labels and judges AITER's modules. A ROCm release is compared where both sides state one; the image's digest, which
 has to be the same, fixes it.
 
@@ -13,6 +14,9 @@ FlyDSL's key leaves out a helper that is reached through its module by a functio
 restored only where the entry holds the kernels they were built from, each in the tree as it was and taking nothing of
 AKLR's from beyond its own sources, which a comparison of sources would not see change. For FlyDSL code of AKLR that is no kernel,
 whose module names say nothing of its sources, the directories of its function names are left out.
+
+Triton names the files of a compiled kernel by their whole paths, so a copy of its cache elsewhere is never read: the
+restore points them at the cache directory of this run.
 
 Nothing here fails a sampling: what cannot be restored is built anew, and what cannot be saved is said. A restore
 that fails while it puts an entry's files in place takes them back, and says which of them it could not.
@@ -42,8 +46,18 @@ AKLR = ("aklr-kernels/hip", "aklr-kernels/flydsl", "aklr-kernels/triton", "aklr-
 COMPILERS = ("flydsl-runtime", "triton")  # the compilers' own caches
 CARRIED = (*AKLR, *COMPILERS)
 MODULES = "aiter-jit"  # AITER's: the *.so files straight in the directory it builds into
+# the file each compiler writes for one thing it builds, and writes again if it builds that again
+COMPILED = {
+    "aklr-kernels/hip": "aklr-kernels/hip/*/*/*.so",
+    "flydsl-runtime": "flydsl-runtime/*/*.pkl",
+    "triton": "triton/*/__grp__*",
+}
+REWRITTEN = (
+    "restored compiled files that were written again, so built again although restored; one left alone was read from "
+    "the entry or never asked for"
+)
 # what a manifest and the run it is offered to both have to say
-REQUIRED = ("image", "aiter_commit", "torch", "python", "hipcc", "flydsl", "triton")
+REQUIRED = ("image", "aiter_commit", "aiter_source", "torch", "python", "hipcc", "flydsl", "triton")
 ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError, tarfile.TarError)
 # what loads a module by a name or a path that is a value; the first two can be judged where the name is written out
 LOADERS = ("__import__", "import_module", "spec_from_file_location", "module_from_spec", "SourceFileLoader")
@@ -131,6 +145,41 @@ def digest(file):
         for block in iter(lambda: stream.read(1 << 20), b""):
             total.update(block)
     return total.hexdigest()
+
+
+def relocate(stage, cache):
+    """Point the groups of Triton's cache in ``stage`` at ``cache``, where they are going: a group names its files by
+    their whole paths, and Triton takes none of a group one of whose paths is not there. A group is moved only if every
+    file it names was in a directory of the group's own name and is here beside it; any other is left as it is.
+    ``(moved, left)``."""
+    moved = left = 0
+    for group in stage.glob(COMPILED["triton"]):
+        try:
+            said = json.loads(group.read_text())
+            here = {}
+            for name, path in said["child_paths"].items():
+                path = PurePosixPath(path)
+                if path.parent.name == group.parent.name and (group.parent / path.name).is_file():
+                    here[name] = str(cache / "triton" / group.parent.name / path.name)
+            if len(here) != len(said["child_paths"]):
+                raise ValueError("a file of the group is not beside it")
+            group.write_text(json.dumps(said | {"child_paths": here}))
+            moved += 1
+        except ERRORS:
+            left += 1
+    return moved, left
+
+
+def stamps(cache, names):
+    """``{name: what changes when the file is written again}`` of those of ``names`` that ``cache`` has."""
+    found = {}
+    for name in names:
+        try:
+            said = (cache / name).stat()
+        except OSError:
+            continue
+        found[name] = (said.st_ino, said.st_mtime_ns, said.st_size)
+    return found
 
 
 def carried(name):
@@ -330,6 +379,8 @@ class Warm:
         self.shipped = modules(self.jit) | modules(self.packaged)  # before anything is restored or built
         self.record = {"schema": SCHEMA, "used": None, "why": None, "rejected": {}, "restored": {}}
         self.before = {}  # category -> ids restored
+        # category -> {compiled file restored: its stamp}
+        self.placed = {category: {} for category in COMPILED}
         self.restored_modules = set()
 
     def unlike(self, manifest):
@@ -338,7 +389,7 @@ class Warm:
         wrong = [f"the manifest names no {name}" for name in REQUIRED if not said.get(name)]
         wrong += [f"this run gives no {name}" for name in REQUIRED if not mine.get(name)]
         wrong += self.labeller.other_build(said, mine)
-        for name in ("flydsl", "triton"):
+        for name in ("aiter_source", "flydsl", "triton"):
             if said.get(name) and mine.get(name) and said[name] != mine[name]:
                 wrong.append(f"{name} {said[name]}, not {mine[name]}")
         return list(dict.fromkeys(wrong))
@@ -425,7 +476,12 @@ class Warm:
                 for category in (*COMPILERS, "aklr-kernels/flydsl", "aklr-kernels/triton"):
                     shutil.rmtree(stage / category, ignore_errors=True)
                 left_out["flydsl-runtime, triton"] = why
+            moved, left_as_they_were = relocate(stage, self.cache.absolute())
             found = held(stage)
+            compiled = {
+                category: [str(file.relative_to(stage)) for file in stage.glob(pattern)]
+                for category, pattern in COMPILED.items()
+            }
             built = modules(stage / MODULES)
             if built:
                 wrong, _ = self.labeller.judge(stage / MODULES, self.identity)
@@ -441,6 +497,8 @@ class Warm:
                     self.record["left_behind"] = left
                 raise
         self.before = found
+        self.placed = {category: stamps(self.cache, names) for category, names in compiled.items()}
+        self.record["triton_groups"] = {"moved": moved, "left_as_they_were": left_as_they_were}
         self.record["left_out"] = left_out
         stated = (manifest.get("rocm"), self.identity.get("rocm"))
         self.record["not_stated"] = [] if all(stated) else ["rocm"]
@@ -461,8 +519,9 @@ class Warm:
                 put_file(stage / MODULES / name, self.jit / name, done)
 
     def count(self):
-        """What the servers built, and what of the restored entry they hit: asked for, or for FlyDSL's runtime cache,
-        read with the rest of its function."""
+        """What the servers built, what of the restored entry they hit (asked for, or for FlyDSL's runtime cache, read
+        with the rest of its function), and what of it they built again (``REWRITTEN``). A server that finds a restored
+        kernel of no use builds it either under another name, counted as built, or over the restored one."""
         try:
             now, asked = held(self.cache), asked_for(self.cache)
             self.record["built"] = {
@@ -472,6 +531,11 @@ class Warm:
             self.record["hit"] = {
                 name: len(self.before.get(name, set()) & ids) for name, ids in asked.items()
             }
+            self.record["rewritten"] = {}
+            for category, placed in self.placed.items():
+                found = stamps(self.cache, placed)
+                self.record["rewritten"][category] = sum(found.get(name) != placed[name] for name in placed)
+            self.record["rewritten_means"] = REWRITTEN
         except ERRORS as error:
             self.record["why"] = self.record["why"] or f"not counted: {type(error).__name__}: {error}"
         return self.record
@@ -549,11 +613,11 @@ class Warm:
         return self.record
 
 
-def identify(tree, image, aiter_commit, versions):
-    """This run in a manifest's words. ``image``: the plan's, by digest; ``versions``: ``{distribution: version}`` as
-    installed. ``{}`` where the tree's jit_cache.py cannot say: nothing is restored or saved then."""
+def identify(tree, image, aiter_commit, aiter_source, versions):
+    """This run in a manifest's words. ``image``: the plan's, by digest; ``aiter_source``: "image" or "stack", where the
+    AITER that serves came from; ``versions``: ``{distribution: version}`` as installed. ``{}`` where the tree's jit_cache.py cannot say: nothing is restored or saved then."""
     try:
         said = labeller(tree).here(aiter_commit, image.rsplit("@", 1)[-1])
     except Exception:  # none there, or whatever the tree's file raises: the sampling goes on
         return {}
-    return said | {name: versions.get(name) for name in ("flydsl", "triton")}
+    return said | {"aiter_source": aiter_source} | {name: versions.get(name) for name in ("flydsl", "triton")}

@@ -232,12 +232,19 @@ other's file names. On one card nothing of this is asked. `capture_run.json` lis
 
 With `--warm-cache <directory>`, a directory later samplings reach too, what an earlier one compiled is put into the
 cache directory before a server starts, and what this one compiles is saved there (`warm_cache.py`). An entry is used
-only where its manifest names the run's image, AITER commit and toolchain. It may be of another AKLR commit: HIP
+only where its manifest names the run's image, AITER commit, where that AITER came from (the image or `stack.json`) and
+toolchain. It may be of another AKLR commit: HIP
 extensions are named by their sources, and FlyDSL's and Triton's own caches are taken only where the entry holds the
-kernels they were built from, each in the tree unchanged and taking nothing of AKLR's from beyond its sources. `capture_run.json` and
-the sample's `manifest.json` say under `warm_cache` which entry was used or why none, and what was restored, hit,
-built and saved. A restore that fails half way takes back what it had put in place, or names what it could not. The
-directory is trusted as the tree is: what it holds is loaded. None of this fails a sampling.
+kernels they were built from, each in the tree unchanged and taking nothing of AKLR's from beyond its sources. Triton
+names the files of a compiled kernel by their whole paths, so the restore points them at the run's own cache directory;
+a kernel one of whose files is not beside the others is left as it is, and built again.
+
+`capture_run.json` and the sample's `manifest.json` say under `warm_cache` which entry was used or why none, and what
+was restored, hit, built, rewritten and saved. `rewritten` counts the restored compiled files that were written again:
+built again although restored. One left alone was read from the entry, or no server asked for it.
+
+A restore that fails half way takes back what it had put in place, or names what it could not. The directory is trusted
+as the tree is: what it holds is loaded. None of this fails a sampling.
 
 A run that stops keeps what it had sampled in `unpassed/`, with the step and the reason in `unpassed/stopped.json`; it
 is no sample, and past 2 GiB for each card of the run (so up to 16 GiB under `<out>` on eight cards) the logs and

@@ -41,6 +41,7 @@ IDENTITY = {
     "image": "sha256:" + "1" * 64,
     "aiter_commit": "b" * 40,
     "aiter_record_sha256": None,
+    "aiter_source": "image",
     "hipcc": "HIP version: 7.0; AMD clang version 23.0.0git (https://example.invalid abc)",
     "rocm": "10.0.0",
     "python": "3.12",
@@ -52,6 +53,7 @@ IDENTITY = {
 OTHER = {
     "image": "sha256:" + "2" * 64,
     "aiter_commit": "c" * 40,
+    "aiter_source": "stack",
     "hipcc": "HIP version: 7.0; AMD clang version 22.0.0git (https://example.invalid def)",
     "python": "3.11",
     "torch": "2.12.0",
@@ -197,12 +199,29 @@ def test_one_difference_rejects_the_whole_entry(tmp_path, tree, name):
     assert name.split("_")[0] in refused(tmp_path, tree, IDENTITY | {name: OTHER[name]}).lower()
 
 
-@pytest.mark.parametrize("name", ("image", "aiter_commit", "torch", "python", "hipcc", "flydsl", "triton"))
+@pytest.mark.parametrize(
+    "name", ("image", "aiter_commit", "aiter_source", "torch", "python", "hipcc", "flydsl", "triton")
+)
 def test_an_item_left_out_on_either_side_rejects_the_whole_entry(tmp_path, tree, name):
     saved(tmp_path, tree)
     assert f"this run gives no {name}" in refused(tmp_path, tree, IDENTITY | {name: None})
     manifest_says(tmp_path, lambda manifest: manifest.pop(name))
     assert f"the manifest names no {name}" in refused(tmp_path, tree, name="third")
+
+
+def test_the_same_commit_from_stack_json_is_not_the_images_aiter(tmp_path, tree):
+    saved(tmp_path, tree)
+    why = refused(tmp_path, tree, IDENTITY | {"aiter_source": "stack"})
+    assert why == "aiter_source image, not stack"
+
+
+def test_a_run_names_where_its_aiter_came_from(tmp_path, tree):
+    write(
+        tree / warm_cache.LABELLER,
+        "def here(commit, image):\n    return {'aiter_commit': commit, 'image': image}\n",
+    )
+    said = warm_cache.identify(tree, "repo/name@sha256:1", "b" * 40, "stack", {"flydsl": "0.4.2"})
+    assert said["aiter_source"] == "stack" and said["image"] == "sha256:1" and said["flydsl"] == "0.4.2"
 
 
 def test_a_compiler_is_compared_by_its_clang_line(tmp_path, tree):
@@ -338,7 +357,7 @@ def test_a_tree_that_cannot_compare_restores_and_saves_nothing(tmp_path, tree):
     assert "jit_cache.py" in run.warm.restore()["why"]
     builds(run.cache)
     assert "jit_cache.py" in run.warm.save(with_modules=True, made_by={})["not_saved"]
-    assert warm_cache.identify(tree, "image@sha256:1", "b" * 40, {}) == {}
+    assert warm_cache.identify(tree, "image@sha256:1", "b" * 40, "image", {}) == {}
 
 
 def test_aiters_modules_are_saved_after_a_whole_run_and_put_back_beside_the_packages(tmp_path, tree):
@@ -561,3 +580,102 @@ def test_what_cannot_reach_aklr_keeps_the_compilers_caches(tmp_path, tree):
     )
     run, record = built_with(tmp_path, tree, added)
     assert record["used"] and record["left_out"] == {} and record["restored"]["flydsl-runtime"] == 2
+
+
+def triton_kernel(cache, kernel="HASH", files=("k.json", "k.hsaco"), named=None):
+    """A kernel of Triton's cache as Triton writes one: its files, and a group naming them by their whole paths.
+    ``named``: the group's text in place of that."""
+    directory = cache / "triton" / kernel
+    for name in files:
+        write(directory / name, name)
+    group = json.dumps({"child_paths": {name: str(directory / name) for name in files}})
+    return write(directory / "__grp__k.json", group if named is None else named)
+
+
+def read(cache, kernel="HASH"):
+    """The paths of a kernel's group, or None where one of them is not there, which is when Triton compiles it."""
+    paths = json.loads((cache / "triton" / kernel / "__grp__k.json").read_text())["child_paths"]
+    return paths if all(Path(path).is_file() for path in paths.values()) else None
+
+
+def built_and_saved(run, **kernels):
+    for kernel, how in kernels.items():
+        triton_kernel(run.cache, kernel, **how)
+    record = run.warm.save(with_modules=True, made_by={"aklr_commit": "d" * 40})
+    assert "not_saved" not in record, record
+
+
+def written_again(file):
+    """As Triton and FlyDSL write: under another name, then into place."""
+    other = write(file.with_name(f"{file.name}.new"), file.read_text())
+    other.replace(file)
+
+
+def test_a_restored_triton_kernel_names_its_files_where_they_were_put(tmp_path, tree):
+    first = a_run(tmp_path, tree, "first")
+    first.warm.restore()
+    builds(first.cache)
+    built_and_saved(first, HASH={})
+    shutil.rmtree(first.cache)  # as of a run on another machine: nothing of it is there
+    second = a_run(tmp_path, tree, "second")
+    record = second.warm.restore()
+    directory = second.cache / "triton/HASH"
+    assert read(second.cache) == {name: str(directory / name) for name in ("k.json", "k.hsaco")}
+    assert record["triton_groups"] == {"moved": 1, "left_as_they_were": 0}
+    # and again from what this run saves, in which the group names this run's directory
+    builds(second.cache)
+    built_and_saved(second, OTHER={})
+    shutil.rmtree(second.cache)
+    third = a_run(tmp_path, tree, "third")
+    assert third.warm.restore()["triton_groups"] == {"moved": 2, "left_as_they_were": 0}
+    assert read(third.cache) and read(third.cache, "OTHER")
+    assert all(path.startswith(str(third.cache)) for path in read(third.cache, "OTHER").values())
+
+
+BESIDE = ("k.json", "k.hsaco")
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        # one of them is not there, and one in a directory of another name
+        {"k.json": "/old/triton/HASH/k.json", "k.hsaco": "/old/triton/HASH/gone.hsaco"},
+        {"k.json": "/old/triton/HASH/k.json", "k.hsaco": "/old/triton/OTHER/k.hsaco"},
+        {"k.hsaco": "/old/elsewhere/k.hsaco"},
+        {"k.hsaco": "/old/triton/HASH/.."},
+        {"k.hsaco": 3},
+        ["/old/triton/HASH/k.hsaco"],
+        None,
+    ],
+)
+def test_a_group_whose_files_are_not_all_beside_it_is_left_as_it_is(tmp_path, tree, group):
+    text = "not json" if group is None else json.dumps({"child_paths": group})
+    first = a_run(tmp_path, tree, "first")
+    first.warm.restore()
+    builds(first.cache)
+    built_and_saved(first, HASH={"named": text}, OTHER={})
+    second = a_run(tmp_path, tree, "second")
+    record = second.warm.restore()
+    assert record["used"] == entry(tmp_path).name
+    assert (second.cache / "triton/HASH/__grp__k.json").read_text() == text
+    assert record["triton_groups"] == {"moved": 1, "left_as_they_were": 1}
+
+
+def test_what_is_built_again_although_restored_is_counted(tmp_path, tree):
+    first = a_run(tmp_path, tree, "first")
+    first.warm.restore()
+    builds(first.cache)
+    built_and_saved(first, HASH={}, OTHER={})
+    assert first.warm.count()["rewritten"] == {"aklr-kernels/hip": 0, "flydsl-runtime": 0, "triton": 0}
+    second = a_run(tmp_path, tree, "second")
+    second.warm.restore()
+    untouched = second.warm.count()
+    assert untouched["rewritten"] == {"aklr-kernels/hip": 0, "flydsl-runtime": 0, "triton": 0}
+    assert untouched["rewritten_means"] == warm_cache.REWRITTEN
+    read(second.cache)  # reading is no writing
+    triton_kernel(second.cache, "NEW")
+    assert second.warm.count()["rewritten"]["triton"] == 0 and second.warm.count()["built"]["triton"] == 1
+    written_again(second.cache / "triton/HASH/__grp__k.json")  # the same words: still built again
+    written_again(second.cache / f"flydsl-runtime/{RUNTIME[0]}/0001.pkl")
+    written_again(second.cache / HIP / "aklr_hip_0123.so")
+    assert second.warm.count()["rewritten"] == {"aklr-kernels/hip": 1, "flydsl-runtime": 1, "triton": 1}

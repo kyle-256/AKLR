@@ -1445,7 +1445,9 @@ def sample(run, plan, args, work):
         args.warm_cache
     ):  # before anything serves, so that the profiled server and the measured ones find the same
         served_env = env | said["recipe"]["launch"].get("env", {})
-        identity = warm_cache.identify(tree, plan["image"], aiter["commit"], installed["versions"])
+        identity = warm_cache.identify(
+            tree, plan["image"], aiter["commit"], aiter["source"], installed["versions"]
+        )
         jit = warm_cache.modules_directories(served_env, installed[AITER]["file"])
         run.warm = warm_cache.Warm(args.warm_cache.resolve(), tree, cache, jit, identity)
         run.said["warm_cache"] = run.warm.restore()
