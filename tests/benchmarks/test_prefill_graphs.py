@@ -52,7 +52,8 @@ class profile:
                 ts += 1
                 args = {"kernel": kernel + ".kd", "correlation": ts} if kernel else {}
                 events.append({"ph": "X", "cat": "cuda_runtime", "name": name, "ts": ts, "dur": 0, "args": args})
-        with gzip.open(path, "wt") as file:
+        assert path.endswith(".json"), path  # the probe packs it itself
+        with open(path, "w") as file:
             json.dump({"traceEvents": events}, file)
 """,
     "sglang/__init__.py": "",
@@ -152,6 +153,9 @@ def test_every_bucket_of_both_models_is_traced_under_a_name_of_its_own(tmp_path,
         "PrefillCudaGraphRunner.capture_one_shape",
     ]
     assert not said["problems"] and not said["skipped"]
+    assert [f.name for f in serve.raw.glob("*.json")] == [
+        f"status_{said['pid']}.json"
+    ]  # no unpacked trace is left
     assert [(c["role"], c["size"], c["chunks"], c["rank"], c["segments"]) for c in said["captures"]] == [
         ("target", 32, 0, 3, 3),
         ("target", 16, 0, 3, 3),

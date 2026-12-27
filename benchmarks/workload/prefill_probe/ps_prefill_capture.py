@@ -9,8 +9,10 @@ workload/prefill_graphs.py reads both after the run."""
 from __future__ import annotations
 
 import functools
+import gzip
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -135,7 +137,7 @@ def _finish(probe: Probe, started, segments: int | None) -> None:
         else:
             file = probe.out / trace_name(key)
             probe.out.mkdir(parents=True, exist_ok=True)
-            profiler.export_chrome_trace(str(file))
+            _export(profiler, file)
             probe.said["captures"].append(
                 {
                     **key,
@@ -149,6 +151,18 @@ def _finish(probe: Probe, started, segments: int | None) -> None:
     spent = probe.said["spent_s"]
     spent[key["role"]] = spent.get(key["role"], 0.0) + time.monotonic() - began
     probe.write()
+
+
+def _export(profiler, file: Path) -> None:
+    """``file`` (.json.gz), packed lightly: torch's own .gz export packs at the slowest level, which takes several
+    seconds a bucket, and the profiler has a budget of time."""
+    plain = file.with_suffix("")
+    profiler.export_chrome_trace(str(plain))
+    try:
+        with plain.open("rb") as written, gzip.open(file, "wb", compresslevel=1) as packed:
+            shutil.copyfileobj(written, packed, 1 << 20)
+    finally:
+        plain.unlink()
 
 
 def patch_runner(probe: Probe, module) -> None:
