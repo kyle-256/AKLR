@@ -5,6 +5,7 @@ import ctypes
 import errno
 import json
 import os
+import platform
 import signal
 import subprocess
 import sys
@@ -322,6 +323,72 @@ def test_agents_start_where_their_user_holds_every_key_it_may(place, monkeypatch
             taker.wait(30)
     until(lambda: keys(user) == 0, "the keys taken for the test were left behind", 30)
     no_more_keys(held)
+
+
+# argv: a key's number
+READS = """
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+held = ctypes.create_string_buffer(64)
+read = (ctypes.c_long(11), ctypes.c_long(int(sys.argv[1])), held, ctypes.c_long(64))
+got = libc.syscall(ctypes.c_long(250), *read)
+print("read", got, held.value.decode() if got > 0 else ctypes.get_errno(), flush=True)
+"""
+# argv: the scripts, "program" or "agent", which calls the machine refuses, a directory for the stage, READS.
+# It holds a key in a session keyring of its own, then refuses those calls to itself and to all it starts, as a
+# container's seccomp profile does.
+MACHINE = """
+import ctypes, struct, subprocess, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from discover import netns, sandbox
+kind, refused, at, reads = sys.argv[2:]
+libc = ctypes.CDLL(None, use_errno=True)
+netns.leave_keyrings(libc)
+added = (b"user", b"aklr-test-starters", b"canary", ctypes.c_long(6), ctypes.c_long(-3))
+key = libc.syscall(ctypes.c_long(248), *added)
+command = [sys.executable, "-I", "-c", reads, str(key)]
+print("outside", subprocess.run(command, capture_output=True, text=True, timeout=60).stdout, end="")
+number, every = (netns.LOAD, netns.NUMBER), [(netns.EQUAL, n, "deny", None) for n in netns.KEYRINGS]
+joining = [
+    (netns.EQUAL, netns.KEYRINGS[2], None, "allow"),
+    (netns.LOAD, netns.FIRST),
+    (netns.EQUAL, netns.JOIN_SESSION_KEYRING, "deny", None),
+]
+ends = ["allow", (netns.RETURN, netns.ALLOW), "deny", (netns.RETURN, netns.ERRNO | 1)]
+code = netns.assembled([number, *(every if refused == "every call" else joining), *ends])
+held = ctypes.create_string_buffer(code)
+program = ctypes.create_string_buffer(struct.pack("HxxxxxxP", len(code) // 8, ctypes.addressof(held)))
+if libc.prctl(38, ctypes.c_ulong(1), 0, 0, 0) or libc.prctl(22, ctypes.c_ulong(2), program, 0, 0):
+    sys.exit("no filter could be set")
+if kind == "program":
+    done = sandbox.apart(lambda made: command, [], Path(at) / "out", 60)
+    print("inside", done.returncode, done.stdout + done.stderr)
+else:
+    stage = sandbox.Stage(at)
+    try:
+        directory = stage.add_agent("g1")
+        log, env = stage.root / "log", sandbox.environment(stage, directory)
+        ended = sandbox.run(stage, directory, stage.root / "no.sock", command, env, "", log, 60)
+        print("inside", ended, log.read_text())
+    finally:
+        stage.remove()
+"""
+
+
+@pytest.mark.skipif(platform.machine() != "x86_64", reason="the filter knows the system calls of x86_64 only")
+@pytest.mark.parametrize("kind", ["program", "agent"])
+@pytest.mark.parametrize("refused", ["every call", "joining alone"])
+def test_where_no_keyring_can_be_joined_the_starters_is_not_readable_either(place, kind, refused):
+    command = [sys.executable, "-B", "-c", MACHINE, str(SCRIPTS), kind, refused, str(place), READS]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    outside, _, inside = done.stdout.partition("\ninside ")
+    assert outside == "outside read 6 canary", done.stdout + done.stderr
+    if refused == "every call":  # nothing to join, and nothing to read: the sandbox starts
+        assert inside.split("\n")[:2] == ["0 read -1 1", ""], done.stdout + done.stderr
+    else:  # the starter's could be read: it does not
+        assert inside.startswith(f"{netns.NOT_STARTED} {netns.SAID}"), done.stdout + done.stderr
+        assert "can still be read" in inside and "canary" not in inside
 
 
 def test_an_agent_whose_sandbox_did_not_start_says_why(tmp_path):

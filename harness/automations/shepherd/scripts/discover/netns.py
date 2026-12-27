@@ -127,17 +127,22 @@ def only_ip_sockets(libc):
 
 def leave_keyrings(libc):
     """Join a new, anonymous session keyring: what the starter's holds is not this process's any more. Its number; None
-    where there is none to join."""
+    where the calls on keyrings are refused, which must then hold for reading the starter's too."""
     arguments = (ctypes.c_long(JOIN_SESSION_KEYRING), ctypes.c_long(0))
     if (number := libc.syscall(ctypes.c_long(KEYRINGS[2]), *arguments)) < 0:
         # where the calls are refused or the kernel has no keys, there is nothing this process can reach by them
-        if (code := ctypes.get_errno()) not in (errno.EPERM, errno.ENOSYS):
+        code = ctypes.get_errno()
+        if code not in (errno.EPERM, errno.ENOSYS):
             full = (
                 ": the user holds as many kernel keys as it may (/proc/key-users)"
                 if code == errno.EDQUOT
                 else ""
             )
             raise OSError(code, f"no new session keyring could be joined{full}")
+        # nothing was left behind: that the starter's is out of reach is looked at, not supposed
+        reading = (ctypes.c_long(READ), ctypes.c_long(SESSION_KEYRING), ctypes.c_long(0), ctypes.c_long(0))
+        if libc.syscall(ctypes.c_long(KEYRINGS[2]), *reading) >= 0:
+            raise OSError(code, "no new session keyring could be joined, and the starter's can still be read")
         return None
     return number
 

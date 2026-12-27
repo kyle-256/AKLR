@@ -366,8 +366,9 @@ commit of the run. The command is read from that branch too, so it works once th
   `/proc` but the list of processors; `run_record.json` says which it was (`sandbox`, `own_proc`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
   may run code.
 - Where the job is root, an agent's session keyring is joined before the change of user, so it is counted against root:
-  a machine on which `nobody` holds as many kernel keys as it may still starts its agents. Where the kernel lets a
-  keyring be joined at all, a sandbox starts with one that is new and empty, or does not start.
+  a machine on which `nobody` holds as many kernel keys as it may still starts its agents. A sandbox starts with a
+  keyring that is new and empty; where the machine refuses the calls on keyrings, it starts only if the starter's
+  cannot be read either.
 - A sandbox that is ended from outside, by its time limit or by the job's death, leaves processes without a parent. A
   reaper above each sandbox (`reaper.py`) collects them, so that a runner whose first process collects nothing does not
   fill up with them and their kernel keys. Where the job itself is killed, the reaper and the watcher (`watch.py`) are
