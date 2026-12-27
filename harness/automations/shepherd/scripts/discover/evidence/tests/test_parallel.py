@@ -1,18 +1,30 @@
 """One process a trace: the answers come in the items' order, and a process that ends without its whole answer fails
 the call."""
 
+import collections
 import os
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import parallel  # noqa: E402
+
+ALONE = parallel.alone
+
+
+@pytest.fixture(autouse=True)
+def forks(monkeypatch):
+    """As in the programs that call each(): one thread. A test runner may have more, as under pytest -n."""
+    monkeypatch.setattr(parallel, "alone", lambda: True)
 
 
 def twice(item):
@@ -133,3 +145,113 @@ def test_the_answers_are_in_a_directory_of_the_users_own_that_is_gone_afterwards
 
     assert parallel.each(mode_of_the_directory, range(2)) == [0o700, 0o700]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_process_with_one_thread_reads_in_processes_of_their_own():
+    code = "import os, parallel; print(len({*parallel.each(lambda item: os.getpid(), range(3))} - {os.getpid()}))"
+    env = os.environ | {"PYTHONPATH": str(Path(parallel.__file__).parent)}
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", code], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert done.stdout == "3\n", done.stderr
+
+
+def test_beside_another_thread_the_items_are_read_here(monkeypatch):
+    monkeypatch.setattr(parallel, "alone", ALONE)
+    lock, held, leave = threading.Lock(), threading.Event(), threading.Event()
+
+    def holder():
+        with lock:
+            held.set()
+            time.sleep(0.5)
+        leave.wait()
+
+    def read(item):
+        with lock:  # a process forked while the other thread holds it would wait here for ever
+            return twice(item)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    try:
+        assert held.wait(10)
+        answers = parallel.each(read, range(3), seconds=20)
+    finally:
+        leave.set()
+        thread.join()
+    assert answers == [(0, os.getpid()), (2, os.getpid()), (4, os.getpid())]
+
+
+def closed(path):
+    raise PermissionError(13, "Permission denied", path)
+
+
+def test_where_proc_cannot_be_read_a_process_with_one_thread_still_forks():
+    code = (
+        "import os, parallel\n"
+        "def closed(path): raise PermissionError(13, 'denied', path)\n"
+        "parallel.os.listdir = closed\n"
+        "print(len({*parallel.each(lambda item: os.getpid(), range(3))} - {os.getpid()}))"
+    )
+    env = os.environ | {"PYTHONPATH": str(Path(parallel.__file__).parent)}
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", code], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert done.stdout == "3\n", done.stderr
+
+
+@pytest.mark.parametrize("what", ["a thread of Python's", "a library with threads of its own"])
+def test_where_proc_cannot_be_read_and_there_may_be_threads_the_items_are_read_here(monkeypatch, what):
+    monkeypatch.setattr(parallel, "alone", ALONE)
+    monkeypatch.setattr(parallel.os, "listdir", closed)
+    for name in parallel.NATIVE:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(parallel._thread, "_count", lambda: 0)
+    if what == "a thread of Python's":
+        monkeypatch.setattr(parallel._thread, "_count", lambda: 1)
+    else:
+        monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+    assert parallel.each(twice, range(3)) == [(0, os.getpid()), (2, os.getpid()), (4, os.getpid())]
+
+
+def test_read_here_or_in_processes_the_answers_are_the_same(monkeypatch):
+    def read(item):
+        return collections.Counter(a=item), collections.defaultdict(list, b=[item]), {item}, (item, Path("x"))
+
+    def refuse(item):
+        if item:
+            raise ValueError(f"item {item}")
+        return item
+
+    def odd(item):
+        raise Both("no such kernel", "line 7")
+
+    def said(function):
+        try:
+            answers = parallel.each(function, range(3))
+        except Exception as error:
+            return type(error), str(error)
+        return answers, [[type(part) for part in answer] for answer in answers]
+
+    forked = [said(function) for function in (read, refuse, odd, lambda item: lambda: item)]
+    monkeypatch.setattr(parallel, "alone", lambda: False)
+    assert [said(function) for function in (read, refuse, odd, lambda item: lambda: item)][:3] == forked[:3]
+    assert said(lambda item: lambda: item)[0] is forked[3][0] is RuntimeError
+
+
+def test_a_process_that_does_not_end_fails_the_call_and_none_stays(tmp_path):
+    def sleeps(item):
+        (tmp_path / str(item)).write_text(str(os.getpid()))
+        if item:
+            time.sleep(600)
+        return item
+
+    began = time.monotonic()
+    with pytest.raises(
+        RuntimeError, match=r"more than 2 s: sleeps had not finished item 2 \(1\), item 3 \(2\), of 4"
+    ):
+        parallel.each(sleeps, range(4), 2, seconds=2)
+    assert time.monotonic() - began < 30
+    assert sorted(made.name for made in tmp_path.iterdir()) == ["0", "1", "2"]
+    for made in tmp_path.iterdir():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(made.read_text()), 0)
