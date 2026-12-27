@@ -209,8 +209,18 @@ It needs all of [#187](https://github.com/zhenhuang12/AKLR/pull/187), the server
 `--keep-sources`, `--route-record` and `--waves-before-window`, and the dependency check of
 [#189](https://github.com/zhenhuang12/AKLR/pull/189), `benchmarks/workload/preflight.py`. Its test runs that reach the
 install are skipped, saying so, in a checkout without #187.
+On a plan of N > 1 cards the model processes, by their own process records, have to be N processes holding N different
+cards, one each, as ranks 0..N-1 of one world, with no data-parallel replica stated by the server (so world size times
+replicas is N). The traces of each window, timed or with stacks, those of each captured graph, and the route records have
+to be one of each of those processes. A trace is matched by the pid and rank it states itself, never by its name or by
+how many there are; a route record by its pid, and by its rank where it states one. This needs a process record that
+states rank and cards. A plan with data-parallel replicas, or SGLang pipeline stages, is not sampled: replicas repeat the
+ranks, and their graph captures and those of pipeline stages take each other's file names. On one card nothing of this is
+asked. `capture_run.json` lists what each model process said under `model_processes`.
+
 A run that stops keeps what it had sampled in `unpassed/`, with the step and the reason in `unpassed/stopped.json`; it
-is no sample, and past 2 GiB the logs and results alone are kept. The program stops, naming the step in
+is no sample, and past 2 GiB for each card of the run (so up to 16 GiB under `<out>` on eight cards) the logs and
+results alone are kept. The program stops, naming the step in
 `capture_run.json`, where:
 
 - which AITER serves (the image's or `stack.json`'s) is not the same by the recipe, the preflight, what the install left

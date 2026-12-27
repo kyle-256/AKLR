@@ -3,6 +3,7 @@ image are the stand-ins of tests/benchmarks; the preflight and the install are s
 model, no torch."""
 
 import argparse
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -180,6 +181,56 @@ def options_of_the_parser(command):
         else:
             options |= {name: [field, True] for name in names}
     return options
+
+
+PIDS = (11, 12, 13, 14)  # the model processes of the four cards, by rank
+
+
+def of_rank(file, rank, pid=None):
+    """The trace at ``file`` as the process of ``rank`` would have written it: before the stand-in's events, what a
+    trace says of its rank and a CPU operator with the process's pid. What an earlier call put there goes."""
+    pid = PIDS[rank] if pid is None else pid
+    said = {"ph": "X", "cat": "cpu_op", "name": "stand_in::who", "pid": pid, "tid": pid}
+    head = [f'"distributedInfo": {json.dumps({"backend": "nccl", "rank": rank, "world_size": len(PIDS)})}']
+    head.append(json.dumps(said))
+    held = gzip.decompress(file.read_bytes()).decode().split("\n")
+    held = [line for line in held if "distributedInfo" not in line and "stand_in::who" not in line]
+    file.write_bytes(gzip.compress("\n".join(head + held).encode()))
+
+
+def of_each_rank(out):
+    """Give the stand-in's profile what one of four cards shows of itself: each window's traces and each graph capture
+    one of each rank, and a route record of each."""
+    manifest = json.loads((out / "manifest.json").read_text())
+    windows = [manifest.get("traces") or []]
+    windows += [window.get("traces") or [] for window in manifest.get("windows") or []]
+    for traces in windows:
+        for number, trace in enumerate(traces):
+            of_rank(out / trace["file"], trace.get("rank", number % len(PIDS)))
+    graphs = {
+        capture.GRAPH_OF_RANK.sub("", Path(one["file"]).name): one
+        for one in manifest.get("graph_captures") or []
+    }
+    captured = []
+    for one in graphs.values():
+        first = out / one["file"]
+        held = first.read_bytes()
+        for rank in range(len(PIDS)):
+            file = first.with_name(capture.GRAPH_OF_RANK.sub("", first.name).replace(".", f"_rank{rank}.", 1))
+            file.write_bytes(held)
+            of_rank(file, rank)
+            captured.append({"file": str(file.relative_to(out)), "bytes": file.stat().st_size})
+        if first.name not in {Path(made["file"]).name for made in captured}:
+            first.unlink()
+    if graphs:
+        manifest["graph_captures"] = captured
+        (out / "manifest.json").write_text(json.dumps(manifest))
+    routes = sorted(out.glob("route_attrs/route_attrs.*.json"))
+    held = json.loads(routes[0].read_text()) if routes else {"schema": "route-attrs/1", "routes": []}
+    for file in routes:
+        file.unlink()
+    for rank, pid in enumerate(PIDS):
+        write(out / f"route_attrs/route_attrs.{pid}.json", json.dumps(held | {"pid": pid, "rank": rank}))
 
 
 def stated(command):
@@ -365,25 +416,32 @@ class Sampling:
                 lines.write(f"[t] server_args={said | self.arguments[command]!r}\n")
 
     def _records(self, out, work):
-        """The process record a real server would have written (benchmarks/workload/process_record/)."""
+        """What a real server on the recipe's four cards would have left beside the stand-in's traces: a process record
+        of each model process (benchmarks/workload/process_record/), its rank and pid in its traces, its route record."""
         identity = capture.image_identity(self.tree, "sglang", dict(os.environ), self.root)
         aklr = {
             "version": "0",
             "commit": self.plan["commit"],
             "file": str(work / "versions/A/aklr/__init__.py"),
         }
-        record = {
-            "schema": "aklr-server-process/1",
-            "pid": 11,
-            "model_process": True,
-            "env": {"AKLR_DISABLE": "0"},
-            "imports": {**identity, "aklr": aklr},
-            "plugin": {"registered": True},
-            "aiter": {"interface": True, "enabled": ["aklr"]},
-        }
-        for name, said in self.records.items():
-            record[name] = said(record[name]) if callable(said) else said
-        write(out / "processes/process.11.json", json.dumps(record))
+        for rank, pid in enumerate(PIDS):
+            record = {
+                "schema": "aklr-server-process/1",
+                "pid": pid,
+                "model_process": True,
+                "env": {"AKLR_DISABLE": "0"},
+                "imports": {**identity, "aklr": aklr},
+                "plugin": {"registered": True},
+                "aiter": {"interface": True, "enabled": ["aklr"]},
+                "rank": rank,
+                "world_size": len(PIDS),
+                "cards": [f"uuid-{rank}"],
+                "unread": {},
+            }
+            for name, said in self.records.items():
+                record[name] = said(record[name]) if callable(said) else said
+            write(out / f"processes/process.{pid}.json", json.dumps(record))
+        of_each_rank(out)
 
     def parser_of(self, command):
         """SGLang's parser in the stand-in image: one that knows the options of ``command``."""
@@ -470,7 +528,7 @@ def test_a_run_writes_a_sample_that_is_kept_and_two_measurements(sampling, tmp_p
         "dependency_check": {"from": "image", "version": "1.0.0", "commit": AITER_COMMIT},
         "replaced_by_install": False,
         "interface": True,
-        "model_processes": 1,
+        "model_processes": 4,
         "stack_commit": None,
         "stated": False,
     }
@@ -696,7 +754,9 @@ def test_a_path_that_was_not_expected_is_recorded_and_stops_nothing(sampling):
         "imports": lambda said: said | {"aklr": said["aklr"] | {"file": "/elsewhere/aklr/x.py"}}
     }
     assert sampling.run() == 0
-    assert sampling.said()["warnings"] == ["pid 11: aklr imported from /elsewhere/aklr/x.py"]
+    assert sampling.said()["warnings"] == [
+        f"pid {pid}: aklr imported from /elsewhere/aklr/x.py" for pid in PIDS
+    ]
 
 
 @needs_187
@@ -1450,6 +1510,23 @@ def test_a_stopped_run_past_the_limit_keeps_its_logs_and_results_alone(sampling,
     assert names and all(name.endswith(".log") or name in ("result.json", "results.json") for name in names)
 
 
+@pytest.mark.parametrize("gpus, kept", [(1, "logs and results"), (4, "all")])
+def test_the_limit_of_what_a_stopped_run_keeps_is_per_card(tmp_path, monkeypatch, gpus, kept):
+    monkeypatch.setattr(capture, "UNPASSED_LIMIT", 100)
+    write(tmp_path / "work/profile/traces/one.trace.json.gz", "x" * 300)
+    (tmp_path / "out").mkdir()
+    capture.keep_unpassed(tmp_path / "work", tmp_path / "out", "launch", "why", gpus)
+    assert json.loads((tmp_path / "out/unpassed/stopped.json").read_text())["kept"] == kept
+
+
+@needs_187
+def test_a_stopped_run_is_held_to_the_limit_of_its_number_of_cards(sampling, monkeypatch):
+    seen, keep = [], capture.keep_unpassed
+    monkeypatch.setattr(capture, "keep_unpassed", lambda *args: seen.append(args[4]) or keep(*args))
+    stopped_at_the_launch(sampling)
+    assert seen == [4]
+
+
 @needs_187
 def test_what_cannot_be_kept_changes_neither_the_reason_nor_the_code(sampling, monkeypatch):
     def full(*args):
@@ -1564,3 +1641,320 @@ def test_every_step_that_can_stop_has_its_own_exit_code():
     assert len(set(capture.EXIT.values())) == len(capture.EXIT)
     assert not {0, 1} & set(capture.EXIT.values())
     assert verdicts.ADMISSION  # the admission that reads the sample
+
+
+def on_cards(sampling, changes, more=None):
+    """Say something else of the model processes of these ranks ({rank: fields}), and do ``more`` to the profile."""
+
+    def change(out):
+        for number, said in changes.items():
+            path = out / f"processes/process.{PIDS[number]}.json"
+            path.write_text(json.dumps(json.loads(path.read_text()) | said))
+        if more:
+            more(out)
+
+    sampling.tamper["profile"] = change
+
+
+def stopped_over_ranks(sampling, match):
+    assert sampling.run() == capture.EXIT["versions"], sampling.said()["failed"]
+    assert match in sampling.said()["failed"]["why"], sampling.said()["failed"]["why"]
+
+
+def without_process(out, rank):
+    (out / f"processes/process.{PIDS[rank]}.json").unlink()
+
+
+def another_record(out, pid=15, **said):
+    """A further process's record, made from that of rank 1."""
+    held = json.loads((out / f"processes/process.{PIDS[1]}.json").read_text())
+    write(out / f"processes/process.{pid}.json", json.dumps(held | {"pid": pid} | said))
+
+
+NOT_EACH = "not 4 different cards"
+
+
+@needs_187
+@pytest.mark.parametrize(
+    "changes, why",
+    [
+        ({1: {"cards": []}}, "a model process that holds 0 cards"),
+        ({1: {"cards": None, "unread": {"cards": "no CUDA"}}}, "({'cards': 'no CUDA'})"),
+        ({1: {"rank": 0}}, "ranks {11: 0, 12: 0, 13: 2, 14: 3}: not 0..3"),
+        ({1: {"rank": None, "unread": {"rank": "no group"}}}, "({'rank': 'no group'})"),
+        ({0: {"world_size": 2}, 1: {"world_size": 1}}, "pid 12: a world of 1 and 1 replicas, on 4 cards"),
+        ({0: {"cards": ["uuid-0", "uuid-1"]}}, "holds 2 cards: ['uuid-0', 'uuid-1']"),
+        ({1: {"cards": ["uuid-0"]}}, "{11: ['uuid-0'], 12: ['uuid-0'], 13: ['uuid-2'], 14: ['uuid-3']}"),
+        # a plan of four cards served as two replicas of two: the ranks repeat, whatever the server states
+        (
+            {n: {"rank": n % 2, "world_size": 2} for n in range(4)},
+            "a world of 2 and 1 replicas, on 4 cards",
+        ),
+        ({1: {"model_process": False}}, NOT_EACH),
+    ],
+)
+def test_on_several_cards_each_card_and_rank_is_one_model_process(sampling, changes, why):
+    on_cards(sampling, changes)
+    stopped_over_ranks(sampling, why)
+
+
+@needs_187
+@pytest.mark.parametrize(
+    "more, why",
+    [
+        (lambda out: without_process(out, 1), NOT_EACH),
+        (lambda out: [without_process(out, rank) for rank in (1, 2, 3)], NOT_EACH),
+        (lambda out: another_record(out, cards=["uuid-9"]), NOT_EACH),
+    ],
+)
+def test_on_several_cards_a_process_record_too_few_or_too_many_stops(sampling, more, why):
+    on_cards(sampling, {}, more)
+    stopped_over_ranks(sampling, why)
+
+
+@needs_187
+def test_a_plan_of_eight_cards_that_left_the_record_of_one_process_stops(sampling, monkeypatch):
+    resolve = capture.resolve
+
+    def eight(tree, plan, env):
+        said = resolve(tree, plan, env)
+        said["recipe"]["gpus"] = 8
+        return said
+
+    def alone(out):
+        for rank in (1, 2, 3):
+            without_process(out, rank)
+            (out / f"route_attrs/route_attrs.{PIDS[rank]}.json").unlink()
+
+    monkeypatch.setattr(capture, "resolve", eight)
+    monkeypatch.setattr(capture, "gpu_count", lambda env, cwd: 8)
+    sampling.plan["gpus"] = 8
+    on_cards(sampling, {0: {"world_size": 8}}, alone)  # the one record is right as far as it goes
+    stopped_over_ranks(sampling, "not 8 different cards")
+
+
+@needs_187
+def test_records_of_processes_that_ran_no_model_and_of_the_preflight_count_for_nothing(sampling):
+    def more(out):
+        another_record(out, 15, model_process=False, rank=None, world_size=None, cards=[])
+        another_record(out, 16, model_process=False, cards=None)
+        again = [{"pid": PIDS[n], "model_process": True, "rank": n} for n in range(2)]
+        write(out / "server/preflight/runtime_check.json", json.dumps({"processes": again}))
+
+    on_cards(sampling, {}, more)
+    assert sampling.run() == 0, sampling.said()["failed"]
+    said = sampling.said()["model_processes"]
+    assert [one["pid"] for one in said] == list(PIDS)
+    assert said[2] == {"pid": 13, "rank": 2, "world_size": 4, "cards": ["uuid-2"], "unread": {}}
+
+
+def graph_of(out, rank):
+    manifest = json.loads((out / "manifest.json").read_text())
+    return next(out / one["file"] for one in manifest["graph_captures"] if f"_rank{rank}." in one["file"])
+
+
+def trace_of(out, rank):
+    return next(out.glob(f"traces/decode-TP-{rank}[.-]*trace.json.gz"))
+
+
+def unlisted(out, file):
+    manifest = json.loads((out / "manifest.json").read_text())
+    name = str(file.relative_to(out))
+    for key in ("traces", "graph_captures"):
+        manifest[key] = [one for one in manifest[key] if one["file"] != name]
+    (out / "manifest.json").write_text(json.dumps(manifest))
+
+
+def one_trace_more(out):
+    """A further trace in the decode window, of a process without a record."""
+    manifest = json.loads((out / "manifest.json").read_text())
+    file = out / "traces/decode-TP-9.trace.json.gz"
+    file.write_bytes(trace_of(out, 0).read_bytes())
+    of_rank(file, 0, pid=99)
+    listed = next(one for one in manifest["traces"] if one["phase"] == "decode")
+    manifest["traces"].append(listed | {"file": str(file.relative_to(out))})
+    (out / "manifest.json").write_text(json.dumps(manifest))
+
+
+def route(out, of, **said):
+    path = out / f"route_attrs/route_attrs.{PIDS[of]}.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | said))
+
+
+def swapped(out):
+    of_rank(trace_of(out, 0), 1, pid=PIDS[0])
+    of_rank(trace_of(out, 1), 0, pid=PIDS[1])
+
+
+@needs_187
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        (lambda out: unlisted(out, trace_of(out, 2)), "the decode window: not one trace of each"),
+        (lambda out: of_rank(trace_of(out, 2), 1), "without [(13, 2)], beyond them [(12, 1)]"),
+        (one_trace_more, "beyond them [(99, 0)]"),
+        (swapped, "without [(11, 0), (12, 1)], beyond them [(11, 1), (12, 0)]"),
+        # the file's name and the manifest say rank 1, the trace itself says 0
+        (lambda out: of_rank(trace_of(out, 1), 0, pid=PIDS[1]), "beyond them [(12, 0)]"),
+        (lambda out: unlisted(out, graph_of(out, 3)), "the graph "),
+        (lambda out: of_rank(graph_of(out, 3), 0), "without [(14, 3)], beyond them [(11, 0)]"),
+        (lambda out: (out / "route_attrs/route_attrs.14.json").unlink(), "route records of the pids"),
+        (lambda out: route(out, 1, pid=11), "route records of the pids"),
+        (lambda out: [route(out, 0, rank=1), route(out, 1, rank=0)], "pid 11 says rank 1, its process"),
+        (
+            lambda out: trace_of(out, 0).write_bytes(gzip.compress(b'{"traceEvents": []}')),
+            "does not say which",
+        ),
+    ],
+)
+def test_on_several_cards_each_trace_and_route_record_is_of_its_process(sampling, change, why):
+    sampling.tamper["profile"] = change
+    stopped_over_ranks(sampling, why)
+
+
+@needs_187
+def test_a_route_record_that_states_no_rank_is_matched_by_its_pid(sampling):
+    sampling.tamper["profile"] = lambda out: route(out, 1, rank=None)
+    assert sampling.run() == 0, sampling.said()["failed"]
+
+
+@needs_187
+def test_a_server_that_states_data_parallel_replicas_stops_the_run(sampling):
+    def replicas(out):
+        log = out / "server/server.log"
+        log.write_text(log.read_text().replace("'tp_size': 4", "'tp_size': 4, 'dp_size': 2"))
+        assert "'dp_size': 2" in log.read_text()
+
+    on_cards(sampling, {n: {"rank": n % 2, "world_size": 2} for n in range(4)}, replicas)
+    stopped_over_ranks(sampling, "the server states 2 data-parallel replicas")
+
+
+def process_said(pid, rank, card, **more):
+    said = {"pid": pid, "model_process": True, "rank": rank, "world_size": 2, "cards": [card]}
+    return said | {"unread": {}} | more
+
+
+@pytest.mark.parametrize(
+    "records, why",
+    [
+        # any two of a machine's cards, and whatever each process numbers them
+        ([process_said(1, 0, "u3"), process_said(2, 1, "u5")], None),
+        ([process_said(1, 0, "u0"), process_said(1, 0, "u0"), process_said(2, 1, "u1")], None),
+        ([process_said(1, 0, "u0"), process_said(1, 1, "u0"), process_said(2, 1, "u1")], "that differ"),
+        ([process_said(1, 0, "u0"), process_said(2, 0, "u1")], "ranks {1: 0, 2: 0}"),
+        ([process_said(1, 0, "u0")], "not 2 different cards"),
+        ([], "not 2 different cards"),
+    ],
+)
+def test_what_the_model_processes_of_two_cards_have_to_say(records, why):
+    ranks, wrong = capture.ranks_of(records, 2, 1)
+    if why is None:
+        assert (ranks, wrong) == ({1: 0, 2: 1}, [])
+    else:
+        assert why in "; ".join(wrong), wrong
+
+
+def vllm_profile(out, windows):
+    """A vLLM profile of two cards: traces listed by window, a route record of each process."""
+    listed = []
+    for name, ranks in windows.items():
+        phase, kind = name.split("-")
+        traces = []
+        for number, rank in enumerate(ranks):
+            file = out / f"traces/{name}_{number}.pt.trace.json.gz"
+            write(file, "")
+            file.write_bytes(gzip.compress(b""))
+            of_rank(file, rank)
+            traces.append({"file": str(file.relative_to(out))})
+        listed.append({"window": name, "phase": phase, "kind": kind, "traces": traces})
+    write(out / "manifest.json", json.dumps({"windows": listed}))
+    for rank in range(2):
+        write(out / f"route_attrs/route_attrs.{PIDS[rank]}.json", json.dumps({"pid": PIDS[rank]}))
+    return {PIDS[rank]: rank for rank in range(2)}
+
+
+@pytest.mark.parametrize("missing", [None, "decode-timed", "decode-stacks", "prefill-stacks"])
+def test_timed_and_stack_windows_are_each_held_to_the_ranks(tmp_path, missing):
+    names = ("decode-timed", "decode-stacks", "prefill-timed", "prefill-stacks")
+    ranks = vllm_profile(tmp_path, {name: [0] if name == missing else [0, 1] for name in names})
+    wrong = capture.unlike_ranks(tmp_path, ranks)
+    if missing is None:
+        assert wrong == []
+    else:
+        assert len(wrong) == 1 and wrong[0].startswith(f"the {missing} window"), wrong
+
+
+def test_a_window_without_any_trace_is_not_passed_over(tmp_path):
+    ranks = vllm_profile(tmp_path, {"decode-timed": [0, 1], "decode-stacks": []})
+    assert capture.unlike_ranks(tmp_path, ranks)[0].startswith("the decode-stacks window")
+
+
+@needs_187
+@pytest.mark.parametrize("option", [["--dp", "2"], ["--data-parallel-size", "2"], ["--dp-size=4"]])
+def test_a_plan_with_data_parallel_replicas_is_not_sampled(sampling, monkeypatch, option):
+    resolve = capture.resolve
+
+    def replicas(tree, plan, env):
+        said = resolve(tree, plan, env)
+        said["recipe"]["launch"]["command"] += option
+        sampling.parser_of(said["recipe"]["launch"]["command"])
+        return said
+
+    monkeypatch.setattr(capture, "resolve", replicas)
+    assert sampling.run() == capture.EXIT["setup"]
+    assert "data-parallel replicas or pipeline stages is not sampled" in sampling.said()["failed"]["why"]
+    assert not sampling.ran
+
+
+@needs_187
+def test_one_card_is_sampled_with_records_that_say_no_rank_or_card(sampling, monkeypatch):
+    resolve = capture.resolve
+
+    def one(tree, plan, env):
+        said = resolve(tree, plan, env)
+        said["recipe"]["gpus"] = 1
+        return said
+
+    monkeypatch.setattr(capture, "resolve", one)
+    monkeypatch.setattr(capture, "gpu_count", lambda env, cwd: 1)
+    sampling.plan["gpus"] = 1
+    sampling.records = {name: None for name in ("rank", "world_size", "cards")}
+    assert sampling.run() == 0, sampling.said()["failed"]
+    assert sampling.said()["model_processes"][0]["cards"] is None
+
+
+@needs_187
+def test_a_plan_that_names_no_number_of_cards_stops_with_its_own_code(sampling):
+    del sampling.plan["gpus"]
+    assert sampling.run() == capture.EXIT["setup"]
+    assert "'gpus'" in sampling.said()["failed"]["why"]
+
+
+@pytest.mark.parametrize(
+    "command, options, replicated",
+    [
+        (["serve", "--data-parallel-size", "2"], None, True),
+        (["serve", "-dp", "2"], None, True),
+        (["serve", "-dp=2"], None, True),
+        (["serve", "-dp", "1", "--data_parallel_size=1"], None, False),
+        (["serve", "--tensor-parallel-size", "8"], None, False),
+        (["serve", "--pipeline-parallel-size", "2"], None, False),  # vLLM captures no graph
+        (["serve", "--dp", "2"], {"--dp": ["dp_size", None], "--dp-size": ["dp_size", None]}, True),
+        (["serve", "--dp-s", "1"], {"--dp-size": ["dp_size", None]}, False),
+        (["serve", "--pp", "2"], {"--pp": ["pp_size", None], "--pp-size": ["pp_size", None]}, True),
+    ],
+)
+def test_what_a_several_card_sample_cannot_hold_apart(command, options, replicated):
+    assert capture.replicated(command, options) is replicated
+
+
+def test_a_trace_says_its_process_wherever_the_events_begin(tmp_path):
+    event = {"ph": "X", "cat": "cpu_op", "name": 'a "quoted" {name}', "pid": 41, "tid": 41}
+    kernel = {"ph": "X", "cat": "kernel", "name": "k", "pid": 2}
+    said = {"distributedInfo": {"backend": "nccl", "rank": 5, "pg_config": []}, "pad": "x" * (3 << 20)}
+    file = tmp_path / "one.trace.json.gz"
+    file.write_bytes(gzip.compress(json.dumps(said | {"traceEvents": [kernel, event]}).encode()))
+    assert capture.trace_process(file) == (41, 5)
+    file.write_bytes(gzip.compress(json.dumps({"traceEvents": [kernel, event]}).encode()))
+    with pytest.raises(ValueError, match="does not say which process"):
+        capture.trace_process(file)

@@ -26,6 +26,7 @@ here.
 import argparse
 import ast
 import errno
+import gzip
 import hashlib
 import json
 import os
@@ -37,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 from discover.new_sample import RESOLVE
@@ -70,7 +72,16 @@ SHAPE_TOOL = "TraceLens/TraceUtils/generic_shape_profiler/sitecustomize.py"
 EAGER = "enforce-eager"
 AITER = "amd-aiter"
 REPEATS = 2  # how often the measurement runs, each time on a server of its own
-UNPASSED_LIMIT = 2 << 30  # bytes; past it a stopped run keeps its logs and results alone
+UNPASSED_LIMIT = 2 << 30  # bytes a card of the run; past it a stopped run keeps its logs and results alone
+# What a trace says of the process that wrote it: torch.distributed's rank, and the pid on its CPU operators (on the GPU
+# events a pid is a card's number). Both stand before the bulk of the events.
+TRACE_RANK = re.compile(r'"distributedInfo"\s*:\s*\{[^{}]*?"rank"\s*:\s*(\d+)')
+TRACE_PID = re.compile(r'"cat"\s*:\s*"cpu_op",\s*"name"\s*:\s*"(?:[^"\\]|\\.)*",\s*"pid"\s*:\s*(\d+)')
+GRAPH_OF_RANK = re.compile(
+    r"_rank\d+(?=\.)"
+)  # taken off a graph capture's name to tell the graphs apart, no more
+# the field of each engine's statement of its arguments that says how many data-parallel replicas it runs
+REPLICAS = {"sglang": "dp_size", "vllm": "data_parallel_size"}
 # The line in which each engine's server says its arguments, and the only ones in which the profiled server and a
 # measured one may differ: the probes, and what a server takes anew at each start.
 REPORTED = {
@@ -469,6 +480,85 @@ def judge(records, expected, framework, commit, places):
     return served, wrong, warned
 
 
+def ranks_of(records, count, replicas):
+    """``({pid: rank} of the model processes, what is wrong)``: a sample of ``count`` cards is of ``count`` model processes
+    that hold ``count`` different cards, one each, as ranks 0..count-1 of one world, by their own process records.
+    ``replicas``: the data-parallel replicas the server states. Neither a number of records nor their names say this."""
+    models, wrong = {}, []
+    for record in (record for record in records if record.get("model_process")):
+        pid = record.get("pid")
+        said = {name: record.get(name) for name in ("rank", "world_size", "cards", "unread")}
+        if models.setdefault(pid, said) != said:
+            wrong.append(f"pid {pid}: two process records that differ")
+    if replicas != 1:
+        wrong.append(f"the server states {replicas} data-parallel replicas, which are not sampled")
+    ranks, held = {}, {}
+    for pid, said in models.items():
+        rank, world, cards = said["rank"], said["world_size"], said["cards"]
+        if type(pid) is not int or type(rank) is not int or type(world) is not int or type(cards) is not list:
+            why = said["unread"] or "no such field: the tree's process record states neither"
+            wrong.append(f"pid {pid}: the record does not say its rank and cards ({why})")
+            continue
+        if len(cards) != 1:
+            wrong.append(f"pid {pid}: a model process that holds {len(cards)} cards: {cards}")
+        if world * replicas != count:
+            wrong.append(f"pid {pid}: a world of {world} and {replicas} replicas, on {count} cards")
+        ranks[pid], held[pid] = rank, cards
+    if not wrong and len({card for cards in held.values() for card in cards}) != count:
+        wrong.append(f"the model processes hold, by pid, {held}: not {count} different cards")
+    if not wrong and sorted(ranks.values()) != list(range(count)):
+        wrong.append(f"the model processes are, by pid, ranks {ranks}: not 0..{count - 1} each once")
+    return ranks, wrong
+
+
+def trace_process(file):
+    """``(pid, rank)`` of the process that wrote a trace, as the trace says."""
+    opener = gzip.open if file.name.endswith(".gz") else open
+    said, rank, pid = "", None, None
+    with opener(file, "rt", errors="replace") as text:
+        while not (rank and pid) and (chunk := text.read(1 << 20)):
+            said = said[-4096:] + chunk
+            rank, pid = rank or TRACE_RANK.search(said), pid or TRACE_PID.search(said)
+    if not (rank and pid):
+        raise ValueError(f"{file.name} does not say which process and rank wrote it")
+    return int(pid[1]), int(rank[1])
+
+
+def unlike_ranks(profile, ranks):
+    """What keeps the traces and route records of ``profile`` from being one each of every model process of ``ranks``
+    ({pid: rank}): each window, timed or with stacks, each captured graph, and the route records. A trace says its
+    process and rank itself; its name and what the manifest says of it are not read for that. A route record's rank is
+    held to the process's where it states one."""
+    manifest = json.loads((profile / "manifest.json").read_text())
+    traced = {}
+    for window in manifest.get("windows") or []:  # vLLM lists its traces by window, SGLang one list by phase
+        name = f"the {window['window'] if 'window' in window else window['phase']} window"
+        traced.setdefault(name, []).extend(trace["file"] for trace in window.get("traces") or [])
+    for trace in manifest.get("traces") or []:
+        traced.setdefault(f"the {trace['phase']} window", []).append(trace["file"])
+    for capture in manifest.get("graph_captures") or []:
+        graph = GRAPH_OF_RANK.sub("", Path(capture["file"]).name)
+        traced.setdefault(f"the graph {graph}", []).append(capture["file"])
+    wrong = [] if traced else ["the profile's manifest names no window"]
+    every = Counter(ranks.items())
+    for what, files in traced.items():
+        found = Counter(trace_process(profile / file) for file in files)
+        if found != every:
+            missing, extra = sorted((every - found).elements()), sorted((found - every).elements())
+            wrong.append(
+                f"{what}: not one trace of each model process (pid, rank): without {missing}, beyond them {extra}"
+            )
+    routes = [json.loads(path.read_text()) for path in profile.glob("route_attrs/route_attrs.*.json")]
+    pids = [route.get("pid") for route in routes]
+    if Counter(pids) != Counter(list(ranks)):  # Counter(ranks) would take the ranks for counts
+        wrong.append(f"route records of the pids {pids}, not one of each model process {sorted(ranks)}")
+    for route in routes:
+        pid, rank = route.get("pid"), route.get("rank")
+        if type(rank) is int and pid in ranks and rank != ranks[pid]:
+            wrong.append(f"the route record of pid {pid} says rank {rank}, its process record {ranks[pid]}")
+    return wrong
+
+
 def launches(profiled, measured):
     """``(manifest.launch, what differs)`` of the two results.json: the servers have to differ in the probes alone,
     which the profile states apart from the launch."""
@@ -596,6 +686,23 @@ def fields_of(command, options):
         elif words is not None:
             words.append(word)
     return fields, unplaced
+
+
+def replicated(command, options):
+    """Whether a command asks for what a several-card sample cannot hold apart: data-parallel replicas, or under SGLang
+    pipeline stages, whose graph captures take each other's file names. A way of asking that is not seen here still shows
+    in what the server states and in what the model processes say of their world (``ranks_of``)."""
+    if options is None:  # vLLM: the options as written, and its short one
+        given = options_of(command)
+        short = [value for word, value in zip(command, command[1:]) if word == "-dp"]
+        short += [word.partition("=")[2] for word in command if word.startswith("-dp=")]
+        if any(value != "1" for value in short):
+            return True
+        names = (REPLICAS["vllm"],)
+    else:
+        given = {name: words for name, (words, _) in fields_of(command, options)[0].items()}
+        names = (REPLICAS["sglang"], "pp_size")
+    return any(given.get(name, ["1"]) != ["1"] for name in names)
 
 
 def set_by_engine(framework, name, said):
@@ -891,11 +998,11 @@ def assemble(work, out, framework, aiter, launch, commit, tracelens):
     capture.rename(out / "capture")
 
 
-def keep_unpassed(work, out, step, why):
+def keep_unpassed(work, out, step, why, gpus=1):
     """What a run that stopped had sampled, under a name no reader of a sample takes: the card time is spent, and
     whether the stop was right can still be looked at. Plain files alone, no link followed; the manifest goes by another
-    name, so nothing loads the directory as a sample; past ``UNPASSED_LIMIT`` the logs and results alone. Returns what
-    of it was left alone, and why."""
+    name, so nothing loads the directory as a sample; past ``UNPASSED_LIMIT`` a card the logs and results alone. Returns
+    what of it was left alone, and why."""
     tops, left = [], []
     for name in ("profile", "baseline"):
         top = work / name
@@ -906,7 +1013,7 @@ def keep_unpassed(work, out, step, why):
     sizes = [os.fstat(file.fileno()).st_size for top in tops for _, file in plain_files(top)]
     if not sizes:
         return left
-    whole = sum(sizes) <= UNPASSED_LIMIT
+    whole = sum(sizes) <= UNPASSED_LIMIT * gpus
     target = out / "unpassed"
     target.mkdir()
     said = {"step": step, "why": why, "bytes": sum(sizes), "kept": "all" if whole else "logs and results"}
@@ -1011,6 +1118,10 @@ def sample(run, plan, args, work):
     if options is not None and (unplaced := fields_of(command, options)[1]):
         why = f"what the server states could not be held to these options: {', '.join(unplaced)}"
         raise Stopped("setup", f"{why}; each sets no one field of SGLang's parser, or reads a file")
+    if (several := plan["gpus"] > 1) and replicated(command, options):
+        why = "data-parallel replicas number their ranks alike, and their graph captures, like those of pipeline"
+        why += " stages, take each other's names"
+        raise Stopped("setup", f"a plan with data-parallel replicas or pipeline stages is not sampled: {why}")
     served_env = env | said["recipe"]["launch"].get("env", {})
     if drafted(framework, command, options):
         given = fields_of(command, options)[0]
@@ -1108,6 +1219,19 @@ def sample(run, plan, args, work):
     places = [shared / "versions/A/aklr", tree / "aklr"]
     served, wrong, warned = judge(records, installed, framework, plan["commit"], places)
     run.said["warnings"] += warned
+    run.said["model_processes"] = [  # on one card a record only: nothing is asked of it
+        {name: record.get(name) for name in ("pid", "rank", "world_size", "cards", "unread")}
+        for record in records
+        if record.get("model_process")
+    ]
+    if several:  # each card's model process, its traces and its route record, or the sample is not of the run
+        try:
+            said_of_server = said_arguments(work / "profile/server/server.log", REPORTED[framework][0])
+            replicas = int(said_of_server.get(REPLICAS[framework], "1"))
+            ranks, unlike = ranks_of(records, plan["gpus"], replicas)
+            wrong += unlike or unlike_ranks(work / "profile", ranks)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            wrong.append(f"the traces and route records cannot be held to the ranks: {error}")
     # an AITER without the plugin interface is sampled only where the request says that the image's is meant
     aiter |= served | {"stack_commit": stack_commit, "stated": request.get("aiter_stack") == "image"}
     if not wrong and not served["interface"] and not (aiter["source"] == "image" and aiter["stated"]):
@@ -1187,7 +1311,7 @@ def main(argv=None):
         run.said["failed"] = {"step": step, "why": why}
         run.save()
         try:
-            left = keep_unpassed(Path(work), out, step, why)
+            left = keep_unpassed(Path(work), out, step, why, plan.get("gpus", 1))
         except OSError as error:  # the stop stays the run's reason and code
             left = [f"what was sampled could not be kept: {error}"]
         if left:
