@@ -84,6 +84,8 @@ PROCESS_RECORD = Path(__file__).resolve().parent / "process_record"
 STACK_PROBE = Path(__file__).resolve().parent / "stack_probe"
 # Traces the capture of the breakable prefill graphs (prefill_probe/README.md): for every profile with stacks.
 PREFILL_PROBE = Path(__file__).resolve().parent / "prefill_probe"
+# The server starts later by the traces' time, at most this for each of the target's and the draft's buckets.
+PREFILL_CAPTURE_SECONDS = 120
 
 
 def check_request(
@@ -304,12 +306,14 @@ def run(
     route_record: bool = False,
     keep_sources: bool = False,
     capture_stacks: str = "thread",
+    prefill_capture_seconds: int = PREFILL_CAPTURE_SECONDS,
 ) -> str:
     """``timing_only``: capture the steps and the kernels for their times alone: stacks, shapes and the trace of the
     graphs' capture are left off, each of which slows the engine. ``route_record``: mount the route probe.
     ``keep_sources``: copy the engine's and AITER's Python files beside the traces, and, unless ``timing_only``, have
-    each server process state what it loaded. ``capture_stacks``: who records the Python stacks of the graphs' capture,
-    ``thread`` (stack_probe/) or ``torch``."""
+    each server process state what it loaded. ``capture_stacks``: who records the Python stacks of the graphs'
+    capture, ``thread`` (stack_probe/) or ``torch``. ``prefill_capture_seconds``: the profiler's time for the
+    prefill graphs of each model (prefill_probe/README.md)."""
     (version,), plan, host, out = session.versions, session.plan, session.host, session.out
     (workload,) = plan["workloads"]
     (conc,) = workload["concurrency"]
@@ -332,6 +336,7 @@ def run(
         hooks.append(STACK_PROBE)
     if not timing_only:
         env["PS_PREFILL_CAPTURE_DIR"] = str(out / "prefill_capture_raw")
+        env["PS_PREFILL_CAPTURE_BUDGET_S"] = str(prefill_capture_seconds)
         hooks.append(PREFILL_PROBE)
     if tracelens is not None:
         env["TRACELENS_SHAPE_DISCOVERY"] = "1"

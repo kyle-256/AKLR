@@ -18,8 +18,9 @@ from pathlib import Path
 
 RUNNER = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner"
 BREAKABLE = "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph"
-# All the profiler's time in one process. A bucket past it is captured by the engine as ever, without a trace.
-BUDGET_S = 900.0
+# The profiler's time for one model's buckets in one process. The engine captures the largest first; a bucket past the
+# time is captured by it as ever, without a trace. The target and the draft model have their own.
+BUDGET_S = 120.0
 
 _current = threading.local()
 _lock = threading.Lock()
@@ -31,7 +32,7 @@ class Probe:
         self.said = {
             "pid": os.getpid(),
             "budget_s": budget,
-            "spent_s": 0.0,
+            "spent_s": {},  # by role, each held to budget_s
             "patched": [],
             "problems": [],
             "attempted": [],  # every bucket the engine captured, traced or not: a step replays one of these
@@ -97,10 +98,9 @@ def _start_profiler(probe: Probe):
         return None
     tag["recorded"] = True
     key = {name: tag[name] for name in ("role", "runner", "size", "chunks", "rank")}
-    if probe.said["spent_s"] >= probe.said["budget_s"]:
-        probe.said["skipped"].append(
-            {**key, "reason": f"the budget of {probe.said['budget_s']:.0f} s was spent"}
-        )
+    if probe.said["spent_s"].get(tag["role"], 0.0) >= probe.said["budget_s"]:
+        reason = f"the {probe.said['budget_s']:.0f} s of the {tag['role']} model's buckets were spent"
+        probe.said["skipped"].append({**key, "reason": reason})
         probe.write()
         return None
     began = time.monotonic()
@@ -146,7 +146,8 @@ def _finish(probe: Probe, started, segments: int | None) -> None:
             )
     except Exception as error:  # noqa: BLE001
         probe.problem(f"no trace of {key}: {type(error).__name__}: {error}")
-    probe.said["spent_s"] = round(probe.said["spent_s"] + time.monotonic() - began, 3)
+    spent = probe.said["spent_s"]
+    spent[key["role"]] = spent.get(key["role"], 0.0) + time.monotonic() - began
     probe.write()
 
 

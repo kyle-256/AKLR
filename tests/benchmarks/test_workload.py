@@ -512,6 +512,7 @@ def test_a_profile_asks_the_server_for_nothing_new_unless_told_to(tmp_path, vers
         "SGLANG_TORCH_PROFILER_DIR": traces,
         "SGLANG_GRAPH_BATCH_CAPTURE": "1",
         "PS_PREFILL_CAPTURE_DIR": str(tmp_path / "out/prefill_capture_raw"),
+        "PS_PREFILL_CAPTURE_BUDGET_S": "120",
         "TRACELENS_SHAPE_DISCOVERY": "1",
         "PS_CAPTURE_STACKS_DIR": str(tmp_path / "out/capture_stacks"),
         "PYTHONPATH": f"{profile.STACK_PROBE}:{profile.PREFILL_PROBE}:{tool}",
@@ -649,6 +650,13 @@ def test_a_prefill_graph_without_a_capture_fails_the_profile_and_says_why(tmp_pa
     assert any(
         "graph replays of EXTEND steps (1 kernels) have no capture" in line for line in record["problems"]
     )
+
+
+def test_the_time_of_the_prefill_graphs_traces_is_the_commands(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    code, results = run(tmp_path, "profile", "--version", versions["new"], "--prefill-capture-seconds", "45")
+    assert (code, results["capture"]["env"]["PS_PREFILL_CAPTURE_BUDGET_S"]) == (0, "45")
+    assert host.servers[0]["env"]["PS_PREFILL_CAPTURE_BUDGET_S"] == "45"
 
 
 def test_a_profile_takes_one_version_and_one_concurrency(versions, tmp_path, capsys):

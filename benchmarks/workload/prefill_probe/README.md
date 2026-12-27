@@ -9,9 +9,11 @@ for. It wraps two classes as they are imported and changes no file of SGLang:
 - `BreakableCUDAGraphCapture`: a profiler with stacks and shapes around the recording of the bucket's graphs, not
   around the two warm-ups before it.
 
-Which buckets will be replayed is not known at start-up, so every bucket is traced, the largest first. The profiler gets
-900 seconds in each process (`PS_PREFILL_CAPTURE_BUDGET_S`); a bucket past that is captured by the engine as ever,
-without a trace. The server starts later by the time the traces take. The traces are written to `prefill_capture_raw/`.
+Which buckets will be replayed is not known at start-up, so every bucket is traced, in the engine's order: the largest
+first (SGLang sorts them and captures them backwards). The profiler gets 120 seconds for the target model's buckets and
+120 for the draft's in each process (`--prefill-capture-seconds`); a bucket past that is captured by the engine as ever,
+without a trace, and named in the manifest. A workload whose steps replay a small bucket may need more. The server
+starts later by the time the traces take. The traces are written to `prefill_capture_raw/`.
 
 After the windows, `../prefill_graphs.py` reads the prefill window's steps: an `EXTEND` step replays the target's graphs
 and a `DRAFT` step the draft's, of the smallest bucket that holds its tokens. Each recorded graph of such a bucket that

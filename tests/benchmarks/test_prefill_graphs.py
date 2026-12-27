@@ -205,14 +205,18 @@ def test_a_failed_capture_fails_as_before_and_leaves_no_trace(serve):
     assert "the recording of" in said["problems"][0] and not list(serve.raw.glob("*.json.gz"))
 
 
-def test_a_bucket_past_the_budget_is_left_to_the_engine_and_named(serve):
-    found, (said,) = serve(
-        IMPORT + "r = Runner()\nfor size in (32, 16): r.capture_one_shape(size)",
-        PS_PREFILL_CAPTURE_BUDGET_S="1e-9",
+def test_a_bucket_past_its_models_time_is_left_to_the_engine_and_the_other_model_has_its_own(serve):
+    program = (
+        IMPORT
+        + "for r in (Runner(), Runner(draft=True)):\n    for size in (32, 16): r.capture_one_shape(size)"
     )
+    found, (said,) = serve(program, PS_PREFILL_CAPTURE_BUDGET_S="1e-9")
     assert found.returncode == 0, found.stderr
-    assert [c["size"] for c in said["captures"]] == [32]
-    assert [(s["size"], s["reason"]) for s in said["skipped"]] == [(16, "the budget of 0 s was spent")]
+    # the target's time is spent after its largest bucket; the draft's largest is still traced
+    assert [(c["role"], c["size"]) for c in said["captures"]] == [("target", 32), ("draft", 32)]
+    assert [(s["role"], s["size"]) for s in said["skipped"]] == [("target", 16), ("draft", 16)]
+    assert said["skipped"][0]["reason"] == "the 0 s of the target model's buckets were spent"
+    assert sorted(said["spent_s"]) == ["draft", "target"]
 
 
 @pytest.mark.parametrize(

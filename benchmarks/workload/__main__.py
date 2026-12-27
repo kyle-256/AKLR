@@ -91,6 +91,13 @@ def parser() -> argparse.ArgumentParser:
                 "(stack_probe/) or torch's tracer, as the engine asks, which before torch 2.12 can fault the "
                 "server (default: %(default)s)",
             )
+            command.add_argument(
+                "--prefill-capture-seconds",
+                type=positive_int,
+                default=profile.PREFILL_CAPTURE_SECONDS,
+                help="SGLang: the profiler's time for the prefill graphs of each of the target and the draft model, "
+                "the largest buckets first; the server starts later by it (default: %(default)s)",
+            )
     return root
 
 
@@ -154,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.route_record,
                 args.keep_sources,
                 args.capture_stacks,
+                args.prefill_capture_seconds,
             )
         ),
         "served": served.run,
