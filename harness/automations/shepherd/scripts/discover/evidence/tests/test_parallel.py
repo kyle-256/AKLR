@@ -67,6 +67,36 @@ def test_what_the_first_item_in_order_raised_is_raised_here():
         parallel.each(refuse, range(4))
 
 
+class Both(Exception):
+    def __init__(self, what, where):
+        super().__init__(f"{what} at {where}")
+
+
+def test_an_exception_that_cannot_be_made_again_keeps_its_name_and_message():
+    def refuse(item):
+        raise Both("no such kernel", "line 7")
+
+    with pytest.raises(RuntimeError, match="^Both: no such kernel at line 7$"):
+        parallel.each(refuse, range(2))
+
+
+def test_an_answer_that_cannot_be_written_says_why(capfd):
+    def full(item):
+        import builtins
+
+        def refused(path, mode="r", *args, **kwargs):  # in this process alone: it was forked
+            if "w" in mode:
+                raise OSError(28, "No space left on device")
+            return whole(path, mode, *args, **kwargs)
+
+        whole, builtins.open = builtins.open, refused
+        return item
+
+    with pytest.raises(RuntimeError, match="ended without its answer"):
+        parallel.each(full, range(2))
+    assert "No space left on device" in capfd.readouterr().err
+
+
 def ends(how):
     def end(item):
         if item == 2:

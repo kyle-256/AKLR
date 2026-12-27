@@ -10,6 +10,7 @@ import pickle
 import sys
 import tempfile
 import time
+import traceback
 
 # as many as the traces of one sample: four ranks and their graph captures
 MOST = 8
@@ -65,11 +66,15 @@ def _start(function, item, answer):
             said = False, error
         try:
             data = pickle.dumps(said)
+            if not said[0]:  # an exception is made again from its args alone, which not every class takes
+                pickle.loads(data)
         except Exception:
             data = pickle.dumps((False, RuntimeError(f"{type(said[1]).__name__}: {said[1]}")))
         with open(answer, "wb") as out:
             out.write(data)
         code = 0  # only once the whole answer is written
+    except BaseException:
+        traceback.print_exc()  # no answer can be written, and the parent sees only the status
     finally:
         sys.stdout.flush()
         sys.stderr.flush()
