@@ -121,6 +121,32 @@ def test_it_reaches_no_network_and_nothing_of_the_job_environment(places, monkey
     assert said["processes"] < 10
 
 
+# says of each path whether it can be read or listed, and who the user is
+ASKS = """
+import os, pwd, sys
+for path in sys.argv[1:]:
+    try:
+        os.listdir(path) if os.path.isdir(path) else open(path, "rb").close()
+        print(path, "read")
+    except OSError as error:
+        print(path, type(error).__name__)
+print("user", pwd.getpwuid(os.getuid()).pw_name)
+"""
+
+
+def test_of_the_machines_settings_it_reads_what_it_needs_and_nothing_else(places):
+    kept = [p for p in ("/etc", "/etc/shadow", "/etc/ssh", "/etc/hostname", "/sys") if os.path.exists(p)]
+    needed = [
+        p for p in ("/etc/passwd", "/etc/group", "/etc/ld.so.cache", "/etc/localtime") if os.path.exists(p)
+    ]
+    command = [sys.executable, "-B", "-c", ASKS, *kept, *needed]
+    done = sandbox.apart(lambda made: command, [], places.out, 60)
+    assert done.returncode == 0, done.stderr
+    said = dict(line.split(" ", 1) for line in done.stdout.splitlines())
+    assert {said[path] for path in kept} == {"PermissionError"}, said
+    assert {said[path] for path in needed} == {"read"} and said["user"], said
+
+
 def test_its_exit_code_comes_back_with_what_it_had_made(places):
     done, said = probe(places, {"exit": 3})
     assert done.returncode == 3 and said["read"] == {}

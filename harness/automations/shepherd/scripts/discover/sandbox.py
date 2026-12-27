@@ -10,6 +10,7 @@ kernel/sandbox.py confines a coding agent and the kernels it wrote; this differs
 - it cannot use the kernel's keyrings;
 - of /dev it has only the null and random devices, and it has an IPC namespace of its own: it shares no memory or
   message queue with the machine's processes;
+- of /etc it reads a few named files (SYSTEM), and of /sys nothing;
 - the only /proc it can list is one of its own, which shows its own processes (own_proc). Where the machine does not
   let one be mounted it has no /proc but the list of processors, and a command that needs more does not run;
 - it starts from an environment built here, not from the job's with names taken out;
@@ -27,6 +28,7 @@ already known can be asked whether it exists, but no file outside can be read an
 
 import contextlib
 import functools
+import glob
 import os
 import shutil
 import signal
@@ -39,8 +41,23 @@ from pathlib import Path
 
 NOBODY = 65534
 PORT = 8080  # of the sandbox's own loopback
-# Not /opt: an interpreter kept there is added by its own prefix. Not the machine's /proc: see own_proc().
-SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/sys")
+# Not /opt: an interpreter kept there is added by its own prefix. Not the machine's /proc: see own_proc(). Not /sys, and of
+# /etc only what is asked for below: it holds the machine's own secrets, and a program that stays the job's user reads
+# what that user can. What a machine does not have is passed over.
+SYSTEM = (
+    *("/usr", "/bin", "/sbin", "/lib", "/lib64"),
+    "/etc/ld.so.cache",  # where the loader finds libraries
+    *("/etc/passwd", "/etc/group", "/etc/nsswitch.conf"),  # who the user is
+    "/etc/localtime",
+    "/etc/gitconfig",  # which checkouts git takes to be safe
+    *(
+        "/etc/profile",
+        "/etc/profile.d",
+        "/etc/bash.bashrc",
+    ),  # the agent's shell, which complains if it cannot
+    "/etc/claude-code",  # what an organisation sets for the agent's client
+    *sorted(glob.glob("/etc/python3*")),  # an interpreter's sitecustomize, where it is kept there
+)
 NAMESPACES = ("unshare", "--user", "--map-root-user", "--net", "--ipc", "--pid", "--fork", "--kill-child")
 OWN_PROC = ("--mount", "--mount-proc")
 MAPPING = ("--user", "--map-root-user")
