@@ -149,6 +149,10 @@ from importlib import metadata
 from pathlib import Path
 from urllib.parse import unquote
 
+# what of a checkout's untracked files is compared, by suffix, outside the directories an import fills
+SOURCES = (".py", ".pyx", ".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".hip", ".s", ".co", ".so", ".mlir", ".ll")
+CACHES = {"__pycache__", "flydsl_cache"}
+
 
 def record_digest(distribution):
     # of the distribution's RECORD, byte for byte, as preflight_images.json records an image's AITER
@@ -180,8 +184,15 @@ def belongs(distribution, path):
     return real.startswith(os.path.realpath(unquote(url["url"][len("file://") :])) + os.sep)
 
 
-def changed(path):
-    # None outside a checkout, else whether git sees changes below the package's directory
+def digest(file):
+    data = os.fsencode(os.readlink(file)) if os.path.islink(file) else Path(file).read_bytes()
+    return hashlib.sha256(data).hexdigest()
+
+
+def checkout(path):
+    # None outside a checkout, else how that checkout differs from its commit: the tracked files changed, with the digest
+    # of their diff, and the digest of each untracked source file. What else git does not track, the caches an import
+    # writes above all, is only counted
     here = os.path.dirname(os.path.realpath(path))
     if {"site-packages", "dist-packages"} & set(here.split(os.sep)):
         return None
@@ -190,9 +201,28 @@ def changed(path):
         if root == os.path.dirname(root):
             return None
         root = os.path.dirname(root)
-    git = ["git", "-c", "safe.directory=" + root, "-C", here, "status", "--porcelain", "--", "."]
-    said = subprocess.run(git, capture_output=True, text=True, timeout=300)
-    return said.returncode != 0 or bool(said.stdout.strip())
+
+    def git(*argv):
+        argv = ["git", "--no-optional-locks", "-c", "safe.directory=" + root, "-C", root, *argv]
+        return subprocess.run(argv, capture_output=True, check=True, timeout=120).stdout
+
+    said = {"root": root, "tracked": [], "untracked_sources": {}}
+    counted, size = 0, 0
+    try:
+        status = git("status", "--porcelain", "-z", "--untracked-files=all", "--no-renames")
+        said["diff_sha256"] = hashlib.sha256(git("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD")).hexdigest()
+        for entry in filter(None, os.fsdecode(status).split("\\0")):
+            state, name = entry[:2], entry[3:]
+            file = os.path.join(root, name)
+            if state != "??":
+                said["tracked"].append(state + " " + name)
+            elif name.endswith(SOURCES) and not CACHES & set(name.split("/")[:-1]):
+                said["untracked_sources"][name] = digest(file)
+            elif os.path.lexists(file):
+                counted, size = counted + 1, size + os.lstat(file).st_size
+    except (OSError, subprocess.SubprocessError) as why:
+        return {"root": root, "unreadable": str(why)[-300:]}
+    return said | {"not_compared": {"files": counted, "bytes": size}}
 
 
 spec = importlib.util.spec_from_file_location("process_record", sys.argv[1])
@@ -210,7 +240,7 @@ for module in sys.argv[3:]:
     out[name]["record_sha256"] = record_digest(name) if version else None
     out[name]["modified_ns"] = os.stat(found.origin).st_mtime_ns if found.origin else None
     out[name]["belongs"] = bool(path) and belongs(name, path)
-    out[name]["changed"] = changed(path) if path else None
+    out[name]["checkout"] = checkout(path) if path else None
 print(json.dumps(out))
 """
 IMAGE_FILE = """
@@ -342,13 +372,48 @@ def same_commit(a, b):
     return bool(a and b) and min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
 
 
+def installation(said):
+    """What an identity says of the installed distribution; its checkout is held on its own."""
+    return {name: value for name, value in said.items() if name != "checkout"}
+
+
+def unlike_checkout(before, after):
+    """Why the checkout a package is imported from is not after the install as it was before it; None where it is, and
+    where there is no checkout. What the image ships changed is its own, as the image is pinned by its digest."""
+    for when, said in (("before", before), ("after", after)):
+        if said and "unreadable" in said:
+            return f"cannot be read {when} the install: {said['unreadable']}"
+    if before is None and after is None:
+        return None
+    if before is None or after is None:
+        return "was not there both before and after the install"
+    held = ("root", "tracked", "diff_sha256", "untracked_sources")
+    if all(before[name] == after[name] for name in held):
+        return None
+    differ = set(before["tracked"]) ^ set(after["tracked"])
+    differ |= {name for name, _ in before["untracked_sources"].items() ^ after["untracked_sources"].items()}
+    what = ", ".join(sorted(differ)[:8]) or f"the content of {', '.join(after['tracked'][:8])}"
+    return f"changed during the install: {what}"
+
+
+def not_clean(said):
+    """Why a checkout does not hold what its commit does; None where it does, and where there is no checkout."""
+    if said is None:
+        return None
+    if "unreadable" in said:
+        return f"cannot be read: {said['unreadable']}"
+    if changes := said["tracked"] + sorted(said["untracked_sources"]):
+        return f"has local changes: {', '.join(changes[:8])}"
+    return None
+
+
 def aiter_of(check, planned, before, after, stack_commit):
     """``(aiter, wrong)``: which AITER serves, held three ways before a server starts. ``check``: what the dependency
     preflight says of it (``stack.aiter``); ``before`` and ``after``: what was installed before and after the install.
-    The source is never assumed: the image's own AITER is one the install left as it was, stack.json's is one the install
-    put there."""
+    The source is never assumed: the image's own AITER is one the install left as it was, its checkout too, and
+    stack.json's is one the install put there, in no changed checkout."""
     source, mine, wrong = check["from"], after[AITER], []
-    replaced = before[AITER] != mine
+    replaced = installation(before[AITER]) != installation(mine)
     if source != planned:
         wrong.append(f"the dependency check says AITER from {source}, the plan {planned}")
     if mine["version"] is None:
@@ -357,8 +422,9 @@ def aiter_of(check, planned, before, after, stack_commit):
         wrong.append(
             f"the aiter imported from {mine['file']} is not of the amd-aiter distribution that is read"
         )
-    if mine["changed"]:
-        wrong.append(f"the checkout of AITER at {mine['file']} has local changes")
+    held = before[AITER].get("checkout"), mine.get("checkout")
+    if why := unlike_checkout(*held) if source == "image" else not_clean(held[1]):
+        wrong.append(f"the checkout of AITER at {mine['file']} {why}")
     if replaced != (source == "stack"):
         wrong.append(
             f"AITER from {source}, but the install {'replaced' if replaced else 'did not replace'} the image's"
@@ -376,6 +442,7 @@ def aiter_of(check, planned, before, after, stack_commit):
     said = {"source": source, "version": mine["version"], "commit": mine["commit"], "path": mine["file"]}
     said["dependency_check"] = {name: check[name] for name in ("from", "version", "commit")}
     said["replaced_by_install"] = replaced
+    said["checkout"] = {"before_install": held[0], "after_install": held[1]}
     return said, wrong
 
 
@@ -1172,6 +1239,10 @@ def sample(run, plan, args, work):
     installed = image_identity(tree, framework, env, work)
     if any(before[framework][key] != installed[framework][key] for key in ("version", "commit")):
         raise Stopped("install", f"the install replaced the image's {framework}")
+    held = before[framework].get("checkout"), installed[framework].get("checkout")
+    run.said["engine_checkout"] = {"before_install": held[0], "after_install": held[1]}
+    if why := unlike_checkout(*held):
+        raise Stopped("install", f"the checkout of {framework} {why}")
     if why := engine_of(framework, plan["framework"]["version"], installed[framework]):
         raise Stopped("install", why)
     if not plan["framework"]["version"]:

@@ -52,6 +52,10 @@ if [[ -n ${FAKE_REINSTALLS:-} ]]; then
   sed -i "s/$FAKE_AITER_COMMIT/$FAKE_REINSTALLS/" "$FAKE_AITER_INFO/direct_url.json"
   touch -d '2001-01-01' "$FAKE_AITER_INFO/../aiter/__init__.py"
 fi
+for file in ${FAKE_INSTALL_WRITES:-}; do
+  mkdir -p "$(dirname "$file")"
+  echo 'WRITTEN = True' >> "$file"
+done
 printf 'TRITON_CACHE_DIR=%s/triton\\nAKLR_COMPAT_PATCHES_STRICT=1\\n' "$1" > "$1/aklr.env"
 exit ${FAKE_INSTALL_EXIT:-0}
 """
@@ -527,6 +531,7 @@ def test_a_run_writes_a_sample_that_is_kept_and_two_measurements(sampling, tmp_p
         "path": str(sampling.site / "aiter/__init__.py"),
         "dependency_check": {"from": "image", "version": "1.0.0", "commit": AITER_COMMIT},
         "replaced_by_install": False,
+        "checkout": {"before_install": None, "after_install": None},  # a wheel is in no checkout
         "interface": True,
         "model_processes": 4,
         "stack_commit": None,
@@ -1194,36 +1199,132 @@ def test_an_aiter_of_no_known_version_stops(sampling):
     assert not sampling.ran
 
 
-def editable(sampling, monkeypatch):
-    """AITER installed from a checkout, which its distribution names."""
-    source = sampling.root / "aiter-src"
-    write(source / "aiter/__init__.py", "")
+def editable(sampling, monkeypatch, package="aiter"):
+    """``package`` installed from a checkout, which its distribution names."""
+    source = sampling.root / f"{package}-src"
+    write(source / package / "__init__.py", "")
+    write(source / package / "kernel.py", "CACHE = None\n")
+    write(source / "hsa/kernel.co", "as built\n")
     write(source / ".gitignore", "__pycache__/\n")
+    if package == "sglang":  # its parser is read from where it is imported
+        shutil.copytree(sampling.site / "sglang/srt", source / "sglang/srt")
     subprocess.run(["git", "init", "-q", str(source)], check=True)
     git(source, "add", "-A")
-    git(source, "commit", "-qm", "aiter")
-    shutil.rmtree(sampling.site / "aiter")
+    git(source, "commit", "-qm", package)
+    info = sampling.aiter_info
+    if package == "aiter":  # the commit the dependency check names is the checkout's
+        sampling.checked("image", git(source, "rev-parse", "HEAD"))
+    else:
+        info = sampling.site / f"{package}-1.0.0.dist-info"
+    shutil.rmtree(sampling.site / package)
     url = {"url": f"file://{source}", "dir_info": {"editable": True}}
-    write(sampling.aiter_info / "direct_url.json", json.dumps(url))
-    write(sampling.aiter_info / "RECORD", "")
+    write(info / "direct_url.json", json.dumps(url))
+    write(info / "RECORD", "")
     ahead_of_the_installed(sampling, monkeypatch, source)
     return source
 
 
+def as_shipped(source):
+    """What the SGLang image ships changed in its checkout of AITER: a module and a code object edited after the clone,
+    and a cache of compiled kernels git does not ignore."""
+    write(source / "aiter/kernel.py", "CACHE = ...\n")
+    write(source / "hsa/kernel.co", "patched\n")
+    write(source / "aiter/jit/flydsl_cache/kernel.pkl", "compiled")
+
+
 @needs_187
-@pytest.mark.parametrize("edited", [False, True])
-def test_a_checkout_aiter_is_installed_from_has_to_be_clean(sampling, monkeypatch, edited):
+def test_what_an_image_ships_changed_in_its_checkout_is_recorded_and_serves(sampling, monkeypatch):
     source = editable(sampling, monkeypatch)
-    if edited:
-        write(source / "aiter/__init__.py", "DIRTY = True\n")
-    env = dict(os.environ)
-    found = capture.image_identity(sampling.tree, "sglang", env, sampling.root)["amd-aiter"]
-    assert (found["belongs"], found["changed"]) == (True, edited)
-    said = {"version": found["version"], "commit": found["commit"]}
-    check = {"from": "image"} | said
-    wrong = capture.aiter_of(check, "image", {"amd-aiter": found}, {"amd-aiter": found}, None)[1]
-    assert [line for line in wrong if "local changes" in line] == (wrong if edited else [])
-    assert bool(wrong) is edited
+    as_shipped(source)
+    write(source / "aiter/added.py", "")
+    # an import fills the caches, which are counted and not compared
+    monkeypatch.setenv(
+        "FAKE_INSTALL_WRITES", f"{source}/aiter/jit/flydsl_cache/other.pkl {source}/aiter/build.log"
+    )
+    assert sampling.run() == 0, sampling.said()["failed"]
+    said = json.loads((sampling.out / "capture/manifest.json").read_text())["aiter"]["checkout"]
+    before, after = said["before_install"], said["after_install"]
+    assert sorted(before["tracked"]) == [" M aiter/kernel.py", " M hsa/kernel.co"]
+    assert list(before["untracked_sources"]) == ["aiter/added.py"]
+    for name in ("root", "tracked", "diff_sha256", "untracked_sources"):
+        assert before[name] == after[name]
+    assert (before["not_compared"]["files"], after["not_compared"]["files"]) == (1, 3)
+
+
+@needs_187
+@pytest.mark.parametrize(
+    "written, what",
+    [
+        ("aiter/kernel.py", "changed during the install: the content of"),  # edited once more
+        ("aiter/jit/core.hip", "changed during the install: aiter/jit/core.hip"),
+        ("hsa/other.co", "changed during the install: hsa/other.co"),
+        (".gitignore", "changed during the install:  M .gitignore"),
+    ],
+)
+def test_an_install_that_changes_the_images_checkout_stops(sampling, monkeypatch, written, what):
+    source = editable(sampling, monkeypatch)
+    as_shipped(source)
+    monkeypatch.setenv("FAKE_INSTALL_WRITES", f"{source}/{written}")
+    stops(sampling, "install", what)
+    assert not sampling.ran
+    assert (
+        sampling.said()["aiter"]["checkout"]["before_install"]
+        != sampling.said()["aiter"]["checkout"]["after_install"]
+    )
+
+
+@needs_187
+def test_an_images_checkout_that_git_cannot_read_stops(sampling, monkeypatch):
+    source = editable(sampling, monkeypatch)
+    write(source / ".git/index", "broken")
+    stops(sampling, "install", "cannot be read before the install")
+
+
+@needs_187
+@pytest.mark.parametrize("written", [None, "sglang/kernel.py", "sglang/added.h"])
+def test_the_engines_checkout_has_to_stay_as_the_image_ships_it(sampling, monkeypatch, written):
+    source = editable(sampling, monkeypatch, "sglang")
+    write(source / "sglang/kernel.py", "PATCHED = True\n")
+    write(source / "sglang/shipped.hip", "")
+    if written:
+        monkeypatch.setenv("FAKE_INSTALL_WRITES", f"{source}/{written}")
+        stops(sampling, "install", "the checkout of sglang changed during the install")
+    else:
+        assert sampling.run() == 0, sampling.said()["failed"]
+    said = sampling.said()["engine_checkout"]["before_install"]
+    assert (said["tracked"], list(said["untracked_sources"])) == (
+        [" M sglang/kernel.py"],
+        ["sglang/shipped.hip"],
+    )
+
+
+def held(**more):
+    said = {"root": "/x", "tracked": [], "untracked_sources": {}, "diff_sha256": "0", "not_compared": {}}
+    return said | more
+
+
+def test_a_stack_aiter_is_in_no_changed_checkout():
+    """stack.json's AITER is what its commit holds: an edit or a source file of its checkout is another AITER."""
+    for checkout_of_it, what in (
+        (held(tracked=[" M aiter/kernel.py"]), "has local changes:  M aiter/kernel.py"),
+        (held(untracked_sources={"aiter/added.py": "1"}), "has local changes: aiter/added.py"),
+        ({"root": "/x", "unreadable": "no index"}, "cannot be read: no index"),
+    ):
+        assert what == capture.not_clean(checkout_of_it)
+        image = aiter("1.0.0", "a" * 9, file="/i/aiter/__init__.py")
+        stack = aiter("1.0.0", "b" * 9, checkout=checkout_of_it)
+        check = {"from": "stack", "version": "1.0.0", "commit": "b" * 40}
+        wrong = capture.aiter_of(check, "stack", image, stack, "b" * 40)[1]
+        assert wrong == [f"the checkout of AITER at /x/aiter/__init__.py {what}"]
+    assert capture.not_clean(None) is None
+    assert capture.not_clean(held(not_compared={"files": 9, "bytes": 9})) is None
+
+
+def test_a_checkout_is_compared_by_what_it_holds_and_not_by_its_caches():
+    assert capture.unlike_checkout(None, None) is None
+    assert capture.unlike_checkout(held(), held(not_compared={"files": 9, "bytes": 9})) is None
+    assert "both before and after" in capture.unlike_checkout(held(), None)
+    assert "after the install: no index" in capture.unlike_checkout(held(), {"unreadable": "no index"})
 
 
 def record_of(sampling):
@@ -1438,7 +1539,7 @@ def aiter(version, commit, **more):
         "commit": commit,
         "file": "/x/aiter/__init__.py",
         "belongs": True,
-        "changed": None,
+        "checkout": None,
     }
     return {"amd-aiter": said | more}
 
