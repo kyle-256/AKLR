@@ -538,6 +538,41 @@ def tensor_nobody_names(snapshot):
     path.write_bytes(len(header).to_bytes(8, "little") + header + bytes(8))
 
 
+def one_file(path, header, size):
+    path.write_bytes(len(header).to_bytes(8, "little") + header.encode() + bytes(size))
+
+
+def shape_of_another_length(snapshot):
+    """Offsets and file size agree, but two bytes of U8 are written as four."""
+    tensor = {"w": {"dtype": "U8", "shape": [2], "data_offsets": [0, 4]}}
+    one_file(snapshot / "model.safetensors", json.dumps(tensor), 4)
+
+
+def tensor_named_twice(snapshot):
+    tensor = '"w": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}'
+    one_file(snapshot / "model.safetensors", "{" + tensor + ", " + tensor + "}", 4)
+
+
+def shard_the_index_leaves_out(snapshot, there):
+    """An index of three numbered shards that names nothing of the middle one, which is there or not."""
+    shards(snapshot, ("a", "b", "c"))
+    index = snapshot / "model.safetensors.index.json"
+    named = {name: file for name, file in json.loads(index.read_text())["weight_map"].items() if name != "b"}
+    index.write_text(json.dumps({"weight_map": named}))
+    if not there:
+        (snapshot / "model-00002-of-00003.safetensors").unlink()
+
+
+def numbered(snapshot, numbers, count, digits=5, index=True):
+    """Shards of the given numbers that say there are `count`, one tensor each, with an index of them or none."""
+    (snapshot / "model.safetensors").unlink()
+    files = {f"t{at}": f"model-{at:0{digits}d}-of-{count:0{digits}d}.safetensors" for at in numbers}
+    for name, file in files.items():
+        safetensors(snapshot / file, name=name)
+    if index:
+        put(snapshot, "model.safetensors.index.json", json.dumps({"weight_map": files}))
+
+
 def unfinished_blob(snapshot):
     put(snapshot.parent.parent, "blobs/0f.incomplete", "")
 
@@ -552,6 +587,12 @@ def unfinished_blob(snapshot):
         ({"repo": "org/model"}, lambda snapshot: shards(snapshot, b=cut_short)),
         ({"repo": "org/model"}, renamed_tensor),
         ({"repo": "org/model"}, tensor_nobody_names),
+        ({"repo": "org/model"}, lambda snapshot: shard_the_index_leaves_out(snapshot, there=False)),
+        ({"repo": "org/model"}, lambda snapshot: shard_the_index_leaves_out(snapshot, there=True)),
+        ({"repo": "org/model"}, lambda snapshot: numbered(snapshot, (0, 2), 3, index=False)),
+        ({"repo": "org/model"}, lambda snapshot: numbered(snapshot, (0, 1), 3, index=False)),
+        ({"repo": "org/model"}, shape_of_another_length),
+        ({"repo": "org/model"}, tensor_named_twice),
         ({"repo": "org/model"}, empty_index),
         ({"repo": "org/model"}, lambda snapshot: empty(snapshot / "model.safetensors")),
         # a format with no header to read: only its size says it is not there
@@ -567,7 +608,10 @@ def unfinished_blob(snapshot):
         ({"repo": "org/model", "revision": "../.."}, None),
     ],
     ids=["no repository", "another revision", "a shard that is a dead link", "an empty shard", "a shard cut short",
-         "an indexed tensor its shard does not hold", "a tensor the index does not name", "an index of no shards", "an empty weight file", "an empty file of another format", "a weight file cut short",
+         "an indexed tensor its shard does not hold", "a tensor the index does not name",
+         "a numbered shard left out and absent", "a numbered shard the index leaves out",
+         "a hole among shards counted from 0", "the last of those counted from 0",
+         "a tensor shorter than its bytes", "a header naming a tensor twice", "an index of no shards", "an empty weight file", "an empty file of another format", "a weight file cut short",
          "a weight file that is none", "the second of two absent", "an unfinished download", "a config cut short",
          "no weight file", "no config",
          "a name that leaves the cache", "a revision that leaves the cache"],
@@ -598,6 +642,39 @@ def test_a_total_size_that_is_not_the_tensors_is_said_and_stops_nothing(tmp_path
     why = doc["weights"]["repos"][0]["why"]
     assert f"says total_size {total} where the tensors come to 8 bytes" in why
     assert why.endswith(", license apache-2.0"), why
+
+
+@pytest.mark.parametrize(
+    "numbers, count, digits, index, said",
+    [
+        ((0, 1, 2), 3, 5, True, None),
+        ((0, 1, 2), 4, 5, True, "model-*-of-00004 is numbered from 0 to 2"),
+        ((0, 1, 2), 2, 5, True, "model-*-of-00002 is numbered from 0 to 2"),
+        ((1, 2), 3, 5, True, "model-*-of-00003 is numbered from 1 to 2"),
+        ((0, 1), 2, 5, False, None),
+        ((0, 1, 2), 2, 5, False, "model-*-of-00002 is numbered from 0 to 2"),
+        ((1, 2), 2, 6, True, "shard numbers that are not of five digits are not checked"),
+        ((1, 2), 2, 6, False, "shard numbers that are not of five digits are not checked"),
+    ],
+    ids=["from 0", "from 0, short of the count", "from 0, past the count", "the index stops early",
+         "from 0, no index", "from 0 past the count, no index", "six digits", "six digits, no index"],
+)  # fmt: skip
+def test_shard_numbers_that_only_differ_in_their_ends_stop_nothing(
+    tmp_path, request_of, numbers, count, digits, index, said
+):
+    numbered(cached(tmp_path), numbers, count, digits, index)
+    doc = with_weights(tmp_path, request_of)
+    assert doc["weights"]["status"] == "present", doc["weights"]
+    why = doc["weights"]["repos"][0]["why"]
+    assert said in why if said else "numbered" not in why and "digits" not in why, why
+
+
+def test_a_tensor_of_a_type_not_known_here_is_said_and_stops_nothing(tmp_path, request_of):
+    tensor = {"w": {"dtype": "F99", "shape": [2], "data_offsets": [0, 4]}}
+    one_file(cached(tmp_path) / "model.safetensors", json.dumps(tensor), 4)
+    doc = with_weights(tmp_path, request_of)
+    assert doc["weights"]["status"] == "present", doc["weights"]
+    assert "tensors of dtype F99 are not held against their shapes" in doc["weights"]["repos"][0]["why"]
 
 
 def test_the_document_names_the_request_file_it_answers(tmp_path, request_of):

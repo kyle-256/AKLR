@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import re
 from pathlib import Path
 
@@ -15,6 +16,8 @@ NAME = re.compile(r"[A-Za-z0-9][\w.-]*(/[A-Za-z0-9][\w.-]*)?")
 REVISION = re.compile(r"\w[\w.-]*")
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt")
 SHARD = re.compile(r"(.*)-(\d{5})-of-(\d{5})(\.safetensors|\.bin|\.gguf|\.pt)$")
+# numbered, with whatever number of digits: what SHARD does not read of these is said, and taken as unnumbered
+ANY_SHARD = re.compile(r"-\d+-of-\d+(\.safetensors|\.bin|\.gguf|\.pt)$")
 CARD_BYTES = 1 << 16
 # how a license identifier is written, and the words that stand where none is named
 LICENSE_ID = re.compile(r"(?=[0-9._+-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -40,6 +43,15 @@ NOT_A_LICENSE = {
 KEY_LINE = re.compile(r"([A-Za-z_][\w.-]*)[ \t]*:(?:[ \t]+(.*))?$")
 ENDED = re.compile(r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|\[.*\]|\{.*\})([ \t]+#.*)?""")
 HEADER_BYTES = 100 << 20  # a safetensors header is at most this
+# the bits of one element of each safetensors dtype; a tensor of a dtype that is not here is not held against its shape
+DTYPE_BITS = {
+    "F4": 4,
+    **dict.fromkeys(("F6_E2M3", "F6_E3M2"), 6),
+    **dict.fromkeys(("BOOL", "U8", "I8", "F8_E4M3", "F8_E4M3FNUZ", "F8_E5M2", "F8_E5M2FNUZ", "F8_E8M0"), 8),
+    **dict.fromkeys(("I16", "U16", "F16", "BF16"), 16),
+    **dict.fromkeys(("I32", "U32", "F32"), 32),
+    **dict.fromkeys(("I64", "U64", "F64", "C64"), 64),
+}
 # what reading a file that is not what it should be can raise: whatever it is, the file is not verified
 UNREADABLE = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError)
 # said with every result, so that "present" is not read as "the weights are right"
@@ -97,17 +109,38 @@ def named(asked, from_recipe: list[dict]) -> list[dict]:
     ]
 
 
-def safetensors_held(path: Path) -> tuple[int, list[str]]:
+def once_each(pairs: list) -> dict:
+    """A JSON object of a header, which says every key once: a later one would silently replace the first."""
+    held: dict = {}
+    for key, value in pairs:
+        if key in held:
+            raise ValueError(f"its header names {key} twice")
+        held[key] = value
+    return held
+
+
+def safetensors_held(path: Path, notes: list[str]) -> tuple[int, list[str]]:
     """(the bytes of tensors a safetensors file holds, their names). ValueError when its size is not what its header
-    promises; only the header is read."""
+    promises, or a tensor is not as long as its shape and type make it; only the header is read. `notes` is told of a
+    type whose length is not known here."""
     size = path.stat().st_size
     with path.open("rb") as file:
         length = int.from_bytes(file.read(8), "little")
         if not 0 < length <= min(HEADER_BYTES, size - 8):
             raise ValueError("its header does not fit the file")
-        header = json.loads(file.read(length))
+        header = json.loads(file.read(length), object_pairs_hook=once_each)
     names = [name for name in header if name != "__metadata__"]
-    ends = [header[name]["data_offsets"][1] for name in names]
+    ends = []
+    for name in names:
+        begin, end = header[name]["data_offsets"]
+        dtype = header[name]["dtype"]
+        if bits := DTYPE_BITS.get(dtype):
+            stated = bits * math.prod(header[name]["shape"])
+            if stated != 8 * (end - begin):
+                raise ValueError(f"{name} is {end - begin} bytes, its shape and type make {stated / 8:g}")
+        elif (note := f"tensors of dtype {dtype} are not held against their shapes") not in notes:
+            notes.append(note)
+        ends.append(end)
     if not ends:
         raise ValueError("it holds no tensor")
     if 8 + length + max(ends) != size:
@@ -115,7 +148,7 @@ def safetensors_held(path: Path) -> tuple[int, list[str]]:
     return max(ends), names
 
 
-def file_problem(path: Path) -> tuple[str | None, int, list[str] | None]:
+def file_problem(path: Path, notes: list[str]) -> tuple[str | None, int, list[str] | None]:
     """(why a weight file cannot be taken as there, the bytes of tensors its header promises, their names); no names
     where the file has no header read here."""
     if not path.is_file():
@@ -123,15 +156,40 @@ def file_problem(path: Path) -> tuple[str | None, int, list[str] | None]:
     try:
         if path.stat().st_size == 0:
             return f"{path.name} is empty", 0, None
-        return (None, *(safetensors_held(path) if path.suffix == ".safetensors" else (0, None)))
+        return (None, *(safetensors_held(path, notes) if path.suffix == ".safetensors" else (0, None)))
     except UNREADABLE as error:
         return f"{path.name} cannot be taken as whole ({error})", 0, None
 
 
+def numbered_sets(names: list[str], notes: list[str]) -> dict:
+    """{(stem, count, suffix): the numbers there are} of the names numbered as name-00001-of-00002."""
+    sets: dict = {}
+    for name in names:
+        if found := SHARD.match(name):
+            sets.setdefault((found[1], int(found[3]), found[4]), set()).add(int(found[2]))
+        elif ANY_SHARD.search(name):
+            note = "shard numbers that are not of five digits are not checked"
+            notes += [] if note in notes else [note]
+    return sets
+
+
+def shard_name(stem: str, at: int, count: int, suffix: str) -> str:
+    return f"{stem}-{at:05d}-of-{count:05d}{suffix}"
+
+
+def say_odd_ends(stem: str, count: int, numbers: set, notes: list[str]) -> None:
+    """Numbers that do not go from 0 or 1 through the count the names state: exporters differ, so it is only said."""
+    first, last = min(numbers), max(numbers)
+    if first > 1 or last - first + 1 != count:
+        notes.append(f"{stem}-*-of-{count:05d} is numbered from {first} to {last}")
+
+
 def index_problems(path: Path, index: Path, notes: list[str]) -> list[str]:
     """What the shards an index names lack: a shard that is not whole, a tensor its shard does not hold, a tensor of a
-    shard that the index does not put there. `notes` is told of a total_size that is not what the shards' tensors come
-    to. That is no lack: exporters write other things there (the sizes of the files, headers and all, or the figure of
+    shard that the index does not put there. The index is taken at its word on which shards there are: the numbers in
+    their names only show a hole between the ones it names. `notes` is told of ends that do not agree with the count
+    in the names, and of a total_size that is not what the shards' tensors come to. Neither is a lack: exporters count
+    from 0 or from 1, and write other things in total_size (the sizes of the files, headers and all, or the figure of
     another model) beside weights that are whole."""
     try:
         held = json.loads(index.read_text())
@@ -144,11 +202,16 @@ def index_problems(path: Path, index: Path, notes: list[str]) -> list[str]:
     if not shards:
         return [f"{index.name} names no shard"]
     lacking, data, holds = [], 0, {}  # holds: shard -> the names in its header
-    for shard in shards:
-        if Path(shard).is_absolute() or ".." in Path(shard).parts:
-            lacking.append(f"{shard} is outside the snapshot")
-            continue
-        problem, size, names = file_problem(path / shard)
+    inside = [s for s in shards if not Path(s).is_absolute() and ".." not in Path(s).parts]
+    lacking += [f"{shard} is outside the snapshot" for shard in shards if shard not in inside]
+    for (stem, count, suffix), numbers in sorted(numbered_sets(inside, notes).items()):
+        for at in sorted(set(range(min(numbers), max(numbers) + 1)) - numbers)[:1]:
+            hole = shard_name(stem, at, count, suffix)
+            said = f"{index.name} names nothing of {hole}, which lies between shards it names"
+            lacking.append(said if (path / hole).is_file() else f"{hole} is not there")
+        say_odd_ends(stem, count, numbers, notes)
+    for shard in inside:
+        problem, size, names = file_problem(path / shard, notes)
         lacking += [problem] if problem else []
         data += size
         if names is not None:
@@ -184,14 +247,14 @@ def missing_files(path: Path, notes: list[str]) -> list[str]:
     files = sorted(f for suffix in WEIGHT_SUFFIXES for f in path.glob(f"*{suffix}"))
     if not files:
         return [*lacking, "there is no weight file"]
-    lacking += [problem for f in files if (problem := file_problem(f)[0])]
-    numbered: dict = {}
-    for f in files:  # name-00001-of-00002 says how many there have to be
-        if found := SHARD.match(f.name):
-            numbered.setdefault((found[1], int(found[3]), found[4]), set()).add(int(found[2]))
-    for (stem, count, suffix), there in sorted(numbered.items()):
-        if gone := sorted(set(range(1, count + 1)) - there):
-            lacking.append(f"{stem}-{gone[0]:05d}-of-{count:05d}{suffix} is not there")
+    lacking += [problem for f in files if (problem := file_problem(f, notes)[0])]
+    # with no index, name-00001-of-00002 says how many there have to be; exporters count from 0 or from 1
+    for (stem, count, suffix), numbers in sorted(numbered_sets([f.name for f in files], notes).items()):
+        first = 0 if 0 in numbers else 1
+        if gone := sorted(set(range(first, first + count)) - numbers):
+            lacking.append(f"{shard_name(stem, gone[0], count, suffix)} is not there")
+        else:
+            say_odd_ends(stem, count, numbers, notes)
     return lacking
 
 
