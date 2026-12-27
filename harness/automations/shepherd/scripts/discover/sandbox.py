@@ -330,15 +330,33 @@ def publish(made, target):
     copy(Path(made), Path(target))
 
 
-def apart(command, reads, target, seconds, env=()):
+def bring(made, target, names):
+    """publish, for the files ``names`` directly below ``made``. ValueError where ``made`` is no directory any more, or
+    what has one of the names is no file."""
+    if not stat.S_ISDIR(os.lstat(made).st_mode):
+        raise ValueError("the program replaced the directory it was to write in")
+    for name in names:
+        if os.path.lexists(made / name):
+            if not stat.S_ISREG(os.lstat(made / name).st_mode):
+                raise ValueError(f"the program left something else than a file as {name}")
+            publish(made / name, target / name)
+
+
+def apart(command, reads, target, seconds, env=(), only=()):
     """Run one of the job's programs apart, to its end. ``command(made)`` is its command line with its output at
     ``made``; what it left there is copied to ``target``, whatever its exit code. ``target`` is absent or an empty
     directory, or ValueError before anything runs: what a program makes is written once, and ``made`` is new each time,
     so the program's own check of that sees nothing. ``reads``: the directories and files it may read. Returns as
     ``subprocess.run`` does with its text captured; where the program names ``made``, which is gone by then, the text
-    names ``target``."""
+    names ``target``. Past ``seconds``, the TimeoutExpired raised carries what had been said.
+
+    ``seconds`` may be a function, which is then asked once ``command`` has put there what it puts.
+
+    ``only``: the names of the files to bring back out of ``made``, where ``command`` put other things into it for the
+    program to read; ``target`` may then hold other things too, and a file the program did not leave is not brought."""
     target = Path(target)
-    if os.path.lexists(target) and (target.is_symlink() or not target.is_dir() or any(target.iterdir())):
+    there = os.path.lexists(target)
+    if not only and there and (target.is_symlink() or not target.is_dir() or any(target.iterdir())):
         raise ValueError(f"{target.name} is there already: what a program makes is written once")
     with scratch() as place:
         made = place / "made" / target.name
@@ -355,10 +373,12 @@ def apart(command, reads, target, seconds, env=()):
             start_new_session=True,
         )
         try:
-            said, complained = process.communicate(timeout=seconds)
-        except BaseException:
+            said, complained = process.communicate(timeout=seconds() if callable(seconds) else seconds)
+        except BaseException as error:
             end(process)
-            process.communicate()
+            rest = process.communicate()
+            if isinstance(error, subprocess.TimeoutExpired):
+                error.output, error.stderr = rest
             raise
         # The program may write anywhere below ``place``: with a link where made/ was, publish would copy what it leads
         # to, which the program itself could not read. All its processes have ended: nothing changes it from here on.
@@ -368,7 +388,9 @@ def apart(command, reads, target, seconds, env=()):
             held = 0
         if not stat.S_ISDIR(held):
             raise ValueError("the program replaced the directory it was to write in")
-        if os.path.lexists(made):
+        if only:
+            bring(made, target, only)
+        elif os.path.lexists(made):
             publish(made, target)
     said, complained = (text.replace(str(made), str(target)) for text in (said, complained))
     return subprocess.CompletedProcess(arguments, process.returncode, said, complained)

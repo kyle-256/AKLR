@@ -360,7 +360,11 @@ commit of the run. The command is read from that branch too, so it works once th
   the reason, in the run's record.
 - **The job's own programs run apart**: the evidence pack, the contract index, the merge, the confirmation, the ranking
   and the overview reach no network, get nothing of the job's environment, read what they are given and write a directory
-  of their own. **Admission of a new sample does not**: it reads the sample's traces on the runner, unconfined.
+  of their own. **Admission of a new sample runs apart too**, on a copy of the run's directory: its record, the step
+  time and the check's report alone come back. It also reads the tree and the files its command names by an absolute
+  path, and a runner on which the sandbox cannot be made keeps no new sample. The machine that sampled writes in that
+  directory, so the copy takes directories, plain files and links (never followed), up to 8 GiB a card, 200,000 entries
+  and 64 levels, within admission's time limit; what is past a limit is not admitted.
 - A pack records the paths of its traces and sources. They are copied into what the agents read only where they lie
   below the sample's directory or a source directory given on the command line; anything else stops the run.
 - The agents read the text of a sample: its traces and source files. Run only samples you trust.
