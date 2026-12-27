@@ -19,6 +19,8 @@ import json
 import re
 from pathlib import Path
 
+from workload.prefill_graphs import recording_of
+
 FOLDER = "capture_stacks_refused"  # beside graph_capture_profile/
 # More refused captures than this of one process, or than this share of one kind of graph, are not chance.
 MOST_OF_A_PROCESS = 3
@@ -118,8 +120,9 @@ def set_aside(
                 else f"moved with rank {', '.join(map(str, ranks))}'s capture of the same graph, which was refused",
             }
         )
-    # only what was refused says how likely a refusal is: what went along with it does not count
-    itself = [one for one in records if one["refused"]]
+    # only what was refused says how likely a refusal is: what went along with it does not count, and the files made of
+    # one recording of a prefill graph count once
+    itself = list({recording_of(one["file"]): one for one in records if one["refused"]}.values())
     problems = []
     for rank, times in sorted(collections.Counter(one["rank"] for one in itself).items(), key=str):
         if times > MOST_OF_A_PROCESS:
@@ -128,7 +131,7 @@ def set_aside(
                 f"{times} graph captures of rank {rank} have no Python stacks, more than {MOST_OF_A_PROCESS}: "
                 f"{first['file']}: {first['why']}"
             )
-    total = collections.Counter(_of(file.name)[0] for file in captures)
+    total = collections.Counter(_of(name)[0] for name in {recording_of(file.name) for file in captures})
     for kind, times in sorted(collections.Counter(one["graph"] for one in itself).items()):
         if times > MOST_OF_A_KIND * total[kind]:
             first = next(one for one in itself if one["graph"] == kind)

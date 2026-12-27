@@ -4,12 +4,15 @@
 """Traces the capture of SGLang's breakable prefill CUDA graphs (README.md): one profiler around the recording of each
 bucket's graph, its warm-ups left out. SGLang's files are not changed: its two classes are wrapped as their modules are
 imported. Nothing here raises into the server; what goes wrong is written to status_<pid>.json beside the traces, and
-workload/prefill_graphs.py reads both after the run."""
+workload/prefill_graphs.py reads both after the run. With PS_CAPTURE_STACKS_DIR set, the Python stacks are recorded on
+the capturing thread by ../stack_probe/ps_stacks.py instead of by torch's tracer, and how each trace got them is
+written to status_<pid>_prefill.json there."""
 
 from __future__ import annotations
 
 import functools
 import gzip
+import importlib.util
 import json
 import os
 import shutil
@@ -28,9 +31,23 @@ _current = threading.local()
 _lock = threading.Lock()
 
 
+def _recorder():
+    """stack_probe's recorder: the one the server holds already, or the one of the directory beside this."""
+    if "ps_stacks" not in sys.modules:
+        file = Path(__file__).resolve().parents[1] / "stack_probe" / "ps_stacks.py"
+        spec = importlib.util.spec_from_file_location("ps_stacks", file)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["ps_stacks"] = module
+    return sys.modules["ps_stacks"]
+
+
 class Probe:
-    def __init__(self, out: str, budget: float):
+    def __init__(self, out: str, budget: float, stacks_out: str | None = None):
         self.out = Path(out)
+        # where stack_probe's account goes; None: torch's tracer takes the stacks, as --capture-stacks torch asks
+        self.stacks_out = Path(stacks_out) if stacks_out else None
+        self.stacks = {"pid": os.getpid(), "prefill": True, "problems": [], "graph_captures": []}
         self.said = {
             "pid": os.getpid(),
             "budget_s": budget,
@@ -45,12 +62,21 @@ class Probe:
         self.primed = False
 
     def write(self) -> None:
+        self._write(self.out, f"status_{os.getpid()}.json", self.said)
+
+    def record(self, file: str, said: dict) -> None:
+        """How the trace ``file`` got its stacks, into stack_probe's account."""
+        if self.stacks_out is not None:
+            self.stacks["graph_captures"].append({"file": file, **said})
+            self._write(self.stacks_out, f"status_{os.getpid()}_prefill.json", self.stacks)
+
+    def _write(self, folder: Path, name: str, said: dict) -> None:
         with _lock:
             try:
-                self.out.mkdir(parents=True, exist_ok=True)
-                partial = self.out / f".status_{os.getpid()}.tmp"
-                partial.write_text(json.dumps(self.said, indent=1))
-                partial.replace(self.out / f"status_{os.getpid()}.json")
+                folder.mkdir(parents=True, exist_ok=True)
+                partial = folder / f".{name}.tmp"
+                partial.write_text(json.dumps(said, indent=1))
+                partial.replace(folder / name)
             except OSError as error:
                 _say(f"status not written: {error}")
 
@@ -109,12 +135,24 @@ def _start_profiler(probe: Probe):
         probe.write()
         return None
     began = time.monotonic()
+    recorder, why, theirs = None, None, None
+    if probe.stacks_out is not None:
+        # torch's tracer only where the thread's profile function is taken, or the recorder does not load
+        if (theirs := sys.getprofile()) is not None:
+            kind = f"{type(theirs).__module__}.{type(theirs).__qualname__}"
+            why = f"this thread already had a profile function ({kind})"
+        else:
+            try:
+                recorder = _recorder()
+            except Exception as error:  # noqa: BLE001
+                why = f"the recorder did not load: {type(error).__name__}: {error}"
+    recording = None
     try:
         from torch.profiler import ProfilerActivity, profile
 
         def made():
             activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
-            return profile(activities=activities, with_stack=True, record_shapes=True)
+            return profile(activities=activities, with_stack=recorder is None, record_shapes=True)
 
         if not probe.primed:
             # the profiler initialises on its first start in a process: not on the first bucket, the largest one
@@ -125,22 +163,47 @@ def _start_profiler(probe: Probe):
         profiler = made()
         profiler.start()
     except Exception as error:  # noqa: BLE001
+        _restore(theirs)
         probe.problem(f"no profiler for {key}: {type(error).__name__}: {error}")
         return None
-    return profiler, key, began
+    if recorder is not None:
+        try:
+            recording = recorder.Stacks()
+            recording.start()
+        except Exception as error:  # noqa: BLE001
+            recording, why = None, f"the recording did not start: {type(error).__name__}: {error}"
+    # how the trace gets its stacks where the recorder does not give them
+    otherwise = {"by": "torch" if recorder is None else "none", "why": why}
+    return profiler, key, began, recording, otherwise, theirs
+
+
+def _restore(theirs) -> None:
+    """torch's tracer leaves the thread with no profile function when it stops."""
+    if callable(theirs) and sys.getprofile() is None:
+        sys.setprofile(theirs)
 
 
 def _finish(probe: Probe, started, segments: int | None) -> None:
     """Stop and export; ``segments``: how many graphs were recorded, None when the recording failed."""
-    profiler, key, began = started
+    profiler, key, began, recording, otherwise, theirs = started
     try:
-        profiler.stop()
+        try:
+            if recording is not None:
+                recording.stop()
+        except Exception as error:  # noqa: BLE001
+            recording, otherwise = None, {"by": "none", "why": f"the recording did not stop: {error}"}
+        finally:
+            profiler.stop()
+            _restore(theirs)
         if segments is None:
             probe.problem(f"the recording of {key} failed: no trace of it is kept")
         else:
             file = probe.out / trace_name(key)
             probe.out.mkdir(parents=True, exist_ok=True)
-            _export(profiler, file)
+            said = _export(profiler, file, recording, otherwise)
+            if said["by"] == "none":
+                probe.problem(f"{file.name} has no stacks: {said['why']}")
+            probe.record(file.name, said)
             probe.said["captures"].append(
                 {
                     **key,
@@ -156,14 +219,22 @@ def _finish(probe: Probe, started, segments: int | None) -> None:
     probe.write()
 
 
-def _export(profiler, file: Path) -> None:
-    """``file`` (.json.gz), packed lightly: torch's own .gz export packs at the slowest level, which takes several
-    seconds a bucket, and the profiler has a budget of time."""
+def _export(profiler, file: Path, recording, otherwise: dict) -> dict:
+    """``file`` (.json.gz) with the frames of ``recording``, or else as the profiler wrote the trace, packed lightly:
+    torch's own .gz export packs at the slowest level, which takes several seconds a bucket, and the profiler has a
+    budget of time. Returns how it got its stacks: what the recorder says, else ``otherwise``."""
     plain = file.with_suffix("")
     profiler.export_chrome_trace(str(plain))
     try:
+        if recording is not None:
+            try:
+                return _recorder().write(recording, plain, file)
+            except Exception as error:  # noqa: BLE001
+                # the trace is kept, with no stacks: the run moves it aside
+                otherwise = {"by": "none", "why": f"{type(error).__name__}: {error}"}
         with plain.open("rb") as written, gzip.open(file, "wb", compresslevel=1) as packed:
             shutil.copyfileobj(written, packed, 1 << 20)
+        return otherwise
     finally:
         plain.unlink()
 
@@ -278,7 +349,7 @@ class Finder:
 
 def start(out: str, budget: float | None = None) -> Probe:
     budget = float(os.environ.get("PS_PREFILL_CAPTURE_BUDGET_S") or BUDGET_S) if budget is None else budget
-    probe = Probe(out, budget)
+    probe = Probe(out, budget, os.environ.get("PS_CAPTURE_STACKS_DIR"))
     for name in PATCHES:
         if name in sys.modules:
             _patch(probe, sys.modules[name])

@@ -402,6 +402,38 @@ def test_a_process_that_is_not_in_the_account_fails_the_profile(tmp_path, record
     assert len(said["missing"]) == 1 and missing in said["missing"][0], said["missing"]
 
 
+def test_a_file_made_of_a_prefill_graphs_recording_is_accounted_as_its_recording(tmp_path):
+    raw = "PrefillCudaGraphRunner_num_tokens_{}_rank{}.json.gz"
+    made = "PrefillCudaGraphRunner_num_tokens_{}_seg{:03d}_rank{}.json.gz"
+    how = {rank: {"by": "thread", "clock_error_ns": 5 + rank} for rank in range(2)}
+    probe_said(tmp_path, *((10 + rank, {names(rank, 1)[0]: {"by": "thread"}}, []) for rank in range(2)))
+    traced = {0: (1024,), 1: (1024, 2048)}  # rank 1's window also replayed a larger bucket
+    for rank, buckets in traced.items():
+        status = {
+            "pid": 10 + rank,
+            "prefill": True,
+            "problems": [],
+            "graph_captures": [{"file": raw.format(size, rank), **how[rank]} for size in buckets],
+        }
+        (tmp_path / "capture_stacks" / f"status_{10 + rank}_prefill.json").write_text(json.dumps(status))
+    files = [names(rank, 1)[0] for rank in range(2)]
+    files += [
+        made.format(size, at, rank) for rank, sizes in traced.items() for size in sizes for at in (0, 1)
+    ]
+    unsaid = made.format(4096, 0, 1)
+    said = profile.stacks_account(
+        tmp_path, [tmp_path / name for name in (*files, unsaid)], "thread", range(2)
+    )
+    assert said["graph_captures"][made.format(2048, 1, 1)] == how[1]
+    assert said["processes"] == [
+        {"pid": 10, "ranks": [0], "captures": 2, "by": {"thread": 2}, "clock_error_ns": 5},
+        {"pid": 11, "ranks": [1], "captures": 3, "by": {"thread": 3}, "clock_error_ns": 6},
+    ]
+    assert said["missing"] == [
+        "rank 1: the stack probe reported nothing of 1 of its 6 graph captures, the first " + unsaid
+    ]
+
+
 def test_nothing_is_missing_when_torch_was_asked_to_take_the_stacks(tmp_path):
     said = profile.stacks_account(tmp_path, [tmp_path / names(0, 1)[0]], "torch", range(8))
     assert said["missing"] == [] and said["graph_captures"] == {"Runner_bs_1_rank0.json.gz": {"by": "torch"}}

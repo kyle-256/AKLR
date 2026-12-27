@@ -16,9 +16,22 @@ from workload import prefill_graphs, profile
 
 # What the probe wraps, shaped as SGLang 1.0.0 has it, and a profiler whose trace holds the graphs just recorded.
 STAND_INS = {
-    "torch/__init__.py": "RECORDED = []\n",
+    # RECORDED: each call of the last capture, (name, kernel, when); MARKS: record_function's events; TRACED: whether
+    # each profiler was asked for Python stacks
+    "torch/__init__.py": """\
+RECORDED, MARKS, TRACED = [], [], []
+
+
+class _Tensor:
+    def view(self, size):
+        return self
+
+
+def empty(size):
+    return _Tensor()
+""",
     "torch/profiler.py": """\
-import gzip, json, os
+import contextlib, json, os, sys, threading, time
 import torch
 
 
@@ -32,29 +45,46 @@ class ProfilerActivity:
     CPU, CUDA = "cpu", "cuda"
 
 
+@contextlib.contextmanager
+def record_function(name):
+    began = time.time_ns()
+    yield
+    torch.MARKS.append((name, began, time.time_ns()))
+
+
 class profile:
     def __init__(self, activities, with_stack, record_shapes):
-        assert with_stack and record_shapes
+        assert record_shapes
+        self.with_stack = with_stack
 
     def start(self):
         if os.environ.get("NO_PROFILER"):
             raise RuntimeError("a profiler is running")
+        torch.MARKS.clear()
+        torch.TRACED.append(self.with_stack)
         said("start")
 
     def stop(self):
+        if self.with_stack:
+            sys.setprofile(None)  # as torch's tracer leaves the thread
         said("stop")
 
     def export_chrome_trace(self, path):
-        events, ts = [], 0
-        for graph in torch.RECORDED:
-            for name, kernel in [("hipStreamBeginCapture", None), *(("launch", k) for k in graph),
-                                 ("hipStreamEndCapture", None)]:
-                ts += 1
-                args = {"kernel": kernel + ".kd", "correlation": ts} if kernel else {}
-                events.append({"ph": "X", "cat": "cuda_runtime", "name": name, "ts": ts, "dur": 0, "args": args})
+        base = (time.time_ns() // 10**9 - 1000) * 10**9
+        at = {"pid": os.getpid(), "tid": threading.get_native_id()}
+
+        def event(cat, name, began, ended, args):
+            times = {"ts": (began - base) / 1000, "dur": (ended - began) / 1000}
+            return {"ph": "X", "cat": cat, "name": name, **at, **times, "args": args}
+
+        events = [event("user_annotation", *mark, {}) for mark in torch.MARKS]
+        for correlation, (name, kernel, when) in enumerate(torch.RECORDED, 1):
+            when += int(os.environ.get("LAUNCH_SKEW_NS", "0"))
+            args = {"kernel": kernel + ".kd", "correlation": correlation} if kernel else {}
+            events.append(event("cuda_runtime", name, when, when, args))
         assert path.endswith(".json"), path  # the probe packs it itself
         with open(path, "w") as file:
-            json.dump({"traceEvents": events}, file)
+            json.dump({"baseTimeNanoseconds": base, "traceEvents": events}, file)
 """,
     "sglang/__init__.py": "",
     "sglang/srt/__init__.py": "",
@@ -92,6 +122,8 @@ class PrefillCudaGraphRunner:
     "sglang/srt/model_executor/runner_backend_utils/__init__.py": "",
     "sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/__init__.py": "",
     "sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py": """\
+import time
+
 import torch
 
 
@@ -104,8 +136,17 @@ class BreakableCUDAGraphCapture:
 
     def __exit__(self, *args):
         self.cuda_graph._segments.extend(self.graphs)
-        torch.RECORDED = self.graphs
+        torch.RECORDED = [call for graph in self.graphs for call in record(graph)]
         return False
+
+
+def record(graph):
+    calls = []
+    for name, kernel in [("hipStreamBeginCapture", None), *(("launch", k) for k in graph), ("hipStreamEndCapture", None)]:
+        when = time.time_ns()
+        time.sleep(0.001)  # the call is made halfway through this one
+        calls.append((name, kernel, when + 500_000))
+    return calls
 """,
     "sitecustomize.py": "import os, pathlib\nif os.environ.get('NEXT_RAN'):\n    pathlib.Path(os.environ['NEXT_RAN']).touch()\n",
 }
@@ -181,6 +222,67 @@ def test_the_profiler_starts_once_before_the_first_bucket_and_once_per_bucket(tm
     assert found.returncode == 0, found.stderr
     assert (tmp_path / "log").read_text().split() == ["start", "stop"] * 3
     assert [c["size"] for c in said["captures"]] == [32, 16]
+
+
+def account(tmp_path):
+    """What the probe wrote into stack_probe's account."""
+    (said,) = (tmp_path / "stacks").glob("status_*.json")
+    return json.loads(said.read_text())
+
+
+def python_frames(path):
+    events = json.loads(gzip.decompress(path.read_bytes()))["traceEvents"]
+    launch = next(e for e in events if e.get("cat") == "cuda_runtime" and e["args"])
+    return launch, [e for e in events if e.get("cat") == "python_function"]
+
+
+def test_each_capture_has_the_stacks_of_the_thread_that_recorded_it(tmp_path, serve):
+    # of the two profilers the first is the priming; neither is asked for stacks
+    program = IMPORT + (
+        "import sys, torch\ndef engine():\n    Runner().capture_one_shape(32)\nengine()\n"
+        "assert sys.getprofile() is None and torch.TRACED == [False, False]"
+    )
+    found, (said,) = serve(program, PS_CAPTURE_STACKS_DIR=str(tmp_path / "stacks"))
+    assert found.returncode == 0, found.stderr
+    assert not said["problems"]
+    stacks = account(tmp_path)
+    assert (stacks["pid"], stacks["prefill"]) == (said["pid"], True)
+    (one,) = stacks["graph_captures"]
+    assert (one["file"], one["by"]) == ("PrefillCudaGraphRunner_num_tokens_32_rank0.json.gz", "thread")
+    assert (one["launches"], one["launches_outside"], one["launches_crossing"]) == (3, 0, 0)
+    launch, frames = python_frames(serve.raw / one["file"])
+    holding = [e["name"] for e in frames if e["ts"] <= launch["ts"] <= e["ts"] + e["dur"]]
+    for function in ("engine", "capture_one_shape", "__exit__", "record"):
+        assert any(name.endswith(f"): {function}") for name in holding), (function, holding)
+    assert not any("ps_stacks.py" in e["name"] for e in frames)
+
+
+def test_a_thread_whose_profile_function_is_taken_keeps_it_and_torch_takes_the_stacks(tmp_path, serve):
+    program = (
+        "import sys\ndef theirs(*args): pass\nsys.setprofile(theirs)\n"
+        + IMPORT
+        + "Runner().capture_one_shape(32)\nimport torch\n"
+        "assert sys.getprofile() is theirs and torch.TRACED == [True, True]"
+    )
+    found, _ = serve(program, PS_CAPTURE_STACKS_DIR=str(tmp_path / "stacks"))
+    assert found.returncode == 0, found.stderr
+    (one,) = account(tmp_path)["graph_captures"]
+    assert one["by"] == "torch" and "already had a profile function" in one["why"]
+
+
+def test_a_trace_whose_launches_sit_in_no_frame_is_kept_without_stacks_and_said(tmp_path, serve):
+    found, (said,) = serve(
+        IMPORT + "Runner().capture_one_shape(32)",
+        PS_CAPTURE_STACKS_DIR=str(tmp_path / "stacks"),
+        LAUNCH_SKEW_NS=str(10**10),
+    )
+    assert found.returncode == 0, found.stderr
+    (one,) = account(tmp_path)["graph_captures"]
+    assert one["by"] == "none" and "3 sit in no recorded frame" in one["why"]
+    assert said["problems"] == [f"{one['file']} has no stacks: {one['why']}"]
+    assert [c["file"] for c in said["captures"]] == [one["file"]]
+    launch, frames = python_frames(serve.raw / one["file"])
+    assert launch["args"]["kernel"] == "gemm.kd" and not frames
 
 
 def test_a_server_that_imports_neither_module_writes_nothing(serve):

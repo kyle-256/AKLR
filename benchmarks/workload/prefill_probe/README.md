@@ -7,7 +7,9 @@ for. It wraps two classes as they are imported and changes no file of SGLang:
 
 - `PrefillCudaGraphRunner.capture_one_shape`: which bucket is being captured, for the target or the draft model.
 - `BreakableCUDAGraphCapture`: a profiler with stacks and shapes around the recording of the bucket's graphs, not
-  around the two warm-ups before it.
+  around the two warm-ups before it. The Python stacks are recorded on the capturing thread, as for the engine's own
+  captures (`../stack_probe/README.md`), unless `--capture-stacks torch` is asked for; torch's tracer also takes them
+  where the thread already has a profile function.
 
 Which buckets will be replayed is not known at start-up, so every bucket is traced, in the engine's order: the largest
 first (SGLang sorts them and captures them backwards). The profiler gets 120 seconds for the target model's buckets and

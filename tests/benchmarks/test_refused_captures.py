@@ -150,6 +150,19 @@ def test_a_kind_of_graph_with_nothing_left_fails(tmp_path):
     )
 
 
+def test_the_files_made_of_one_prefill_recording_count_as_one_refusal(tmp_path):
+    captures, facts = [], {}
+    for rank in range(2):
+        for size in range(1, 13):
+            for at in range(4):  # one recording of a bucket, four graphs
+                name = f"PrefillCudaGraphRunner_num_tokens_{size}_seg{at:03d}_rank{rank}.json.gz"
+                captures.append(capture(tmp_path, name, [f"qkv{size}x{at}"]))
+                facts[name] = {"by": "none", "why": "apart"} if (rank, size) == (0, 7) else {"by": "thread"}
+    records, problems = set_aside(captures, facts, {})
+    assert problems == []
+    assert len(records) == 8 and sum(one["refused"] for one in records) == 4
+
+
 @pytest.mark.parametrize(
     "refused, said",
     [

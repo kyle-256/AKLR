@@ -27,7 +27,13 @@ NOTHING_SAID = "the probe left no status: it was not loaded, or nothing imported
 # the files made here
 OURS = re.compile(r"PrefillCudaGraphRunner\d*_num_tokens_\d+(?:_chunks\d+)?_seg\d+_rank\d+\.json\.gz$")
 CALLS = ("cuda_runtime", "cuda_driver")
+SEGMENT = re.compile(r"_seg\d+(?=_rank)")
 SPANS = ("python_function", "cpu_op", "user_annotation")
+
+
+def recording_of(name: str) -> str:
+    """The name of the probe's trace that the file ``name`` was made from; ``name`` itself where none made it."""
+    return SEGMENT.sub("", name) if OURS.search(name) else name
 
 
 def read(path: Path) -> dict:

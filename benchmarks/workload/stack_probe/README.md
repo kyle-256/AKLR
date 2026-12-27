@@ -17,12 +17,16 @@ Every rank's process records its own captures. `manifest.json` says under `captu
 were taken, and by process how many and how far off its clocks may be. The profile fails when a rank has no graph
 capture, has one the probe says nothing of, or has fewer than another rank.
 
+The prefill probe records the stacks of its traces the same way (`../prefill_probe/README.md`). A file made of one of
+those recordings is accounted as the recording is, and none is missing for another rank having it.
+
 A capture that cannot be given its stacks is moved to `traces/capture_stacks_refused/`, out of what readers take, and
 with it every other rank's capture of the same graph, so that each graph left has a capture of every process.
 `capture_stacks.refused` lists what was moved, with graph, batch and reason; its field `refused` is false for a capture
 that only went along (`refused_captures.py`). The profile fails when a window replays the kernels of a moved capture,
 when no capture of a kind of graph is left, when a rank had more than 3 refused, or when more than a tenth of one kind's
-captures were refused.
+captures were refused; the files made of one prefill recording count once. Those files are made only of buckets the
+prefill window replayed, so a refused prefill recording of such a bucket fails the profile.
 
 What differs from torch's tracer:
 

@@ -228,11 +228,16 @@ def _but_python(directory: str, names: list[str]) -> list[str]:
 
 
 def stacks_account(out: Path, captures: list[Path], asked: str, ranks: range) -> dict:
-    """How the Python stacks of each graph capture were taken: ``thread`` by stack_probe, ``torch`` by torch's tracer as
-    the engine asks, ``none`` not at all. The windows' are always torch's. Each rank's process records its own, so the
-    account is by process, and with ``thread`` asked, ``missing`` says which rank has no capture, or one the probe says
-    nothing of, or fewer captures than another. The probe's status files are removed."""
-    raw, said, processes, problems = out / "capture_stacks", {}, [], []
+    """How the Python stacks of each graph capture were taken: ``thread`` by stack_probe's recorder, ``torch`` by torch's
+    tracer as the engine asks, ``none`` not at all. The windows' are always torch's. Each rank's process records its own,
+    so the account is by process, and with ``thread`` asked, ``missing`` says which rank has no capture, or one the probes
+    say nothing of, or fewer captures than another. A file made of a prefill graph's recording is as its recording is;
+    which of those files a rank has depends on its own window, so none is missing for another rank having it. The probes'
+    status files are removed."""
+    raw, problems = out / "capture_stacks", []
+    # name -> facts, apart for the engine's captures (False) and the prefill probe's recordings (True)
+    said = {False: {}, True: {}}
+    by_process = {}  # pid -> {(whether of the prefill probe, name): facts}
     for file in sorted(raw.glob("status_*.json")):
         try:
             process = json.loads(file.read_text())
@@ -240,40 +245,51 @@ def stacks_account(out: Path, captures: list[Path], asked: str, ranks: range) ->
             problems.append(f"{file.name} cannot be read: {type(error).__name__}")
             continue
         problems += process["problems"]
-        mine = {
-            one["file"]: {k: v for k, v in one.items() if k != "file"} for one in process["graph_captures"]
-        }
-        if not mine:
-            continue
-        said |= mine
-        errors = [one["clock_error_ns"] for one in mine.values() if "clock_error_ns" in one]
-        processes.append(
-            {
-                "pid": process["pid"],
-                "ranks": sorted({int(found[1]) for name in mine if (found := CAPTURE_RANK.search(name))}),
-                "captures": len(mine),
-                "by": dict(Counter(one["by"] for one in mine.values())),
-                "clock_error_ns": max(errors, default=None),
-            }
-        )
+        prefill = bool(process.get("prefill"))
+        for one in process["graph_captures"]:
+            facts = {k: v for k, v in one.items() if k != "file"}
+            said[prefill][one["file"]] = facts
+            by_process.setdefault(process["pid"], {})[prefill, one["file"]] = facts
     shutil.rmtree(raw, ignore_errors=True)
+    processes = [
+        {
+            "pid": pid,
+            "ranks": sorted({int(found[1]) for _, name in mine if (found := CAPTURE_RANK.search(name))}),
+            "captures": len(mine),
+            "by": dict(Counter(one["by"] for one in mine.values())),
+            "clock_error_ns": max(
+                (one["clock_error_ns"] for one in mine.values() if "clock_error_ns" in one), default=None
+            ),
+        }
+        for pid, mine in by_process.items()
+    ]
+    facts_of = {
+        file.name: said[bool(prefill_graphs.OURS.search(file.name))].get(
+            prefill_graphs.recording_of(file.name)
+        )
+        for file in captures
+    }
     missing = []
     if asked == "thread":
         of_rank = {rank: {} for rank in ranks}  # rank -> {the name without it: the file}
         for file in captures:
             if (found := CAPTURE_RANK.search(file.name)) and int(found[1]) in of_rank:
                 of_rank[int(found[1])][CAPTURE_RANK.sub("", file.name)] = file.name
-        every = set().union(*of_rank.values())
+        engines = {
+            rank: {name for name, file in files.items() if not prefill_graphs.OURS.search(file)}
+            for rank, files in of_rank.items()
+        }
+        every = set().union(*engines.values())
         for rank, files in of_rank.items():
-            if not files:
+            if not engines[rank]:
                 missing.append(f"rank {rank} wrote no graph capture")
                 continue
-            if silent := sorted(name for name in files.values() if name not in said):
+            if silent := sorted(name for name in files.values() if facts_of[name] is None):
                 missing.append(
                     f"rank {rank}: the stack probe reported nothing of {len(silent)} of its {len(files)} graph "
                     f"captures, the first {silent[0]}"
                 )
-            if lacking := sorted(every - set(files)):
+            if lacking := sorted(every - engines[rank]):
                 missing.append(
                     f"rank {rank} lacks {len(lacking)} captures another rank wrote, the first {lacking[0]}"
                 )
@@ -281,7 +297,7 @@ def stacks_account(out: Path, captures: list[Path], asked: str, ranks: range) ->
         "asked": asked,
         "windows": "torch",
         "processes": sorted(processes, key=lambda one: (one["ranks"], one["pid"])),
-        "graph_captures": {file.name: said.get(file.name, {"by": "torch"}) for file in captures},
+        "graph_captures": {name: facts or {"by": "torch"} for name, facts in facts_of.items()},
         "missing": missing,
         "problems": problems,
     }
@@ -383,7 +399,6 @@ def run(
     stacks, unusable = {}, []
     if not timing_only:
         made = sorted((traces / "graph_capture_profile").glob("*.json.gz"))
-        made = [file for file in made if not prefill_graphs.OURS.search(file.name)]
         stacks = stacks_account(out, made, capture_stacks, ranks)
         # before anything lists the captures: one that was refused its stacks is moved out of their folder
         replays = {(phase, rank): _trace_file(traces, phase, rank) for phase in WINDOWS for rank in ranks}
