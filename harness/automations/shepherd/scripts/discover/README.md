@@ -369,6 +369,9 @@ commit of the run. The command is read from that branch too, so it works once th
   a machine on which `nobody` holds as many kernel keys as it may still starts its agents. A sandbox starts with a
   keyring that is new and empty; where the machine refuses the calls on keyrings, it starts only if the starter's
   cannot be read either.
+- A sandbox is given no card and reads nothing of `/sys`. A ROCm build of torch in it answers that there is no card,
+  so a test that skips without one skips: `ROCPROFILER_REGISTER_ENABLED=0` is set, for otherwise the question reads the
+  cards' topology there and aborts the process.
 - A sandbox that is ended from outside, by its time limit or by the job's death, leaves processes without a parent. A
   reaper above each sandbox (`reaper.py`) collects them, so that a runner whose first process collects nothing does not
   fill up with them and their kernel keys. Where the job itself is killed, the reaper and the watcher (`watch.py`) are

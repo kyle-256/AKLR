@@ -5,6 +5,7 @@ import ctypes
 import glob
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -240,6 +241,18 @@ def test_nothing_of_the_job_environment_is_in_it(agent, monkeypatch):
         monkeypatch.setenv(name, "job-secret-value")
     code, out = agent("env")
     assert code == 0 and "job-secret-value" not in out and f"HOME={agent.directory}/home" in out
+
+
+def test_a_rocm_torch_asked_for_a_card_says_there_is_none_and_lives(agent, tmp_path):
+    torch = pytest.importorskip("torch")
+    if torch.version.hip is None:
+        pytest.skip(f"torch {torch.__version__} is not a ROCm build: it reads no card's topology")
+    # what a unit test that skips without a card does first, in an agent's sandbox and in a job's program
+    asks = "import torch; print('card', torch.cuda.is_available())"
+    code, out = agent(shlex.join([sys.executable, "-c", asks]), seconds=300)
+    assert (code, out.split()[-2:]) == (0, ["card", "False"]), out
+    done = sandbox.apart(lambda made: [sys.executable, "-c", asks], [], tmp_path / "out", 300)
+    assert (done.returncode, done.stdout.split()) == (0, ["card", "False"]), done.stderr
 
 
 def test_the_only_way_out_is_the_model(agent, upstream):

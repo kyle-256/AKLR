@@ -69,6 +69,9 @@ LANDLOCK = HERE.parent / "kernel" / "landlock.py"
 GRACE = 30
 # more than any program of the job's hands back: a sample's pack is some hundreds of files and some 100 MB
 MADE_FILES, MADE_BYTES = 100_000, 4 << 30
+# No card is asked for in a sandbox, and /sys is not given: a ROCm build of torch there has to answer that there is none.
+# With the profiler's registration on, its first question reads the cards' topology in /sys and aborts the process.
+NO_CARD = {"HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": "", "ROCPROFILER_REGISTER_ENABLED": "0"}
 
 
 class Stage:
@@ -163,8 +166,7 @@ def environment(stage, directory, extra=()):
         "TMPDIR": str(home / "tmp"),
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "HIP_VISIBLE_DEVICES": "",
-        "CUDA_VISIBLE_DEVICES": "",
+        **NO_CARD,
         "OMP_NUM_THREADS": "2",
         **dict(extra),
     }
@@ -296,8 +298,7 @@ def job_environment(place, extra=()):
         "TMPDIR": str(home / "tmp"),
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "HIP_VISIBLE_DEVICES": "",
-        "CUDA_VISIBLE_DEVICES": "",
+        **NO_CARD,
         "GIT_NO_LAZY_FETCH": "1",
         **{name: os.environ[name] for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS") if name in os.environ},
         **dict(extra),
