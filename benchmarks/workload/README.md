@@ -114,14 +114,34 @@ Weights are never downloaded. `weights.status` is `present`, `missing`, `restric
 visible here) or `not_named`. `deferred` and `not_named` do not block the check, they only warn: run the `weights`
 command on the machine before the server starts, and stop on any exit but 0.
 
-A repository, draft models included, is `restricted` when `accepted_licenses`, a list of repository names, does not
-name it and either its model card gates access or no license is verified. A license is verified only when `README.md`
-opens with closed front matter whose top-level `license_name` or `license` holds an identifier: a letter or digit
-first, then letters, digits, `.`, `_`, `+`, `-`, with at least one letter, and none of `other`, `unknown`, `none`,
-`null`, `na`, `n-a`, `tbd`, `todo`, `pending`, `undefined`, `unspecified`, `unlicensed`, `true`, `false`, `yes`,
-`no`, in any case. The value may be one scalar, an inline list or a block list, quoted or with a trailing comment; one
-identifier in a list is enough. Any other form, such as block text, a mapping, an anchor, a value over several lines,
-or two different entries of one key, is not verified.
+A repository, draft models included, is `restricted` unless its snapshot's terms need no acceptance or the request
+accepts them (`preflight_license.py` decides).
+
+They need none when the model card does not gate access, every value of its `license` and `license_name` is one of
+`apache-2.0`, `bsd-2-clause`, `bsd-3-clause` and `mit` (in any case), and every `LICENSE` file of the snapshot is the
+standard text of one of those, apart from its title, list markers, line breaks and quote marks, and its copyright
+notices. A notice is a year and who holds it, with nothing said after that, above the text or in the place the Apache
+appendix leaves for one. Every file or folder whose name holds `license`, `agreement`, `eula`, `terms`, `polic`,
+`copying` or `acceptable use` states terms, whatever its suffix (a file of weights past 1 MiB does not); any of them
+but a standard `LICENSE` file needs an acceptance. A snapshot with no file of terms is taken on the card's word, and
+the result says that no license text was checked. What is not recognized needs an acceptance.
+
+An acceptance is of one snapshot and its terms:
+
+```json
+"accepted_licenses": [{"repo": "<org>/<model>", "revision": "<40-digit commit>", "license_sha256": "<digest or null>"}]
+```
+
+`license_sha256` is the SHA-256 of the snapshot's one file of terms; with several, that of a line `name SHA-256` for
+each, by name; `null` with none. For a directory named in place of a repository, `revision` is a digest of the names,
+sizes and times of its files, so that weights replaced in it are not the accepted ones. The check prints the record to
+put there for every repository it does not take, so that it is copied only after the terms are read. A record stops
+accepting when the snapshot or its files of terms change, and the check says which did; a repository has one record. A
+name alone, as a string, accepts nothing.
+
+The model card is read from `README.md`, which has to open with closed front matter; `license` and `license_name` may
+be one scalar, an inline list or a block list, quoted or with a trailing comment. Any other form, such as block text, a
+mapping, an anchor, a value over several lines, or two different entries of one key, is not read.
 
 `present` means that the files, their sizes and the safetensors headers agree; no tensor data is read or
 hashed.
