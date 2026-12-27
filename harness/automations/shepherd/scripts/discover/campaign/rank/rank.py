@@ -9,7 +9,8 @@ hand out, the third is a comparison to make first, and the others are never hand
     reuse   wiring alone serves it: a measured, passing point exists for these sizes, and ``--compared`` shows that the
             kernel's error is not above the native kernel's
     kernel  the interface fits, a kernel or a measurement is missing; the new kernel has to show the same
-    check   as reuse, and nobody compared the two kernels yet
+    check   as reuse, and nobody compared the two kernels yet; also every question whose two sides differ in a floor or an
+            epsilon, or where one side's were not read, until the errors of both are known on inputs that reach them
     hold    disputed, not confirmed by the independent review, or less exact than native: listed with why
     low     the most it could gain is under LOW of the step
 
@@ -41,6 +42,8 @@ PACKAGES = ("aklr", "aiter", "sglang", "vllm")
 LOW = 0.001
 COMMENT_LIMIT = 60000  # GitHub takes 65536 characters in one comment
 LISTED = ("declined", "route_missing", "points_missing")
+# the checker's record of the two sides' small constants that asks for no comparison
+NOTHING_OPEN = ("same", "none")
 LISTS = ("reuse", "kernel", "check", "hold", "low")
 KINDS = {"reuse": "interface reuse", "kernel": "kernel needed", "check": "compare first"}
 # What the tables call a question to hand out that is not ready, by what is left to do.
@@ -58,7 +61,7 @@ COUNTS = ("max_ulp", "mismatches")
 TITLES = {
     "reuse": "Interface reuse: wiring alone reaches a kernel that is measured",
     "kernel": "Kernel needed: the contract takes the call, a kernel or its measurement is missing",
-    "check": "Compare first: a measured kernel exists, whether it is as exact as the native one is not known",
+    "check": "Compare first: whether AKLR's arithmetic may take the native one's place is not known",
     "hold": "On hold, not handed out",
     "low": "Low gain, not handed out",
 }
@@ -84,6 +87,7 @@ HOLDS = {
     "replaces_aiter": "it would replace an AITER function, or a function that only wraps one AITER call",
     "other_version": "the sampled AITER keeps this function closed and stack.json's opens it: a sample on that one decides",
     "numeric_difference": "it differs from native at extreme values, such as a precision floor: a person has to accept that",
+    "constants": "the floors or epsilons of the two sides differ, or were not read",
     "less_exact": "the kernel that exists is less exact than the native one",
     "rule_unread": "whether it keeps the plugin rule could not be decided",
     "does_not_bind": "the arguments do not bind as they are written",
@@ -266,6 +270,33 @@ def is_error_of(side, names):
     )
 
 
+def constants_of(one):
+    """The values of the small constants that one side of an entry has and the other has not."""
+    said = one.get("constants") or {}
+    return sorted({*(said.get("native_only") or []), *(said.get("contract_only") or [])})
+
+
+def constants_open(question, facts, compared):
+    """Why the small constants of the two sides are not settled, or None. They are settled by the errors of both kernels
+    where the comparison says that its inputs reach every value that only one side has."""
+    out = []
+    for one in question["originals"]:
+        status = (one.get("constants") or {}).get("status")
+        if status in NOTHING_OPEN:
+            continue
+        values = constants_of(one)
+        if compared_with_native(one, facts, compared)[0]:
+            if set(values) <= set(compared[one["id"]].get("reaches") or []):
+                continue
+        if status == "differ":
+            out.append(
+                f"the two sides differ in {', '.join(values)}: no comparison on inputs that reach them"
+            )
+        else:
+            out.append("the floors and epsilons of the two sides were not compared")
+    return "; ".join(dict.fromkeys(out)) or None
+
+
 def condition_of(question, facts):
     """What the errors of a kernel have to show before it may take the native one's place, by contract."""
     asked = []
@@ -281,9 +312,11 @@ def condition_of(question, facts):
             else ""
         )
         asked.append(f"{contract}: {which}{bounds}")
+    reach = sorted({value for one in question["originals"] for value in constants_of(one)})
+    also = f", with inputs that reach {', '.join(reach)}" if reach else ""
     return (
         "On the same inputs and against one reference, the kernel's measured error is not above the native kernel's, "
-        f"for each of these ({'; '.join(asked)})"
+        f"for each of these ({'; '.join(asked)}){also}"
     )
 
 
@@ -353,7 +386,12 @@ def list_of(question, holds, gain, facts, compared):
     known = [compared_with_native(one, facts, compared) for one in exist]
     if worse := [why for is_known, why in known if is_known and why]:
         holds["less_exact"] = "; ".join(worse)
-    open_ = "; ".join(dict.fromkeys(why for is_known, why in known if not is_known)) or None
+    said = [why for is_known, why in known if not is_known]
+    # the checker holds a question for its constants: no person's word lifts that, a comparison that reaches them does
+    if "constants" in holds:
+        del holds["constants"]
+        said.append(constants_open(question, facts, compared))
+    open_ = "; ".join(dict.fromkeys(filter(None, said))) or None
     work = "check" if open_ else "reuse" if is_whole else "kernel"
     return "hold" if holds else "low" if gain < LOW else work, open_
 
@@ -513,6 +551,12 @@ def how_to_verify(question, which):
     """The verification of a question: by what is left to do where the check said it, else by its list."""
     needs, rows, _ = left_of(question)
     work = [LEFT[need][2] for need in needs if need in LEFT]
+    ready = [question, *question["originals"]]
+    if which == "check" and work and not any(one.get("after_wiring") == "ready" for one in ready):
+        return (
+            "No kernel at this point can be compared yet: first settle the floors and epsilons (a contract that works "
+            "with the native ones), then measure a new kernel against the native one as the accuracy condition says"
+        )
     if which != "kernel" or not work:
         return VERIFY[which]
     bar = sorted({row["threshold"] for row in rows if row.get("threshold")})
@@ -664,6 +708,13 @@ def details(question, which, times):
             out.append(f"- **Number formats**: {'the same' if held.get('same') else 'different'}. {sides}")
         if one.get("numeric_difference"):
             out.append(f"- **Numeric difference**: {plain(one['numeric_difference'])}")
+        held = one.get("constants") or {}
+        if held.get("status") == "differ":
+            sides = [f"only native has {value}" for value in held.get("native_only") or []]
+            sides += [f"only the contract has {value}" for value in held.get("contract_only") or []]
+            out.append(f"- **Constants differ**: {plain('; '.join(sides))}")
+        elif held.get("status") == "unchecked":
+            out.append(f"- **Constants not compared**: {plain(held.get('why'))}")
         if one.get("plugin_rule"):
             out.append(
                 f"- **Plugin rule**: {plain(one['plugin_rule'])}. {plain(one.get('plugin_rule_basis'))}"

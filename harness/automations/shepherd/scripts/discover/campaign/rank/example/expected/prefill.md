@@ -41,7 +41,7 @@ aiter/ops/gemm.py:88 gemm
 
 </details>
 
-### Compare first: a measured kernel exists, whether it is as exact as the native one is not known (1)
+### Compare first: whether AKLR's arithmetic may take the native one's place is not known (1)
 
 #### P1 · Q2 · ExampleMoE.select_experts
 - **Upper bound of the gain**: at most 2.73% of the step, at most 0.27% of the whole request. It takes 3.00% of the step (2700 us a step, 45.0 us a launch); step 90.00 ms (baseline), launch floor 4.0 us. A bound, not a forecast

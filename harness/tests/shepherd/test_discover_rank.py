@@ -908,3 +908,57 @@ def test_a_directory_that_is_no_tree_stops_it(tmp_path, capsys):
     assert "is no AKLR tree" in capsys.readouterr().err
     with pytest.raises(SystemExit, match="cannot be read"):
         rank.facts_of(tmp_path)
+
+
+APART = {"status": "differ", "native_only": ["1e-30"], "contract_only": ["1e-10"]}
+
+
+def held_for_constants(constants=APART, ready="ready"):
+    dispatch = {"to": "hold", "holds": ["constants"], "said": []}
+    return question("Q1", ["h2"], ready=ready, one={"constants": constants}, dispatch=dispatch)
+
+
+def test_constants_that_differ_send_a_question_to_be_compared_first(world):
+    got = world(held_for_constants(), compared={})[0]
+    assert ids(got, "check") == ["Q1"] and not ids(got, "reuse") and not ids(got, "hold")
+
+
+@pytest.mark.parametrize(
+    "reaches, listed", [(None, "check"), (["1e-10"], "check"), (["1e-10", "1e-30"], "reuse")]
+)
+def test_only_a_comparison_that_reaches_the_values_settles_them(world, reaches, listed):
+    said = comparison() | ({"reaches": reaches} if reaches else {})
+    got = world(held_for_constants(), compared={"g1:Q1": said})[0]
+    assert ids(got, listed) == ["Q1"]
+
+
+def test_constants_that_were_not_read_are_settled_by_a_comparison_alone(world):
+    one = held_for_constants({"status": "unchecked", "why": "no reference"})
+    assert ids(world(one, compared={})[0], "check") == ["Q1"]
+    assert ids(world(one, compared={"g1:Q1": comparison()})[0], "reuse") == ["Q1"]
+
+
+def test_a_missing_kernel_is_not_handed_out_while_the_constants_differ(world):
+    got = world(held_for_constants(ready="needs_points"), compared={})[0]
+    assert ids(got, "check") == ["Q1"] and not ids(got, "kernel")
+
+
+def test_a_worse_kernel_is_held_whatever_it_reaches(world):
+    said = comparison(native=0.01, aklr=0.02, reaches=["1e-10", "1e-30"])
+    got = world(held_for_constants(), compared={"g1:Q1": said})[0]
+    assert ids(got, "hold") == ["Q1"]
+
+
+def test_a_missing_kernel_is_not_handed_out_while_the_constants_are_not_read(world):
+    one = held_for_constants({"status": "unchecked", "why": "no reference"}, ready="needs_points")
+    got = world(one, compared={})[0]
+    assert ids(got, "check") == ["Q1"] and not ids(got, "kernel")
+
+
+def test_the_report_does_not_ask_to_compare_a_kernel_that_is_not_there(world):
+    one = held_for_constants(ready="needs_points")
+    one["originals"][0]["needs"] = ["kernel"]
+    text = world(one, compared={})[1]
+    assert "No kernel at this point can be compared yet" in text and "Constants differ" in text
+    one["originals"].append(one["originals"][0] | {"id": "g2:A", "after_wiring": "ready", "needs": []})
+    assert "No kernel at this point can be compared yet" not in world(one, compared={})[1]

@@ -33,7 +33,7 @@ diff $OUT/decode/report.md example/expected/decode.md && diff $OUT/overview.md e
 |---|---|---|
 | `reuse` | a measured, passing point exists for these sizes, and `--compared` shows its error is not above the native kernel's | yes |
 | `kernel` | the contract takes the call, a kernel or its measurement is missing | yes, with the accuracy condition |
-| `check` | as `reuse`, and nobody compared the two kernels yet | the comparison, not the wiring |
+| `check` | as `reuse`, and nobody compared the two kernels yet; or the two sides' floors and epsilons differ or were not read | the comparison, not the wiring |
 | `hold` | it is disputed, the review did not confirm it, or the kernel is less exact than the native one; the report says why | no |
 | `low` | the most it could gain is under 0.1% of the step | no |
 
@@ -68,6 +68,8 @@ diff $OUT/decode/report.md example/expected/decode.md && diff $OUT/overview.md e
 - The metrics are `max_abs` and one of `mean_abs`, `rmse` and `relative_l2`: a kernel can be better in one and worse in
   the other. `max_ulp` and `mismatches` may be added. The kernel must be no worse in every metric given.
 - `inputs`, `reference` and `source`: which inputs both kernels ran on, what both were compared with, where the numbers are.
+- `reaches`: needed where the checker found that the two sides differ in a floor or an epsilon. The values that the inputs
+  reach, written as the report writes them (`"1e-10"`, `"finfo.tiny"`): all that only one side has.
 
 A question of several parts is handed out as one, so every part whose kernel exists is compared first, also where another
 part still needs its kernel.
