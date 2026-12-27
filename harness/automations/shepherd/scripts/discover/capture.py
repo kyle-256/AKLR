@@ -109,9 +109,6 @@ FILES = (
     "decrypted_draft_config_file",
 )  # fields that name a file which changes what the others mean
 GEMMA4_DRAFTS = {"Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM"}
-# vLLM states only what differs from its defaults: this much a command may say without the log bearing it out.
-UNSAID = {"sglang": {}, "vllm": {"tensor_parallel_size": ["1"]}}
-# what of the installation the dependency check states versions of (preflight.json, expected.packages)
 CHECKED = ("amd-aiter", "flydsl", "triton", "torch")
 # the parser vLLM holds a server's arguments against to state the non-default ones (entrypoints/common/startup.py)
 DEFAULTS = """
@@ -119,6 +116,11 @@ import json
 from vllm.entrypoints.common.cli_args import make_arg_parser
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 print(json.dumps(vars(make_arg_parser(FlexibleArgumentParser()).parse_args([])), default=repr))
+"""
+# where the installed vLLM's sources are, found without importing it
+PACKAGE = """
+import importlib.util, pathlib
+print(pathlib.Path(importlib.util.find_spec("vllm").origin).parents[1])
 """
 # SGLang's own parser, built as SGLang builds it (srt/server_args.py): for each option, the field of the statement it
 # sets and what it says with no word after it
@@ -731,6 +733,29 @@ def engine_options(framework, env, cwd):
         raise ValueError(f"the options of SGLang's parser cannot be read: {error}") from error
 
 
+def source_proofs(names, written, env, cwd):
+    """``({option: proof}, {option: why not})`` of the options in ``names``, which a command gives (``written``: its words
+    after each) with the value vLLM's parser holds anyway, so that no server states them: whether the sources of the
+    installed vLLM, read as syntax trees, show that value too. The reading is the one admission makes of the sources a
+    sample keeps (discover.engine_defaults); the parser's evaluation and the sources' text are two accounts of a default,
+    and one that both do not give stops the run before anything serves."""
+    try:
+        from discover import engine_defaults as of_sources
+    except ImportError:
+        return {}, dict.fromkeys(names, "discover.engine_defaults, which reads them, is not in this checkout")
+    try:
+        found = said_by([sys.executable, "-B", "-c", PACKAGE], env, cwd).splitlines()[-1]
+    except (ValueError, IndexError, subprocess.SubprocessError) as error:
+        return {}, dict.fromkeys(names, f"the installed vLLM cannot be found: {str(error)[-200:]}")
+    sources, proofs, refused = of_sources.Sources(found), {}, {}
+    for name in names:
+        try:
+            proofs[name] = of_sources.unprinted(sources, name, written[name])
+        except of_sources.Unread as why:
+            refused[name] = str(why)
+    return proofs, refused
+
+
 def fields_of(command, options):
     """``({field: (words given, what the option says alone)}, the options that cannot be placed)`` of a command, read
     as argparse reads it: an option as written, or a beginning of one that no other field's option shares; of a field
@@ -869,10 +894,10 @@ def bears_out(name, said, words, flag):
     return same_value(value, words, flag)
 
 
-def against_command(framework, command, said, options=None, architectures=None):
+def against_command(framework, command, said, options=None, architectures=None, unsaid=()):
     """``(missing, other, unproven)``: what the command holds that the statement does not name, names with another
     value, or need not name. ``options``: those of SGLang's parser. ``architectures``: those of a draft the command
-    gives."""
+    gives. ``unsaid``: the options the command gives with the default of vLLM's parser, which its server leaves out."""
     missing, other, unproven = [], [], []
     for names in NAMED[framework]:
         if all(said.get(name) in (None, "None", "''") for name in names):
@@ -887,7 +912,7 @@ def against_command(framework, command, said, options=None, architectures=None):
         if framework == "vllm" and name not in said and name.startswith("no_") and not words:
             name, flag = name[3:], False  # --no-x states x as False
         if name not in said:
-            if option in UNSAID[framework] and UNSAID[framework][option] == words:
+            if framework == "vllm" and option in unsaid:
                 unproven.append(option)
             else:
                 missing.append(name)
@@ -928,7 +953,7 @@ def measured_logs(baseline, concurrency):
     return [kept / run / "server.log" for run in runs]
 
 
-def reported_arguments(framework, command, profile, baseline, concurrency, options=None, env=None):
+def reported_arguments(framework, command, profile, baseline, concurrency, options=None, env=None, unsaid=()):
     """What the servers say of themselves, against the command they were started with and against each other; with no
     ``baseline`` yet, the profiled server against the command alone. The ``verdict`` is "same", "differing" or
     "unverifiable", and only the first passes."""
@@ -953,7 +978,7 @@ def reported_arguments(framework, command, profile, baseline, concurrency, optio
                 draft.update(file=str(file), of=of, sha256=digest, architectures=architectures)
             except (OSError, ValueError, SyntaxError) as error:
                 unverifiable.append(f"{where}: {error}")
-        missing, other, not_said = against_command(framework, command, said, options, architectures)
+        missing, other, not_said = against_command(framework, command, said, options, architectures, unsaid)
         if missing:
             unverifiable.append(f"{where} does not name {', '.join(missing)}")
         differing.extend(f"{where} says {value}" for value in other)
@@ -1178,9 +1203,15 @@ def sample(run, plan, args, work):
     command = said["recipe"]["launch"]["command"]
     defaults, written = engine_defaults(framework, env, work), options_of(command)
     repeated = repeats_default(command, defaults)
-    if unsaid := [name for name in repeated if UNSAID[framework].get(name) != written[name]]:
-        why = f"the command gives the engine's own default for {', '.join(unsaid)}, which its server does not state"
-        raise Stopped("setup", f"{why}: admission could not hold it to the command")
+    proofs, refused = source_proofs(repeated, written, env, work) if repeated else ({}, {})
+    if refused:
+        why = f"the command gives the engine's own default for {', '.join(refused)}, which its server does not state"
+        why += (
+            ", and the image's vLLM sources do not show it, so admission could not hold it to the command: "
+        )
+        raise Stopped("setup", why + "; ".join(f"{name}: {one}" for name, one in refused.items()))
+    if proofs:
+        run.said["defaults_not_stated"] = [proofs[name] for name in repeated]
     options = engine_options(framework, env, work)
     if options is not None and (unplaced := fields_of(command, options)[1]):
         why = f"what the server states could not be held to these options: {', '.join(unplaced)}"
@@ -1277,7 +1308,7 @@ def sample(run, plan, args, work):
     # held at once: what fails here would fail again after both measurements
     command = profiled["versions"]["A"]["launch"]["command"]
     asked = (framework, command, work / "profile")
-    alone = reported_arguments(*asked, None, plan["concurrency"], options, served_env)
+    alone = reported_arguments(*asked, None, plan["concurrency"], options, served_env, repeated)
     if alone["verdict"] != "same":
         write_json(run.logs / "launch.json", {"reported_arguments": alone, "same_but_probes": False})
         run.keep_logs(work, "profile")
@@ -1322,7 +1353,7 @@ def sample(run, plan, args, work):
 
     run.step("launch")
     launch, differing = launches(profiled, measured)
-    said = reported_arguments(*asked, work / "baseline", plan["concurrency"], options, served_env)
+    said = reported_arguments(*asked, work / "baseline", plan["concurrency"], options, served_env, repeated)
     launch["reported_arguments"] = said
     differing += said["differing"]
     launch["same_but_probes"] = not differing and said["verdict"] == "same"

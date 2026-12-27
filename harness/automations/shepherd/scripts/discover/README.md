@@ -246,14 +246,14 @@ results alone are kept. The program stops, naming the step in
   one. Between the profiled server and a measured one only the probes and what a server takes anew at each start may
   differ. The verdict is `same`, `differing` or `unverifiable`, and only `same` passes. A vLLM server states only what
   differs from its parser's defaults. Those are read from the image before anything serves (the run stops there where
-  they cannot be), and an option that repeats one is recorded as unproven: the log cannot bear it out.
+  they cannot be). An option that repeats one is recorded as unproven, the log cannot bear it out, and passes only where
+  the installed vLLM's sources, read as `engine_defaults.py` reads a sample's for admission, show the same default; where
+  the parser and the sources do not give it alike the run stops before anything serves, naming the option.
 
 What the program does not show:
 
 - The measured servers are not asked what they loaded. That they loaded what the profiled one did rests on one version
   file, one work directory, the same launch and the same statements of their arguments.
-- On several cards the number of model processes that left a record is recorded and not held against the number of
-  cards (the dependency check's server check does that where it runs).
 
 A vLLM recipe without `--enforce-eager` is profiled only with `--grant`, the workload owner's file of permitted
 overrides. Where `AKLR_EXECUTION_FILE` is not set it is written from the registry, which needs `skopeo` on the machine.

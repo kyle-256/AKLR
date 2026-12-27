@@ -910,8 +910,13 @@ SAID = {"model": "/m", "port": 5, "max_num_seqs": 64, "served_model_name": ["org
 SAID |= {"enable_prefix_caching": False, "trust_remote_code": True}
 
 
-def compared(tmp_path, profile, *runs, command=VLLM, framework="vllm", options=None):
-    """``reported_arguments`` of a sample whose logs hold these lines; a run given as None has no log."""
+# what vLLM's parser holds with nothing given, for the options the commands here repeat
+PARSER_DEFAULTS = {"tensor_parallel_size": 1, "data_parallel_size": 1, "moe_backend": "auto"}
+
+
+def compared(tmp_path, profile, *runs, command=VLLM, framework="vllm", options=None, defaults=None):
+    """``reported_arguments`` of a sample whose logs hold these lines; a run given as None has no log. ``defaults``:
+    those of vLLM's parser, which say which options of the command no server states."""
     marker = capture.REPORTED[framework][0]
 
     def log(path, said):
@@ -931,7 +936,10 @@ def compared(tmp_path, profile, *runs, command=VLLM, framework="vllm", options=N
     if framework == "sglang" and options is None:
         options = options_of_the_parser(command)
     kept = (tmp_path / "profile", tmp_path / "baseline")
-    return capture.reported_arguments(framework, command, *kept, 48, options=options)
+    repeated = []
+    if framework == "vllm":
+        repeated = capture.repeats_default(command, PARSER_DEFAULTS if defaults is None else defaults)
+    return capture.reported_arguments(framework, command, *kept, 48, options=options, unsaid=repeated)
 
 
 def test_what_vllm_states_bears_the_command_out(tmp_path):
@@ -1463,12 +1471,69 @@ def test_the_defaults_of_vllms_parser_are_read(tmp_path):
     }
     said = compared(tmp_path / "sample", unstated, unstated, unstated, command=command)
     assert said["verdict"] == "unverifiable" and "max_num_seqs" in said["unverifiable"][0]
+    # the parser's defaults say why they are not stated: unproven, which the gate before serving has to allow first
+    known = defaults | {"tensor_parallel_size": 1}  # the command gives that one too
+    said = compared(tmp_path / "known", unstated, unstated, unstated, command=command, defaults=known)
+    assert said["verdict"] == "same" and {"max_num_seqs", "enable_prefix_caching"} <= set(said["unproven"])
 
 
 def test_an_option_that_spells_out_the_engines_default_stops_before_anything_serves(sampling, monkeypatch):
     monkeypatch.setattr(capture, "engine_defaults", lambda *args: {"trust_remote_code": True})
     stops(sampling, "setup", "engine's own default for trust_remote_code")
     assert sampling.ran == []
+
+
+def vllm_sources(folder, flag, default):
+    """The two files of a vLLM's sources that register its arguments, with one argument of this default, as text."""
+    registering = "class EngineArgs:\n    @staticmethod\n    def add_cli_args(parser):\n"
+    registering += f'        parser.add_argument("{flag}", default={default})\n        return parser\n'
+    write(folder / "vllm/engine/arg_utils.py", registering)
+    write(folder / "vllm/entrypoints/common/cli_args.py", "def make_arg_parser(parser):\n    return parser\n")
+    write(folder / "vllm/__init__.py", "")
+    return folder
+
+
+@pytest.mark.parametrize(
+    "word, written, passes",
+    [("auto", '"auto"', True), ("triton", '"auto"', False), ("auto", "pick_one()", False)],
+)
+def test_the_gate_before_serving_and_admission_conclude_alike(tmp_path, word, written, passes):
+    of_sources = pytest.importorskip("discover.engine_defaults")
+    from discover import admission
+
+    image = vllm_sources(tmp_path / "image", "--moe-backend", written)
+    env = dict(os.environ) | {"PYTHONPATH": str(image)}
+    proofs, refused = capture.source_proofs(["moe_backend"], {"moe_backend": [word]}, env, tmp_path)
+    assert (sorted(proofs), sorted(refused)) == ((["moe_backend"], []) if passes else ([], ["moe_backend"]))
+    command = ["vllm", "serve", "/m", "--moe-backend", word]
+    kept = of_sources.Sources(image)
+    differs, untold, unproven = admission.command_shown("vllm", command, {"model": "'/m'"}, sources=kept)
+    assert (not differs and not untold) is passes, (differs, untold)
+    assert [one.split("=")[0] for one in unproven] == sorted(proofs)
+
+
+@pytest.mark.parametrize("in_sources, passes", [("True", True), ("False", False)])
+@needs_187
+def test_a_default_the_parser_and_the_sources_do_not_give_alike_stops_at_setup(
+    sampling, monkeypatch, in_sources, passes
+):
+    pytest.importorskip("discover.engine_defaults")
+    # the parser's account: the recipe's --trust-remote-code repeats a default; the image's sources give ``in_sources``
+    monkeypatch.setattr(capture, "engine_defaults", lambda *args: {"trust_remote_code": True})
+    vllm_sources(sampling.site, "--trust-remote-code", in_sources)
+    if passes:
+        assert sampling.run() == 0, sampling.said()["failed"]
+        (proof,) = sampling.said()["defaults_not_stated"]
+        assert proof["option"] == "trust_remote_code" and proof["value"] is True and proof["sources"]
+    else:
+        stops(sampling, "setup", "trust_remote_code: the command's value is not the default")
+        assert sampling.ran == []
+
+
+def test_a_default_that_nothing_can_be_read_for_stops_and_names_the_option(tmp_path):
+    env = dict(os.environ) | {"PYTHONPATH": str(tmp_path)}  # no vllm to be found
+    proofs, refused = capture.source_proofs(["moe_backend"], {"moe_backend": ["auto"]}, env, tmp_path)
+    assert proofs == {} and list(refused) == ["moe_backend"] and refused["moe_backend"]
 
 
 def test_defaults_that_cannot_be_read_stop_before_anything_serves(sampling, monkeypatch):
