@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -14,6 +15,7 @@ import types
 from pathlib import Path
 
 import pytest
+import yaml
 from e2e_perf import model_config
 from e2e_perf.runtime import switches
 from workload import __main__ as cli
@@ -931,3 +933,81 @@ def test_every_e2e_group_is_a_workload():
     config = model_config.load_config()
     ids = definition.workload_ids(config)
     assert WORKLOAD in ids and len(ids) == len(model_config.groups(config)) == len(set(ids))
+
+
+# A runner's own models.
+
+REGISTERED = "glm53-fp8/mi355x/sglang/8k1k"
+
+
+def registration(tmp_path, *, change=lambda model: None, recipe_change=lambda recipe: None, name="glm53-fp8"):
+    """A registration of GLM-5.3 as problem_points.yaml has it, serving on stack.json's AITER by a copy of the tree's
+    recipe of it."""
+    public = model_config.APP_DIR / "recipes/GLM/mi355x/sglang/serving.glm53-fp8.json"
+    recipe = json.loads(public.read_text()) | {"aiter": "stack"}
+    recipe_change(recipe)
+    write_json(tmp_path / "serving.json", recipe)
+    model = dict(yaml.safe_load(model_config.PROBLEM_POINTS.read_text())["models"]["glm53-fp8"])
+    held = hashlib.sha256(public.read_bytes()).hexdigest()
+    model["recipes"] = {"mi355x/sglang": {"file": "serving.json", "aiter": "stack"}}
+    if name == "glm53-fp8":
+        model["recipes"]["mi355x/sglang"]["public_sha256"] = held
+    change(model)
+    file = tmp_path / "registered.yaml"
+    file.write_text(yaml.safe_dump({"models": {name: model}}))
+    return file
+
+
+def test_a_registered_model_is_resolved_with_its_own_recipe(tmp_path, capsys):
+    file = registration(tmp_path)
+    plan = definition.resolve(REGISTERED, [48], file)
+    assert plan["recipe"]["aiter"] == "stack" and plan["recipe_file"] == str(tmp_path / "serving.json")
+    assert plan["workloads"][0]["concurrency"] == [48]
+    record = plan["registered"]
+    assert record["recipe"] == plan["recipe"] and record["concurrency"] == [1, 2, 8, 16, 48]
+    assert record["weights"]["repo"] == "zai-org/GLM-5.3"
+    assert cli.main(["show", "--workload", REGISTERED, "--registered", str(file)]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert "registered" not in shown["definition"] and "zai-org/GLM-5.3" in shown["launch"]["command"]
+    # the daily points are resolved as ever, and hold nothing of a registration
+    daily = definition.resolve(WORKLOAD, [48], file)
+    assert "registered" not in daily and "recipe_file" not in daily
+    assert daily == definition.resolve(WORKLOAD, [48])
+
+
+def test_a_model_the_runner_did_not_register_is_unknown(capsys):
+    assert cli.main(["show", "--workload", REGISTERED]) == cli.EXIT_CODES["refused"]
+    assert "unknown workload" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "kwargs, said",
+    [
+        ({"name": "glm52-fp8"}, "is e2e.yaml's: a registration adds models, it changes none"),
+        (
+            {"change": lambda m: m["weights"].update(revision="0" * 40)},
+            "has other weights than problem_points.yaml",
+        ),
+        (
+            {"change": lambda m: m["recipes"]["mi355x/sglang"].update(aiter="image")},
+            "names the AITER 'image'",
+        ),
+        (
+            {"change": lambda m: m["recipes"]["mi355x/sglang"].pop("public_sha256")},
+            "the registration says None",
+        ),
+        (
+            {"change": lambda m: m["recipes"]["mi355x/sglang"].update(public_sha256="0" * 64)},
+            "has the sha256",
+        ),
+        ({"change": lambda m: m.update(recipes={})}, "needs one recipe for each of mi355x/sglang"),
+        ({"change": lambda m: m.update(isl=8)}, "and nothing else"),
+        ({"recipe_change": lambda r: r.update(gpus=4)}, "gpus must equal"),
+    ],
+)
+def test_a_registration_that_does_not_hold_together_is_refused(tmp_path, capsys, kwargs, said):
+    file = registration(tmp_path, **kwargs)
+    assert (
+        cli.main(["show", "--workload", REGISTERED, "--registered", str(file)]) == cli.EXIT_CODES["refused"]
+    )
+    assert said in capsys.readouterr().err

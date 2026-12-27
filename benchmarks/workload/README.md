@@ -24,6 +24,35 @@ python3 -m workload served --workload $workload --concurrency 48 --version new.j
 
 All but `show` run inside the pinned image on the GPU machine, prepared as for `e2e_perf sweep --in-container`: `scripts/install_aklr.sh` has run and its `aklr.env` is loaded, `AKLR_EXECUTION_FILE` names the image's inspection, and `HF_HUB_CACHE` holds the weights.
 
+## Models e2e.yaml does not have
+
+`--registered <file>` adds a runner's own models, for points the tree does not run daily. The workloads, the image and
+the client stay e2e.yaml's. The file holds models in e2e.yaml's form, each with the recipe it serves with on every
+target and framework:
+
+```yaml
+models:
+  glm53-fp8:
+    display_name: GLM-5.3 FP8
+    family: GLM
+    weights: {repo: zai-org/GLM-5.3, revision: ba32f8c19c8738e2c57c71798c601d477a7bf844}
+    concurrency: [1, 2, 8, 16, 48]
+    targets:
+      mi355x:
+        hardware: {gpu_name_pattern: '\bMI355X\b', gpu_arch: gfx950, gpu_count: 8}
+        frameworks: [sglang]
+    recipes:
+      mi355x/sglang:
+        file: serving.glm53-fp8.json   # relative to this file
+        aiter: stack                   # as the recipe says
+        public_sha256: <sha256sum>     # of the tree's recipe of this point, where it has one
+```
+
+It adds models and changes none: naming one of e2e.yaml's is refused, and so is a model that
+[`problem_points.yaml`](../e2e_perf/problem_points.yaml) gives other weights. Where the tree has a recipe of a point
+(`recipes/<family>/<target>/<framework>/serving.<model>.json`), the registration names that file's sha256, and is
+refused once the file changes.
+
 ## Versions
 
 A version file names a checkout, and optionally the measured schemas its new kernels need. Relative directories start at the file.

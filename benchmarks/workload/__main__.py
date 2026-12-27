@@ -43,6 +43,9 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--workload", required=True, help="<model>/<target>/<framework>/<workload>")
         command.add_argument("--concurrency", type=concurrencies, help="comma-separated; default all defined")
         command.add_argument(
+            "--registered", type=Path, help="the runner's file of models e2e.yaml does not have (README.md)"
+        )
+        command.add_argument(
             "--version",
             type=Path,
             action="append",
@@ -110,7 +113,7 @@ def show(args: argparse.Namespace, plan: dict, versions: list, grant: dict) -> N
     launches = launches or {"A": resolve_launch(plan, {}, grant, {})}
     shown = {
         "workload": args.workload,
-        "definition": {key: value for key, value in plan.items() if key != "recipe"},
+        "definition": {key: value for key, value in plan.items() if key not in ("recipe", "registered")},
         "notes": plan["recipe"].get("notes"),
         "launch": launches["A"],
         **({"launch_b": launches["B"]} if "B" in launches else {}),
@@ -122,7 +125,7 @@ def show(args: argparse.Namespace, plan: dict, versions: list, grant: dict) -> N
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        plan = resolve(args.workload, args.concurrency)
+        plan = resolve(args.workload, args.concurrency, args.registered)
         grant = load_grant(args.grant)
         if len(args.version) > (1 if args.command == "profile" else 2):
             raise Refused(f"{args.command} takes fewer versions than {len(args.version)}")
