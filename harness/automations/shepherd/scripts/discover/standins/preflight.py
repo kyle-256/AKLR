@@ -40,7 +40,10 @@ def main(argv=None):
         "request_file_sha256": verdicts.digest(data),
         "weights": {
             "status": args.weights,
-            "repos": [{"repo": "stand-in", "role": "model", "status": args.weights, "license": "stand-in"}],
+            "repos": [
+                {"repo": "stand-in", "role": "model", "status": args.weights, "license": "stand-in"}
+                | ({"admitted": "stand-in"} if args.weights == "present" else {})
+            ],
         },
         "verified": verified,
         "checks": [

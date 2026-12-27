@@ -138,8 +138,11 @@ def settings_of(path):
             else:
                 wrong.append("stack_aiter")
         accepted = said["preflight_request"].get("accepted_licenses", [])
-        # a list of names: in a string, or in anything else, "in" would take a part of a name for the whole
-        listed = isinstance(accepted, list) and all(isinstance(repo, str) for repo in accepted)
+        # a list of names and of records: in a string, or in anything else, "in" would take a part of a name for the whole
+        listed = isinstance(accepted, list) and all(
+            isinstance(one, str) or (isinstance(one, dict) and isinstance(one.get("repo"), str))
+            for one in accepted
+        )
         wrong += [] if listed else ["preflight_request.accepted_licenses"]
         stand_ins = ["provider"] if said["provider"] == "fake" else []
         stand_ins += [

@@ -175,11 +175,15 @@ a document of another shape, or one that does not name the files of this run by 
   `request_file_sha256` of the request this run wrote, and `weights.status` present, deferred or not_named. No machine is
   asked for otherwise. The check `interface` has to be there once, with `ok` true or false. Where the recipe serves on the
   image's AITER and its `ok` is false, the request has to say `aiter_stack: image`: the sampling keeps such a sample only where it does, and can
-  tell only after the server has run. Where it says they are present, `weights.repos` has to name each repository's licence, or the
-  runner's owner to have accepted it (`preflight_request.accepted_licenses`). Where the weights were deferred or not
-  named, the runner's `weights` program looks for them on the machine before anything is sampled. It prints what
-  `preflight.py weights` prints, and sampling goes on only where it ends with 0 and each repository's line names a licence
-  or the owner accepted the repository. A refusal for the licence, by the check's document or by the look, is said to be
+  tell only after the server has run. Where it says they are present, the preflight has to say for each
+  repository what admitted its weights (`admitted`), with a licence name in `license`, or `accepted by the request`,
+  which counts only where the runner has a record `{repo, revision, license_sha256}` for that repository
+  (`preflight_request.accepted_licenses`); the preflight prints the record to add. A bare repository name accepts
+  nothing, and a tree whose preflight does not say what admitted the weights is older than this rule and takes none. A
+  licence is read as identifiers with commas between them (`mit`, `apache-2.0, mit`), none of them a word such as
+  `other`, `unknown` or `null`. Where the weights were deferred or not named, the runner's `weights` program looks for
+  them on the machine before anything is sampled; it prints what `preflight.py weights` prints, and sampling goes on only
+  where it ends with 0 and each repository's line is taken by the same rules. A refusal for the licence, by the check's document or by the look, is said to be
   the licence's. A licence is read as identifiers with commas between them (`mit`, `apache-2.0, mit`), none of them a
   word such as `other`, `unknown` or `null`; written any other way it is not read.
 - Admission (`sample-admission/1`): `verdict` pass; the checks `sample_present`, `baseline_present`, `capture_check`,
