@@ -26,6 +26,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -169,6 +170,82 @@ def with_stack(entry, asked):
     return entry | {"aiter_stack": asked}, {"AITER": stated}
 
 
+def git_in(directory, *args):
+    """git's answer about a checkout that is only read, in bytes, or None: asked as the checker asks it."""
+    command = ["git", "--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+    command += ["-c", "core.hooksPath=/dev/null", "-C", str(directory), *args]
+    env = {k: v for k, v in run.quiet_environment().items() if not k.startswith("GIT_")}
+    done = subprocess.run(command, capture_output=True, timeout=120, env=env | {"GIT_NO_LAZY_FETCH": "1"})
+    return done.stdout if done.returncode == 0 else None
+
+
+# what building the package leaves in its checkout
+BUILT = re.compile(r"(^|/)(__pycache__|build)/|(^|/)_version\.py$")
+
+
+def stack_aiter_fault(tree, directory):
+    """Why ``directory`` is not now a checkout of the AITER that ``tree``'s stack.json names, or None where it is one:
+    what the checker holds it to before it reads it (campaign/check, stack_aiter_of). The answer names no place."""
+    wanted = registry.stack_commit(tree)
+    top = git_in(directory, "rev-parse", "--show-toplevel")
+    head = git_in(directory, "rev-parse", "--verify", "HEAD")
+    if (
+        top is None
+        or head is None
+        or Path(os.fsdecode(top).rstrip("\n")).resolve() != Path(directory).resolve()
+    ):
+        return "the runner's checkout of it is not a git checkout of its own"
+    if not wanted or os.fsdecode(head).strip() != wanted:
+        return "the runner's checkout of it is at another commit than that one"
+    asked = (
+        ("status", "--porcelain", "-z", "--untracked-files=no", "--no-renames"),
+        ("ls-files", "-o", "-z"),
+    )
+    said = [git_in(directory, *args, "--", "aiter") for args in asked]
+    if None in said:
+        return "git does not say what was changed in the runner's checkout of it"
+    changed, new = ([os.fsdecode(path) for path in one.split(b"\0") if path] for one in said)
+    if changed or any(path.endswith(".py") and not BUILT.search(path) for path in new):
+        return "the runner's checkout of it was changed after its commit"
+    if git_in(directory, "ls-tree", "-r", "-z", "--name-only", "--full-tree", wanted) is None:
+        return "what its commit holds cannot be read from the runner's checkout of it"
+    return None
+
+
+def checkout_to_compare(entry):
+    """``(entry to analyse, why its checkout is not used)``: without ``stack_aiter`` where that is not now what
+    stack.json names. It is asked when the sample is analysed: a checkout changes."""
+    listed = (entry.get("stack_aiter") or {}).get("path")
+    fault = stack_aiter_fault(entry["tree"]["path"], listed) if listed else None
+    if not fault:
+        return entry, None
+    return {name: value for name, value in entry.items() if name != "stack_aiter"}, fault
+
+
+def said_of_stack(entry, stated, fault):
+    """What the report is told of the AITER: what the sample records (registry.py), else what the request states
+    (``stated``), and that nothing was compared with the one stack.json names, with why where there is a ``fault``."""
+    said, served = stated.get("AITER"), entry.get("aiter_served")
+    if not isinstance(served, dict):
+        return note_uncompared(said, fault) if fault else stated
+    image = entry.get("aiter_stack") == "image"
+    which = "the image's own" if image else "the one stack.json names"
+    commit = served.get("commit")
+    if not commit:
+        listed = served.get("listed_commit")
+        commit = "not named by its package" + (f" ({listed} by the dependency check)" if listed else "")
+    said = f"{which}, version {served.get('version') or 'not recorded'}, commit {commit}"
+    if image and not entry.get("stack_aiter"):
+        return note_uncompared(said, fault)
+    return {"AITER": said}
+
+
+def note_uncompared(said, fault):
+    """``said`` of the AITER, and that nothing was compared with the one stack.json names."""
+    note = "not compared with the one stack.json names" + (f": {fault}" if fault else "")
+    return {"AITER": f"{said}; {note}" if said else note}
+
+
 def places_of(entry):
     """``[(path, what it is)]`` of a sample: the reply names what lies below them by that."""
     framework = "sglang" if entry.get("sglang") else "vllm"
@@ -228,7 +305,8 @@ def job(plan, samples, out, args, places, marks=None):
     entry, stated = with_stack(entry, target.get("aiter_stack"))
     pack_sample(entry, out / "pack")
     about |= {"load": f"{target['workload']}, concurrency {target['concurrency']}", "sample": entry["id"]}
-    analyse(about | stated, entry, out, args)
+    entry, fault = checkout_to_compare(entry)
+    analyse(about | said_of_stack(entry, stated, fault), entry, out, args)
     return entry
 
 

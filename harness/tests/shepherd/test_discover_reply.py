@@ -191,9 +191,10 @@ def test_the_reply_does_not_name_the_samples_the_runner_keeps(tmp_path, monkeypa
     assert stopped.value.public == "There is no sample `s1` of this workload on the runner."
 
 
-def analysed_on(tmp_path, monkeypatch, listed, asked):
+def analysed_on(tmp_path, monkeypatch, listed, asked, fault=None, analysed=None, **more):
     """Run the job on a kept sample that lists ``listed`` for a request that says ``asked``. Returns the command of the
-    evidence program, or None where it was not run, what the report is told and why the job stopped."""
+    evidence program, or None where it was not run, what the report is told and why the job stopped. ``fault``: what
+    is wrong with the runner's checkout of stack.json's AITER; ``analysed`` takes the entry that was analysed."""
     ran, told = [], {}
     for name in ("check_parts", "check_model", "check_sample"):
         monkeypatch.setattr(job, name, lambda *given: None)
@@ -203,11 +204,18 @@ def analysed_on(tmp_path, monkeypatch, listed, asked):
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(job.subprocess, "run", evidence)
-    monkeypatch.setattr(job, "analyse", lambda about, *given: told.update(about))
+    monkeypatch.setattr(job, "stack_aiter_fault", lambda tree, directory: fault)
+
+    def analyse(about, entry, *given):
+        told.update(about)
+        if analysed is not None:
+            analysed.append(entry)
+
+    monkeypatch.setattr(job, "analyse", analyse)
     where = {"path": str(tmp_path)}
     kept = {"id": "s1", "workload": "model/target/sglang/8k1k", "concurrency": 48, "capture": str(tmp_path)}
     kept |= {"sha256": str(tmp_path / "sums"), "tree": where, "sglang": where, "aiter": where}
-    kept |= {"aiter_stack": listed} if listed else {}
+    kept |= ({"aiter_stack": listed} if listed else {}) | more
     target = {"workload": kept["workload"], "concurrency": 48, "sample": "s1"}
     target |= {"aiter_stack": asked} if asked else {}
     try:
@@ -247,6 +255,57 @@ def test_the_aiter_of_a_sample_reaches_the_evidence_program(tmp_path, monkeypatc
             told["AITER"].startswith(f"{asked}, as the request states it")
             and "does not record" in told["AITER"]
         )
+
+
+@pytest.mark.parametrize(
+    "listed, more, said",
+    [
+        (
+            "image",
+            {
+                "aiter_served": {
+                    "version": "0.1.30",
+                    "commit": "581579ab5",
+                    "path": "/opt/lib/aiter/__init__.py",
+                }
+            },
+            "the image's own, version 0.1.30, commit 581579ab5; not compared with the one stack.json names",
+        ),
+        (
+            "image",
+            {"aiter_served": {"version": "0.1.30"}, "stack_aiter": {"path": "/somewhere"}},
+            "the image's own, version 0.1.30, commit not named by its package",
+        ),
+        (
+            "stack",
+            {"aiter_served": {"commit": "581579ab5"}},
+            "the one stack.json names, version not recorded, commit 581579ab5",
+        ),
+        (
+            "image",
+            {"aiter_served": {"version": "0.1.30", "listed_commit": "1bba3f6fa03c"}},
+            "the image's own, version 0.1.30, commit not named by its package (1bba3f6fa03c by the dependency check); "
+            "not compared with the one stack.json names",
+        ),
+        ("stack", {}, None),
+    ],
+)
+def test_the_report_is_told_which_aiter_the_sample_records(tmp_path, monkeypatch, listed, more, said):
+    _, told, stopped = analysed_on(tmp_path, monkeypatch, listed, None, **more)
+    assert stopped is None and told.get("AITER") == said
+
+
+@pytest.mark.parametrize("record", [{"version": "0.1.30", "commit": "581579ab5"}, None])
+def test_a_checkout_that_is_not_what_stack_json_names_is_not_given_to_the_checker(
+    tmp_path, monkeypatch, record
+):
+    analysed, more = (
+        [],
+        {"stack_aiter": {"path": "/somewhere"}} | ({"aiter_served": record} if record else {}),
+    )
+    _, told, stopped = analysed_on(tmp_path, monkeypatch, "image", None, "it is elsewhere", analysed, **more)
+    assert stopped is None and "stack_aiter" not in analysed[0]
+    assert told["AITER"].endswith("not compared with the one stack.json names: it is elsewhere")
 
 
 def minimal(tmp_path):
