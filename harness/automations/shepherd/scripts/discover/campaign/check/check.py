@@ -30,6 +30,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import constants  # noqa: E402
 import packages  # noqa: E402
 
 VERDICTS = {
@@ -1946,6 +1947,52 @@ def as_served(tree):
     return OVERLAYS[tree]
 
 
+def tree_contract(pack, wanted):
+    """The contract ``wanted`` of the trusted tree."""
+    need(
+        (pack.tree / "aklr/core/contract/registry.py").is_file(),
+        "the AKLR tree has no contract registry, so binding cannot be called",
+    )
+    served = as_served(pack.tree)
+    sys.path[:0] = [p for p in (str(served), str(HERE)) if p not in sys.path]
+    from aklr.core.contract import registry
+
+    of_tree = Path(registry.__file__).resolve().is_relative_to(served.resolve())
+    need(of_tree, "the AKLR imported is not that of the trusted tree")
+    found = [c for c in registry.ContractRegistry.default().contracts() if c.contract_id == wanted]
+    need(found, f"the tree has no contract {wanted}")
+    return found[0]
+
+
+def contract_reference(pack, wanted):
+    """The reference of the contract ``wanted`` of the trusted tree."""
+    return tree_contract(pack, wanted).reference
+
+
+def module_of(path):
+    return ".".join(path.with_suffix("").parts).removesuffix(".__init__")
+
+
+def constants_of(pack, answer):
+    """The small constants of the function at ``call_site`` and of the contract's reference (constants.py). A sample
+    shows neither, so where they differ, or one side cannot be read, the two kernels have to be compared."""
+    try:
+        reference = contract_reference(pack, answer["takeover"].get("contract"))
+        # the op's own reference and the references of the plugins that it builds on
+        references = [
+            (c.__module__, c.__name__)
+            for c in type(reference).__mro__
+            if c.__module__.startswith("aklr.plugins.")
+        ]
+        site = answer["call_site"]
+        package, path = pack.resolve(site["file"])
+        module = module_of(path.resolve().relative_to(pack.roots[package].resolve()))
+        roots = [pack.tree, *(root for name, root in pack.roots.items() if name != "aklr")]
+        return constants.compare(roots, module, site["line"], references)
+    except Exception as error:  # whatever cannot be read leaves the two to be compared
+        return {"status": "unchecked", "why": f"{type(error).__name__}: {error}"[:300]}
+
+
 def contract_takes(pack, answer):
     """AKLR's own key function takes the call as the answer says the arguments are passed."""
     next(bound(pack, answer))
@@ -1959,23 +2006,9 @@ def bound(pack, answer, spread=None, as_written=False):
     takeover = answer["takeover"]
     wanted, params = takeover.get("contract"), takeover.get("params")
     need(wanted and isinstance(params, dict) and params, "takeover gives no contract or no params")
-    need(
-        (pack.tree / "aklr/core/contract/registry.py").is_file(),
-        "the AKLR tree has no contract registry, so binding cannot be called",
-    )
-    served = as_served(pack.tree)
-    sys.path[:0] = [p for p in (str(served), str(HERE)) if p not in sys.path]
+    contract = tree_contract(pack, wanted)
     import aklr_bind
 
-    from aklr.core.contract import registry
-
-    of_tree = Path(registry.__file__).resolve().is_relative_to(served.resolve())
-    need(of_tree, "the AKLR imported is not that of the trusted tree")
-    ContractRegistry = registry.ContractRegistry
-
-    found = [c for c in ContractRegistry.default().contracts() if c.contract_id == wanted]
-    need(found, f"the tree has no contract {wanted}")
-    contract = found[0]
     held = aklr_bind.Contract(contract)
     stand = aklr_bind.Stand()
     args = {a["name"]: a for a in answer["args"]}
@@ -3362,6 +3395,7 @@ HOLDS = {
     "replaces_aiter": "replaces an AITER function outright, or one that only wraps one AITER call",
     "other_version": "only the sampled AITER keeps the function closed: a sample on stack.json's AITER decides",
     "numeric_difference": "differs from native at extreme values (such as the precision floor)",
+    "constants": "the floors or epsilons of the two sides differ, or were not read: the two kernels have to be compared",
     "rule_unread": "the program cannot tell whether the plugin rule is kept",
     "does_not_bind": "the arguments do not bind as written",
     "params_incomplete": "params does not name every tensor the contract needs, so the binding could not be asked",
@@ -3466,6 +3500,9 @@ def dispatched_as(answer):
         holds.append("rule_unread")
     if answer.get("numeric_difference"):
         holds.append("numeric_difference")
+    # a record that is not there is one that nobody compared
+    if (answer.get("constants") or {}).get("status") not in constants.NOTHING_OPEN:
+        holds.append("constants")
     if answer.get("params_do_not_bind"):
         holds.append("does_not_bind")
     if answer.get("params_incomplete"):
@@ -3655,7 +3692,7 @@ def check(pack, answers):
                 answer["interface"] = way
             if at := attached_at(pack, answer):
                 answer["attach"] = at
-            answer = dispatched_as(answer)
+            answer = dispatched_as(answer | {"constants": constants_of(pack, answer)})
         out.append(answer)
     verdicts = {i: a["verdict"] for a in out for i in a.get("covers") or [] if isinstance(i, str)}
     out = [with_removed(pack, a, verdicts) if a["verdict"] in LISTED else a for a in out]

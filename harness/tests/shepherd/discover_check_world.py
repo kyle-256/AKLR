@@ -107,6 +107,24 @@ def item(name, kernel, share, origin, frames, args, ranks=1):
     }
 
 
+# the made-up tree has no contract registry: every contract of it has this reference, which the tree's source states
+REFERENCE = "class Reference:\n    def reference(self, x, weight):\n        return x @ weight.T\n"
+
+
+@pytest.fixture(autouse=True)
+def made_up_contracts(monkeypatch):
+    """What the constants of a call are read against in the made-up tree. A tree with a registry keeps its own."""
+    real = check.contract_reference
+    made_up = type("Reference", (), {"__module__": "aklr.plugins.sglang.reference"})()
+
+    def contract_reference(pack, wanted):
+        if (pack.tree / "aklr/core/contract/registry.py").is_file():
+            return real(pack, wanted)
+        return made_up
+
+    monkeypatch.setattr(check, "contract_reference", contract_reference)
+
+
 class World:
     def __init__(self, tmp_path, tree=None, source_check=None, model=MODEL, sampled=None):
         self.tmp = tmp_path
@@ -117,6 +135,7 @@ class World:
             tree = tmp_path / "tree"
             (tree / "aklr/plugins/sglang").mkdir(parents=True)
             (tree / "aklr/plugins/sglang/route.py").write_text(ROUTE)
+            (tree / "aklr/plugins/sglang/reference.py").write_text(REFERENCE)
             (tree / "aklr/plugins/sglang/hook.py").write_text(HOOK)
             (tree / "aklr/core/runtime").mkdir(parents=True)
             (tree / "aklr/core/runtime/dispatch.py").write_text("def dispatch(x):\n    return kernel(x)\n")
@@ -362,6 +381,7 @@ def carried(tmp_path, moves, *dtypes, kernel=STORE):
 # whether it may be handed out, apart from the verdict
 
 TOLD = {
+    "constants": {"status": "none"},
     "cost": "one route, no kernel",
     "risk": "the order of a sum",
     "not_served_because": {"says": "no route hangs here", "file": "sgl/model.py", "line": 3},

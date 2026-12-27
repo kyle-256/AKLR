@@ -18,6 +18,7 @@ sys.path.insert(
 )
 
 import check  # noqa: E402
+import constants  # noqa: E402
 import merge  # noqa: E402
 from discover_check_world import (  # noqa: E402
     AITER_SOURCE,
@@ -90,6 +91,7 @@ from discover_check_world import (  # noqa: E402
     kept,
     line_of,
     listed,
+    made_up_contracts,  # noqa: F401  (a fixture that applies itself)
     main_of,
     matrices,
     moved,
@@ -2594,3 +2596,148 @@ def test_a_list_with_a_needed_tensor_left_out_is_incomplete_not_unbound(tmp_path
     else:
         assert got["params_do_not_bind"] == "not taken"
         assert "params_incomplete" not in got and "does_not_bind" in held and "params_incomplete" not in held
+
+
+# the small constants of the two sides
+
+KERNELS = """import torch
+from pack.floors import floor
+
+TINY = 1e-30
+
+
+def quantize(x):
+    return helper(x) / x.abs().amax().clamp(min=TINY)
+
+
+def helper(x):
+    return floor(x)
+
+
+def unused(x):
+    return x + 1e-9
+
+
+class Layer:
+    def forward(self, x):
+        return self.scale(x)
+
+    def scale(self, x):
+        return x * (1 + torch.finfo(x.dtype).tiny)
+"""
+
+
+def sides(tmp_path, reference, floors="def floor(x):\n    return x + 0.5\n"):
+    root = tmp_path / "roots"
+    (root / "pack").mkdir(parents=True)
+    (root / "pack/kernels.py").write_text(KERNELS)
+    (root / "pack/floors.py").write_text(floors)
+    (root / "pack/reference.py").write_text(reference)
+    return root
+
+
+def reference_with(value):
+    return f"class Reference:\n    def reference(self, x):\n        return x.clamp(min={value})\n"
+
+
+def line_in(text, part):
+    return next(n for n, line in enumerate(text.split("\n"), 1) if part in line)
+
+
+@pytest.mark.parametrize(
+    "value, status, native_only, contract_only",
+    [
+        ("1e-10", "differ", ["1e-30"], ["1e-10"]),
+        ("1e-30", "same", [], []),
+        ("0.5", "differ", ["1e-30"], []),
+    ],
+)
+def test_a_floor_that_only_one_side_has_is_found(tmp_path, value, status, native_only, contract_only):
+    root = sides(tmp_path, reference_with(value))
+    got = constants.compare(
+        [root], "pack.kernels", line_in(KERNELS, "return helper(x)"), [("pack.reference", "Reference")]
+    )
+    assert (got["status"], got["native_only"], got["contract_only"]) == (status, native_only, contract_only)
+
+
+def test_constants_are_followed_through_calls_methods_and_base_references(tmp_path):
+    floors = "EPS = 1e-12\n\n\ndef floor(x):\n    return x + EPS\n"
+    base_of = "class Base:\n    def floor(self):\n        return 1e-12\n\n\nclass Reference:\n    pass\n"
+    root = sides(tmp_path, base_of, floors)
+    references = [("pack.reference", "Reference"), ("pack.reference", "Base")]
+    got = constants.compare([root], "pack.kernels", line_in(KERNELS, "return helper(x)"), references)
+    assert sorted(got["native"]) == ["1e-12", "1e-30"] and got["native_only"] == ["1e-30"]
+    method = constants.compare([root], "pack.kernels", line_in(KERNELS, "return self.scale(x)"), references)
+    assert sorted(method["native"]) == ["finfo.tiny"]
+
+
+def test_neither_side_having_a_constant_is_none_and_what_is_not_called_is_not_counted(tmp_path):
+    root = sides(tmp_path, "class Reference:\n    def reference(self, x):\n        return x\n")
+    got = constants.compare(
+        [root], "pack.kernels", line_in(KERNELS, "return floor(x)"), [("pack.reference", "Reference")]
+    )
+    assert got["status"] == "none"
+
+
+@pytest.mark.parametrize(
+    "module, part, references",
+    [
+        ("pack.kernels", "import torch", [("pack.reference", "Reference")]),
+        ("pack.absent", "return helper(x)", [("pack.reference", "Reference")]),
+        ("pack.kernels", "return helper(x)", [("pack.reference", "Other")]),
+        ("pack.kernels", "return helper(x)", []),
+    ],
+)
+def test_a_side_that_cannot_be_read_is_unchecked(tmp_path, module, part, references):
+    root = sides(tmp_path, reference_with("1e-10"))
+    got = constants.compare([root], module, line_in(KERNELS, part), references)
+    assert got["status"] == "unchecked" and got["why"]
+
+
+def test_the_checker_records_the_constants_of_the_call_site_and_of_the_contract(tmp_path, monkeypatch):
+    floored = "def mm(x, weight):\n    return x.clamp(min=1e-30) @ weight.T\n\n\n" + MODEL.replace(
+        "return mm(x, weight)", "return mm(x.clamp(min=1e-30), weight)"
+    )
+    w = World(tmp_path, model=floored)
+    (w.tree / "aklr/plugins/sglang/reference.py").write_text(reference_with("1e-10"))
+    answer = MISSING | {"call_site": SITE | {"line": line_in(floored, "return mm(x.clamp")}}
+    got = check.constants_of(w.opened(), answer)
+    assert (got["status"], got["native_only"], got["contract_only"]) == ("differ", ["1e-30"], ["1e-10"])
+
+
+def test_a_tree_without_a_registry_leaves_the_constants_unchecked(tmp_path, monkeypatch):
+    w = World(tmp_path)
+    monkeypatch.undo()
+    got = check.constants_of(w.opened(), MISSING)
+    assert got["status"] == "unchecked" and "registry" in got["why"]
+
+
+@pytest.mark.parametrize(
+    "said, held",
+    [
+        ({"constants": {"status": "none"}}, False),
+        ({"constants": {"status": "same"}}, False),
+        ({"constants": {"status": "differ"}}, True),
+        ({"constants": {"status": "unchecked"}}, True),
+        ({"constants": None}, True),
+    ],
+)
+def test_constants_that_differ_or_were_not_read_hold_a_question(said, held):
+    got = check.dispatched_as({"verdict": "route_missing", "plugin_rule": "ok"} | TOLD | said)
+    assert got["dispatch"]["holds"] == (["constants"] if held else [])
+    assert got["verdict"] == "route_missing"
+
+
+def test_a_floor_of_the_contract_alone_differs_too(tmp_path):
+    root = sides(tmp_path, reference_with("1e-10"))
+    got = constants.compare(
+        [root], "pack.kernels", line_in(KERNELS, "return floor(x)"), [("pack.reference", "Reference")]
+    )
+    assert (got["status"], got["native_only"], got["contract_only"]) == ("differ", [], ["1e-10"])
+
+
+def test_every_listed_entry_of_a_run_carries_its_constants(tmp_path):
+    told = {k: v for k, v in TOLD.items() if k != "constants"}
+    got = World(tmp_path).one(DECLINED | told)
+    assert got["verdict"] == "declined" and got["constants"]["status"] == "none"
+    assert "constants" not in got["dispatch"]["holds"]

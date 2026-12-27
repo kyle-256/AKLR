@@ -30,6 +30,7 @@ from discover_check_world import (  # noqa: E402
     base,
     binding,
     changed,
+    made_up_contracts,  # noqa: F401  (a fixture that applies itself)
     restack,
     tensor,
 )
@@ -294,7 +295,7 @@ def test_takeable_questions_are_listed_ready_first_with_their_own_totals(tmp_pat
     w = World(tmp_path)
     restack(w, "h02", [ROUTE_FRAME, MODEL_FRAME])
     pack = w.opened()
-    told = {"numerics": TOLD["numerics"], "cost": "c", "risk": "r", "plugin_rule": "ok"}
+    told = {k: TOLD[k] for k in ("constants", "numerics")} | {"cost": "c", "risk": "r", "plugin_rule": "ok"}
     now = declined_at("R", ["h02"], 3) | {"after_wiring": "ready"} | told
     later = (
         declined_at("P", ["h04"], 6, "Model.reduce", OTHER_ROUTE) | {"after_wiring": "needs_points"} | told
@@ -395,6 +396,7 @@ def shown_for_people(tmp_path, one, two):
     told = {
         "after_wiring": "ready",
         "plugin_rule": "ok",
+        "constants": TOLD["constants"],
         "numerics": TOLD["numerics"],
         "cost": "c",
         "risk": "r",
@@ -431,6 +433,7 @@ def test_a_held_question_is_listed_apart_with_why(tmp_path, two, reason):
 def test_a_kernel_that_is_only_missing_is_work_like_the_rest(tmp_path):
     w = World(tmp_path)
     told = {
+        "constants": TOLD["constants"],
         "numerics": TOLD["numerics"],
         "cost": "c",
         "risk": "r",
@@ -439,7 +442,7 @@ def test_a_kernel_that_is_only_missing_is_work_like_the_rest(tmp_path):
     one = changed(DECLINED, id="M", verdict="points_missing") | told
     [question] = merge.arrange(w.opened(), [one])["questions"]
     assert question["dispatch"]["to"] == "suggest" and "after_wiring" not in question
-    bare = changed(DECLINED, id="M", verdict="points_missing")
+    bare = changed(DECLINED, id="M", verdict="points_missing") | {"constants": TOLD["constants"]}
     [question] = merge.arrange(w.opened(), [bare])["questions"]
     assert question["dispatch"]["holds"] == ["incomplete"]
 
@@ -473,6 +476,7 @@ def test_what_the_checker_held_the_merge_holds(tmp_path):
     """The merge gets entries the checker has settled; an author's own reservation must come through both."""
     w, groups = two_declined(tmp_path)
     told = {
+        "constants": TOLD["constants"],
         "numerics": TOLD["numerics"],
         "cost": "c",
         "risk": "r",
@@ -810,3 +814,20 @@ def test_the_kind_of_a_reservation_comes_through_the_checker_and_the_merge(tmp_p
             "little to gain"
         ]
         assert question["dispatch"].get("kinds") == kept
+
+
+def test_the_values_that_differ_are_shown_to_a_person(tmp_path):
+    held = {
+        "status": "differ",
+        "native_only": ["1e-30"],
+        "contract_only": ["1e-10"],
+        "native": {"1e-30": ["sgl/model.py:3"]},
+        "reference": {"1e-10": ["aklr/plugins/sglang/reference.py:3"]},
+    }
+    line = merge.constants_line({"constants": held})
+    assert "native only 1e-30 (`sgl/model.py:3`)" in line and "contract only 1e-10" in line
+    assert "not compared" in merge.constants_line({"constants": {"status": "unchecked", "why": "no file"}})
+    assert merge.constants_line({"constants": {"status": "same"}}) is None
+    joined, shown, heads = shown_for_people(tmp_path, {}, {"constants": held})
+    assert heads["on hold"] == "1 questions, 30.0%" and line in shown
+    assert f"- Held because: {merge.check.HOLDS['constants']}" in shown

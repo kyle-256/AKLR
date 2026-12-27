@@ -293,6 +293,19 @@ def direct_items(pack):
     ]
 
 
+def constants_line(one):
+    """What of the small constants of an entry's two sides a person has to look at, or None."""
+    said = one.get("constants") or {}
+    if said.get("status") == "unchecked":
+        return f"- ⚠ Constants not compared: {said.get('why')}"
+    if said.get("status") != "differ":
+        return None
+    sides = []
+    for title, key, held in (("native", "native_only", "native"), ("contract", "contract_only", "reference")):
+        sides += [f"{title} only {value} (`{said[held][value][0]}`)" for value in said[key]]
+    return f"- ⚠ Constants differ: {'; '.join(sides)}"
+
+
 def lines_of(question):
     """A takeable question for a person."""
     out = [f"#### {question['id']} · {question['share']:.1%} · {NAMES[question['verdict']]}"]
@@ -317,6 +330,8 @@ def lines_of(question):
         if one.get("declines"):
             said = one["declines"]
             out.append(f"- Declining condition: `{said['file']}:{said['line']}` `{said['source']}`")
+        if said := constants_line(one):
+            out.append(said)
         if one.get("after_wiring_note"):
             out.append(f"- Served as soon as it is wired: {one['after_wiring']} ({one['after_wiring_note']})")
         if one.get("params_do_not_bind"):
