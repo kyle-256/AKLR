@@ -17,6 +17,7 @@ import fnmatch
 import functools
 import gzip
 import hashlib
+import importlib.util
 import json
 import queue
 import re
@@ -40,6 +41,11 @@ import parallel  # noqa: E402
 import routes  # noqa: E402
 import takeover  # noqa: E402
 import untool  # noqa: E402
+
+# coverage.py goes onto a node by itself, so what both of them nest by lives there; "coverage" alone names a package
+_spec = importlib.util.spec_from_file_location("aklr_arg_coverage", FIND / "coverage.py")
+ARGS = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ARGS)
 
 FRAME = re.compile(r"^(.*)\((\d+)\): (.+)$")
 PACKAGES = ("aklr", "aiter", "sglang", "vllm")
@@ -225,37 +231,20 @@ def launches_of(path, sources, seen):
             if cat == "cpu_op" and "External id" in args:
                 by_id[args["External id"]] = e
     del events
-    starts, parents = {}, {}
-    for key, found in spans.items():
-        found.sort(key=lambda e: (e["ts"], -e["dur"]))
-        starts[key] = [e["ts"] for e in found]
-        above, held = parents.setdefault(key, []), []
-        for i, e in enumerate(found):
-            while held and found[held[-1]]["ts"] + found[held[-1]]["dur"] < e["ts"] + e["dur"]:
-                held.pop()
-            above.append(held[-1] if held else -1)
-            held.append(i)
+    nested = {key: ARGS.Around(found) for key, found in spans.items()}
 
     def chain(launch):
         """The spans open around a launch, innermost first."""
         key = launch.get("pid"), launch.get("tid")
-        found = spans.get(key, [])
-        i, end, out = (
-            bisect.bisect_right(starts.get(key, []), launch["ts"]) - 1,
-            launch["ts"] + launch.get("dur", 0),
-            [],
-        )
-        while i >= 0:
-            if found[i]["ts"] + found[i]["dur"] >= end:
-                out.append(found[i])
-            i = parents[key][i]
-        return out
+        return nested[key](launch) if key in nested else []
 
     # the shape profiler writes a launch's record before the launch, not around it: a launch owns the records
     # written on its thread since the launch before
     records, launched = collections.defaultdict(list), collections.defaultdict(list)
-    for key, found in spans.items():
-        records[key] = [e for e in found if e["cat"] == "cpu_op" and e["name"].startswith("kernel_shapes::")]
+    for key, held in nested.items():
+        records[key] = [
+            e for e in held.events if e["cat"] == "cpu_op" and e["name"].startswith("kernel_shapes::")
+        ]
     for correlation, launch in runtime.items():
         if correlation in kernels or launch["args"].get("kernel"):
             launched[launch.get("pid"), launch.get("tid")].append(launch["ts"])

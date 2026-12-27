@@ -45,6 +45,41 @@ SIZED = re.compile(
 )  # a size in tokens (num_tokens_) is not told by a step's batch: all read
 
 
+def whole_ns(e):
+    """(began, ended) of a trace's event in ns. ts and dur are us with three decimals, and late in a boot ts is near
+    1e13 us, where a float steps by about 1 ns: as floats, ``ts + dur`` of two events that end together can come out
+    either way round, and the outer one is then taken to have ended first."""
+    began = round(e["ts"] * 1000)
+    return began, began + round(e.get("dur", 0) * 1000)
+
+
+class Around:
+    """One thread's spans, and those of them that are open around a call."""
+
+    def __init__(self, events):
+        found = sorted(((*whole_ns(e), e) for e in events), key=lambda s: (s[0], -s[1]))
+        self.starts = [began for began, _, _ in found]
+        self.ends = [ended for _, ended, _ in found]
+        self.events = [e for _, _, e in found]
+        self.parents, held = [], []
+        for i, began in enumerate(self.starts):
+            # only what has ended is left behind: a span that a later one outlasts may still hold calls after it
+            while held and self.ends[held[-1]] <= began:
+                held.pop()
+            self.parents.append(held[-1] if held else -1)
+            held.append(i)
+
+    def __call__(self, call):
+        """The events that hold the whole of ``call``, innermost first; one that ends with it holds it."""
+        began, ended = whole_ns(call)
+        i, out = bisect.bisect_right(self.starts, began) - 1, []
+        while i >= 0:
+            if self.ends[i] >= ended:
+                out.append(self.events[i])
+            i = self.parents[i]
+        return out
+
+
 def stage_of(name):
     if found := STEP.match(name):
         return None if found["stage"] in ("IDLE",) else found["stage"]
@@ -111,20 +146,14 @@ class Launches:
                 self.calls[args["correlation"]] = e
             elif cat in ("cpu_op", "user_annotation", "python_function") and e.get("ph") == "X":
                 self.spans[e.get("pid"), e.get("tid")].append(e)
-        self.starts, self.parents, self.records = {}, {}, {}
+        self.around, self.records = {}, {}
         for key, found in self.spans.items():
-            found.sort(key=lambda e: (e["ts"], -e.get("dur", 0)))
-            self.starts[key] = [e["ts"] for e in found]
-            above, held = self.parents.setdefault(key, []), []
-            for i, e in enumerate(found):
-                while held and found[held[-1]]["ts"] + found[held[-1]].get("dur", 0) < e["ts"] + e.get(
-                    "dur", 0
-                ):
-                    held.pop()
-                above.append(held[-1] if held else -1)
-                held.append(i)
+            self.around[key] = Around(found)
+            self.spans[key] = self.around[key].events  # in the order they began
             self.records[key] = [
-                e for e in found if e.get("cat") == "cpu_op" and e["name"].startswith("kernel_shapes::")
+                e
+                for e in self.around[key].events
+                if e.get("cat") == "cpu_op" and e["name"].startswith("kernel_shapes::")
             ]
         self.issued = collections.defaultdict(list)
         for correlation, launch in self.calls.items():
@@ -142,12 +171,7 @@ class Launches:
     def of(self, launch, external):
         """(dispatched by AKLR, argument shapes and types or None, any Python frame) of one launch call."""
         key = launch.get("pid"), launch.get("tid")
-        found, end = self.spans.get(key, []), launch["ts"] + launch.get("dur", 0)
-        i, around = bisect.bisect_right(self.starts.get(key, []), launch["ts"]) - 1, []
-        while i >= 0:
-            if found[i]["ts"] + found[i].get("dur", 0) >= end:
-                around.append(found[i])
-            i = self.parents[key][i]
+        around = self.around[key](launch) if key in self.around else []
         frames = [e["name"] for e in around if e.get("cat") == "python_function"]
         near = [e for e in around if e.get("cat") in ("cpu_op", "user_annotation")]
         own = self.by_external.get(external)
