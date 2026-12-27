@@ -6,7 +6,6 @@ kernel symbols a schema shows up with come from symbols.py. The tree is read, ne
 
 import ast
 import collections
-import concurrent.futures
 import fnmatch
 import importlib.util
 import json
@@ -30,6 +29,7 @@ def _load(name, path):
 
 symbols = _load("find_symbols", HERE / "symbols.py")
 counter = _load("find_trace_count", HERE / "trace_count.py")
+parallel = _load("find_parallel", HERE / "parallel.py")
 
 
 # -------------------------------------------------------------------------------------------------------------- traces
@@ -321,8 +321,10 @@ def read_tree(tree, workers=8):
     files = [str(p) for p in sorted((tree / "aklr").rglob("*.json")) if "impls" in p.parts]
     schemas, exact, patterns, shapes, embedded = [], collections.defaultdict(list), [], {}, {}
     writers = collections.defaultdict(list)  # function a schema's own source writes -> every such schema
-    with concurrent.futures.ProcessPoolExecutor(workers) as pool:
-        for path, meta, found in pool.map(_explain, [(f, None) for f in files], chunksize=16):
+    chunks = [files[at : at + 16] for at in range(0, len(files), 16)]
+    explained = parallel.each(lambda chunk: [_explain((f, None)) for f in chunk], chunks, workers)
+    for chunk in explained:
+        for path, meta, found in chunk:
             if meta is None:
                 continue
             meta |= {
