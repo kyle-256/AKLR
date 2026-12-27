@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 SCRIPTS = REPOSITORY / "harness" / "automations" / "shepherd" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from discover import admission, gates, registry, verdicts  # noqa: E402
+from discover import admission, engine_defaults, gates, registry, verdicts  # noqa: E402
 
 NEEDED = ("evidence/check.py", "evidence/tests/synthetic.py", "evidence/tests/synthetic_vllm.py")
 MISSING = [name for name in NEEDED if not (SCRIPTS / "discover" / name).is_file()]
@@ -83,6 +84,315 @@ def test_only_the_listed_arguments_may_differ():
     assert admission.served_apart("vllm", {"random_seed": "1"}, {"random_seed": "2"}) == ["random_seed"]
 
 
+# run in a fresh interpreter: the scripts' folder, a folder of other modules of the evidence check's names, and whether
+# those are imported first
+BESIDE = """
+import sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+if sys.argv[3] == "first":
+    import capture, check, route_record, times
+from discover import admission
+before = {name: sys.modules.get(name) for name in ("capture", "check", "route_record", "times")}
+path = list(sys.path)
+capture_, check_, route_record_ = admission.evidence()
+assert {name: sys.modules.get(name) for name in before} == before, "a plain name was taken or left"
+assert sys.path == path, "sys.path was left changed"
+assert check_.tree_digest and check_.capture is capture_, "the check has another capture than the one loaded"
+# what an import inside one of their functions finds
+assert check_.__builtins__["__import__"]("times").__name__ == "aklr_evidence_times"
+assert sys.path == path and sys.modules.get("times") is before["times"]
+"""
+
+
+@needs_parts
+@pytest.mark.parametrize("order", ["first", "after"])
+def test_the_evidence_check_keeps_to_names_of_its_own(tmp_path, order):
+    """The checker of campaign/check is also ``check``: in one process, neither may be taken for the other."""
+    for name in ("capture", "check", "route_record", "times"):
+        (tmp_path / f"{name}.py").write_text("another = True\n")
+    ran = subprocess.run(
+        [sys.executable, "-B", "-c", BESIDE, str(SCRIPTS), str(tmp_path), order],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert ran.returncode == 0, ran.stderr
+
+
+# A parser laid out as vLLM's is, as far as the defaults of its arguments go. It is read, never run.
+PARSER_SOURCES = {
+    "vllm/engine/arg_utils.py": """\
+class EngineArgs:
+    tensor_parallel_size: int = ParallelConfig.tensor_parallel_size
+    data_parallel_size: int = ParallelConfig.data_parallel_size
+    moe_backend: str = KernelConfig.moe_backend
+
+    @staticmethod
+    def add_cli_args(parser):
+        parallel_kwargs = get_kwargs(ParallelConfig)
+        parser.add_argument("--tensor-parallel-size", "-tp", **parallel_kwargs["tensor_parallel_size"])
+        parser.add_argument("--data-parallel-size", "-dp", **parallel_kwargs["data_parallel_size"])
+        kernel_kwargs = get_kwargs(KernelConfig)
+        moe_backend_kwargs = kernel_kwargs["moe_backend"]
+        moe_backend_kwargs["type"] = str
+        parser.add_argument("--moe-backend", **moe_backend_kwargs)
+        parser.add_argument("--enable-autotune", **kernel_kwargs["enable_autotune"])
+        return parser
+""",
+    "vllm/entrypoints/common/cli_args.py": """\
+class FrontendArgs:
+    response_role: str | None = None
+
+    @classmethod
+    def add_cli_args(cls, parser):
+        frontend_kwargs = get_kwargs(cls)
+        frontend_kwargs = cls._customize_cli_kwargs(frontend_kwargs)
+        for key, value in frontend_kwargs.items():
+            parser.add_argument(f"--{key.replace('_', '-')}", **value)
+        return parser
+
+    @classmethod
+    def _customize_cli_kwargs(cls, frontend_kwargs):
+        frontend_kwargs["response_role"]["type"] = str
+        return frontend_kwargs
+
+
+def make_arg_parser(parser):
+    parser.add_argument("model_tag", nargs="?")
+    parser.add_argument("--headless", action="store_true", default=False)
+    parser.add_argument("--api-server-count", type=int, default=2)
+    parser = FrontendArgs.add_cli_args(parser)
+    parser = EngineArgs.add_cli_args(parser)
+    return parser
+""",
+    "vllm/config/parallel.py": """\
+class ParallelConfig:
+    tensor_parallel_size: int = Field(default=1, ge=1)
+    data_parallel_size: int = 1
+""",
+    "vllm/config/kernel.py": """\
+class KernelConfig:
+    moe_backend: str = "auto"
+    enable_autotune: bool = False
+""",
+}
+
+
+def write_parser_sources(folder):
+    """A sample's sources/vllm with the parser above in it; its defaults: tensor_parallel_size and data_parallel_size 1,
+    moe_backend "auto"."""
+    for name, text in PARSER_SOURCES.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    return folder
+
+
+def rewritten(folder, file, old, new):
+    text = (folder / file).read_text()
+    assert old in text, old
+    (folder / file).write_text(text.replace(old, new, 1))
+
+
+ENGINE, KERNEL = "vllm/engine/arg_utils.py", "vllm/config/kernel.py"
+
+
+@pytest.mark.parametrize(
+    "option, words, value",
+    [
+        ("moe_backend", ["auto"], "auto"),
+        ("tensor_parallel_size", ["1"], 1),
+        ("data_parallel_size", ["1"], 1),
+        ("no_enable_autotune", [], False),
+        ("api_server_count", ["2"], 2),
+        ("response_role", ["None"], None),
+    ],
+)
+def test_a_default_is_read_from_the_sample_sources(tmp_path, option, words, value):
+    sources = engine_defaults.Sources(write_parser_sources(tmp_path))
+    if (
+        value is None
+    ):  # None is no word of a command: what the engine makes of "None" is not read from a default
+        with pytest.raises(engine_defaults.Unread, match="not the default"):
+            engine_defaults.unprinted(sources, option, words)
+        return
+    proof = engine_defaults.unprinted(sources, option, words)
+    assert (proof["option"], proof["value"]) == (option, value)
+    assert all(re.fullmatch(r"vllm/[\w/]+\.py:\d+", place) for place in proof["sources"]), proof
+    assert len(proof["sources"]) >= 1
+
+
+def test_a_default_names_every_file_and_line_it_was_read_from(tmp_path):
+    sources = engine_defaults.Sources(write_parser_sources(tmp_path))
+    assert engine_defaults.unprinted(sources, "moe_backend", ["auto"])["sources"] == [
+        "vllm/engine/arg_utils.py:14",  # the argument's registration
+        "vllm/config/kernel.py:2",  # the config class's field
+        "vllm/engine/arg_utils.py:4",  # EngineArgs' own field, which refers to it
+    ]
+
+
+def refers(*chain):
+    """Classes A, B, ... whose field each refers to the next, the last one saying the value."""
+    return "".join(f"class {name}:\n    x: str = {value}\n\n\n" for name, value in chain)
+
+
+REFUSED = {
+    "the command gives another value": ("moe_backend", ["triton"], [], "not the default"),
+    "the command gives another number": ("tensor_parallel_size", ["4"], [], "not the default"),
+    "a flag that is not the default": ("enable_autotune", [], [], "not the default"),
+    "a switch that is off without it": ("headless", [], [], "not the default"),
+    "a value written as a variable": ("moe_backend", ["${BACKEND}"], [], "can be held"),
+    "a value written as JSON": ("moe_backend", ["{}"], [], "can be held"),
+    "the field has another name": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, "moe_backend: str", "backend_of_moe: str")],
+        "declares no field moe_backend",
+    ),
+    "the argument has another name": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, '"--moe-backend"', '"--moe-kernel"')],
+        "no argument",
+    ),
+    "the default is an operation": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', '"au" + "to"')],
+        "not a written value",
+    ),
+    "the default is a module's constant": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "AUTO")],
+        "not a written",
+    ),
+    "the default is a call": ("moe_backend", ["auto"], [(KERNEL, '"auto"', "choose()")], "made by a call"),
+    "the default is a factory": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "Field(default_factory=str)")],
+        "made by a call",
+    ),
+    "the field has no default": ("moe_backend", ["auto"], [(KERNEL, ' = "auto"', "")], "no default"),
+    "the default is three references away": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "A.x\n\n\n" + refers(("A", "B.x"), ("B", "C.x"), ("C", '"auto"')))],
+        "more than 2 references",
+    ),
+    "the references go round": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "A.x\n\n\n" + refers(("A", "KernelConfig.moe_backend")))],
+        "refers back",
+    ),
+    "a reference leads nowhere": (
+        "moe_backend",
+        ["auto"],
+        [(KERNEL, '"auto"', "Elsewhere.x")],
+        "no class named",
+    ),
+    "two classes have the name": (
+        "moe_backend",
+        ["auto"],
+        [
+            (
+                KERNEL,
+                "class KernelConfig:",
+                'class KernelConfig:\n    moe_backend: str = "auto"\n\n\nclass KernelConfig:',
+            )
+        ],
+        "2 classes named",
+    ),
+    "add_argument writes another default": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, "**moe_backend_kwargs)", '**{**moe_backend_kwargs, "default": "triton"})')],
+        "different defaults",
+    ),
+    "EngineArgs says another default": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, "moe_backend: str = KernelConfig.moe_backend", 'moe_backend: str = "triton"')],
+        "different defaults",
+    ),
+    "the keywords are given another default": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, 'moe_backend_kwargs["type"] = str', 'moe_backend_kwargs["default"] = "triton"')],
+        "different defaults",
+    ),
+    "the keywords are changed by a call": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, 'moe_backend_kwargs["type"] = str', "moe_backend_kwargs.update(other)")],
+        "by a call",
+    ),
+    "the keywords are handed to a call": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, 'moe_backend_kwargs["type"] = str', "adjust(moe_backend_kwargs)")],
+        "hands the argument's keywords",
+    ),
+    "the parser's default is set afterwards": (
+        "moe_backend",
+        ["auto"],
+        [
+            (
+                ENGINE,
+                "        return parser",
+                '        parser.set_defaults(moe_backend="triton")\n        return parser',
+            )
+        ],
+        "sets defaults",
+    ),
+    "it is registered twice": (
+        "moe_backend",
+        ["auto"],
+        [
+            (
+                ENGINE,
+                "        return parser",
+                '        parser.add_argument("--moe-backend", default="auto")\n        return parser',
+            )
+        ],
+        "more than once",
+    ),
+    "a name is computed": (
+        "moe_backend",
+        ["auto"],
+        [
+            (
+                ENGINE,
+                "        return parser",
+                '        parser.add_argument(f"--{other}", default=1)\n        return parser',
+            )
+        ],
+        "is computed",
+    ),
+    "the file cannot be parsed": (
+        "moe_backend",
+        ["auto"],
+        [(ENGINE, "class EngineArgs:", "class (")],
+        "parsed",
+    ),
+}
+
+
+@pytest.mark.parametrize("option, words, edits, why", REFUSED.values(), ids=REFUSED)
+def test_a_default_that_cannot_be_read_one_way_shows_nothing(tmp_path, option, words, edits, why):
+    folder = write_parser_sources(tmp_path)
+    for file, old, new in edits:
+        rewritten(folder, file, old, new)
+    with pytest.raises(engine_defaults.Unread, match=why):
+        engine_defaults.unprinted(engine_defaults.Sources(folder), option, words)
+
+
+def test_a_sample_without_the_parser_s_sources_shows_nothing(tmp_path):
+    with pytest.raises(engine_defaults.Unread, match="cannot be read"):
+        engine_defaults.unprinted(engine_defaults.Sources(tmp_path), "moe_backend", ["auto"])
+
+
 VLLM_SAID = {
     "model": "'/m'",
     "served_model_name": "['a/b']",
@@ -102,11 +412,29 @@ VLLM_SAID = {
         ("--enforce-eager", 0, 1, []),
         ("--tensor-parallel-size 1", 0, 0, ["tensor_parallel_size=1"]),
         ("--tensor-parallel-size 2", 0, 1, []),
+        ("--moe-backend auto", 0, 0, ["moe_backend=auto"]),
+        ("--moe-backend triton", 0, 1, []),
+        ("--no-enable-autotune", 0, 0, ["no_enable_autotune"]),
     ],
 )
-def test_a_statement_has_to_show_the_command(words, differs, untold, unprinted):
-    got = admission.command_shown("vllm", ["vllm", "serve", "${MODEL}", *words.split()], VLLM_SAID)
+def test_a_statement_has_to_show_the_command(tmp_path, words, differs, untold, unprinted):
+    command = ["vllm", "serve", "${MODEL}", *words.split()]
+    sources, proofs = engine_defaults.Sources(write_parser_sources(tmp_path)), {}
+    got = admission.command_shown("vllm", command, VLLM_SAID, sources=sources, proofs=proofs)
     assert (len(got[0]), len(got[1]), got[2]) == (differs, untold, unprinted), got
+    assert sorted(proofs) == sorted(one.split("=")[0] for one in unprinted)
+
+
+def test_without_the_sources_an_option_that_is_not_printed_shows_nothing():
+    got = admission.command_shown("vllm", ["vllm", "serve", "--tensor-parallel-size", "1"], VLLM_SAID)
+    assert got[1] == ["tensor_parallel_size is not printed"] and got[2] == []
+
+
+def test_sglang_prints_every_argument_so_no_source_stands_in_for_one(tmp_path):
+    sources = engine_defaults.Sources(write_parser_sources(tmp_path))
+    said = {"model_path": "'/m'", "tp_size": "1", "ep_size": "1", "dp_size": "1"}
+    got = admission.command_shown("sglang", ["s", "--moe-backend", "auto"], said, sources=sources)
+    assert "moe_backend is not printed" in got[1] and got[2] == []
 
 
 SGLANG_SAID = {
@@ -319,6 +647,7 @@ PRINTED = {
         "model_path": "/models/a",
         "tensor_parallel_size": 8,
         "tp_size": 8,
+        "dp_size": 1,
         "mem_fraction_static": 0.68,
         "chunked_prefill_size": 16384,
         "cuda_graph_config": {"decode": {"bs": [48]}},
@@ -382,6 +711,62 @@ def run_record(framework, commit, digest, workload, folder):
     return {"outcome": "measured", "workload": workload, "versions": {"A": version}}
 
 
+def listed_traces(manifest):
+    """SGLang's manifest lists its traces, vLLM's lists them by window."""
+    return manifest.get("traces") or [t for window in manifest["windows"] for t in window["traces"]]
+
+
+def trace_edit(path, change):
+    document = json.loads(gzip.decompress(path.read_bytes()))
+    change(document)
+    path.write_bytes(gzip.compress(json.dumps(document).encode(), mtime=0))
+    return path.stat().st_size
+
+
+def of_process(document, pid):
+    """Everything but the kernels, which are under the card's index, is the process's."""
+    for event in document["traceEvents"]:
+        if event.get("cat") != "kernel":
+            event["pid"] = pid
+
+
+def as_each_card_writes(folder, manifest, pids):
+    """The synthetic traces of ``folder`` as the process of each card writes them (``pids``: by rank): its own pid on
+    everything but the kernels, and a CPU operator where the synthetic trace has none, as a real one has. The synthetic
+    graph capture is of rank 0 and states no rank, which a real one does: one of each rank is made of it."""
+
+    def written(source, target, rank):
+        def change(document):
+            mine = document["distributedInfo"]["rank"] if rank is None else rank
+            document.setdefault("distributedInfo", {"world_size": len(pids)})["rank"] = mine
+            of_process(document, pids[mine])
+            events = document["traceEvents"]
+            if not any(event.get("cat") == "cpu_op" for event in events):
+                said = {
+                    "ph": "X",
+                    "cat": "cpu_op",
+                    "name": "stand_in::who",
+                    "pid": pids[mine],
+                    "tid": pids[mine],
+                }
+                events.insert(0, said | {"ts": events[0]["ts"], "dur": 0})
+
+        if source != target:
+            target.write_bytes(source.read_bytes())
+        return trace_edit(target, change)
+
+    for trace in listed_traces(manifest):
+        trace["bytes"] = written(folder / trace["file"], folder / trace["file"], None)
+    captured = []
+    for one in manifest.get("graph_captures") or []:
+        first = folder / one["file"]
+        for rank in reversed(range(len(pids))):  # rank 0's last: it is what the others are made of
+            file = first.with_name(first.name.replace("_rank0.", f"_rank{rank}."))
+            captured.append({"file": str(file.relative_to(folder)), "bytes": written(first, file, rank)})
+    if captured:
+        manifest["graph_captures"] = captured[::-1]
+
+
 def builder(name):
     spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"discover/evidence/tests/{name}.py")
     module = importlib.util.module_from_spec(spec)
@@ -394,6 +779,8 @@ def build(framework, out):
     synthetic = builder("synthetic")
     made = synthetic if framework == "sglang" else builder("synthetic_vllm")
     capture = made.write(out, REPOSITORY)
+    if framework == "vllm":  # what alone shows that an option vLLM did not print is its default
+        write_parser_sources(capture / "sources/vllm")
     (out / "step_time.json").unlink(missing_ok=True)
     commit = synthetic.commit_of(REPOSITORY) or "0" * 40
     workload, concurrency = made.WORKLOAD, 48
@@ -436,11 +823,22 @@ def build(framework, out):
         "target": ["kernel"],
         "groups": [],
     }
-    # one record of each process that ran the model, and one of another process that was asked through a route
-    asked = [
-        (said["pid"], said.get("rank"))
+    # each process that ran the model: its own record, its own card and its own traces
+    models = [
+        said
         for said in check.stated_processes(admission.evidence()[0].load(capture))
+        if said.get("model_process")
     ]
+    for said in models:
+        said.pop("record")
+        own = said | {"world_size": len(models), "cards": [f"uuid-{said['rank']}"], "unread": {}}
+        write_json(capture / f"processes/process.{said['pid']}.json", own)
+    edit(
+        capture / "manifest.json",
+        lambda m: as_each_card_writes(capture, m, {s["rank"]: s["pid"] for s in models}),
+    )
+    # one route record of each, and one of another process that was asked through a route
+    asked = [(said["pid"], said["rank"]) for said in models]
     for pid, rank in [(1, 0), *asked]:
         record = {"pid": pid, "rank": rank, "errors": [], "routes": [route]}
         write_json(capture / f"route_attrs/route_attrs.{pid}.json", record)
@@ -454,11 +852,7 @@ def build(framework, out):
         (point / "client.log").write_text("done\n")
         (folder / "server.log").write_text(arguments(framework, False, 30001) + server_lines(framework, rate))
     plan = {"workload": workload, "concurrency": concurrency, "commit": commit, "aiter_stack": "stack"}
-    cards = sum(
-        bool(said.get("model_process"))
-        for said in check.stated_processes(admission.evidence()[0].load(capture))
-    )
-    write_json(out / "plan.json", plan | {"framework": {"name": framework}, "gpus": cards})
+    write_json(out / "plan.json", plan | {"framework": {"name": framework}, "gpus": len(models)})
     return out
 
 
@@ -483,7 +877,15 @@ def either(request, tmp_path):
     return request.param, Path(shutil.copytree(complete, tmp_path / "out", symlinks=True))
 
 
+def needs_aklr():
+    """Skips where the tree's AKLR cannot load. Admission of a whole sample loads it, which takes torch and pydantic:
+    the shepherd tests' job installs neither, and the job with CPU torch runs these files too."""
+    pytest.importorskip("pydantic")
+    pytest.importorskip("torch")
+
+
 def admit(out):
+    needs_aklr()
     record = out / "admission.json"
     code = admission.main([str(out / "plan.json"), str(out), str(record), "--tree", str(REPOSITORY)])
     document = json.loads(record.read_text())
@@ -601,6 +1003,12 @@ def test_a_complete_sample_passes_all_seven(either):
     # vLLM prints what differs from its default; the one option that cannot be seen so is said to be unproven
     unproven = document["recorded"].get("launch_the_logs_cannot_prove")
     assert unproven == (["tensor_parallel_size=1"] if framework == "vllm" else None)
+    shown = document["recorded"].get("defaults_the_sample_sources_show")
+    if framework == "vllm":
+        assert [(one["option"], one["value"]) for one in shown] == [("tensor_parallel_size", 1)]
+        assert "vllm/config/parallel.py:2" in shown[0]["sources"]
+    else:
+        assert shown is None
 
 
 @needs_parts
@@ -702,11 +1110,14 @@ def no_record_of_one_process(out):
 
 
 def model_record(change):
-    """The runtime record of one process that ran the model."""
+    """The records of one process that ran the model: the preflight's of it and its own."""
 
     def apply(out):
         def last(document):
-            change([said for said in document["processes"] if said.get("model_process")][-1])
+            said = [said for said in document["processes"] if said.get("model_process")][-1]
+            own = out / f"capture/processes/process.{said['pid']}.json"
+            change(said)
+            edit(own, change)
 
         edit(out / "capture/server/preflight/runtime_check.json", last)
 
@@ -717,6 +1128,7 @@ def model_process_gone(out):
     def drop(document):
         models = [said for said in document["processes"] if said.get("model_process")]
         document["processes"].remove(models[-1])
+        (out / f"capture/processes/process.{models[-1]['pid']}.json").unlink()
 
     edit(out / "capture/server/preflight/runtime_check.json", drop)
 
@@ -835,6 +1247,30 @@ def test_every_check_has_a_sample_it_keeps_out():
 
 @needs_parts
 @pytest.mark.parametrize(
+    "file, old, new, why",
+    [
+        ("vllm/config/parallel.py", "tensor_parallel_size: int", "tp: int", "declares no field"),
+        ("vllm/config/parallel.py", "default=1, ge=1", "default=2, ge=1", "not the default"),
+        ("vllm/config/parallel.py", "Field(default=1, ge=1)", "len(devices)", "made by a call"),
+        ("vllm/engine/arg_utils.py", None, None, "cannot be read"),
+    ],
+)
+def test_an_option_vllm_did_not_print_needs_the_sample_s_sources(
+    complete_vllm, tmp_path, file, old, new, why
+):
+    out = Path(shutil.copytree(complete_vllm, tmp_path / "out", symlinks=True))
+    if old is None:
+        (out / "capture/sources/vllm" / file).unlink()
+    else:
+        rewritten(out / "capture/sources/vllm", file, old, new)
+    said, noted = one_check(admission.baseline_present, out)
+    # the manifest, written where the option was accepted, is said to disagree as well
+    assert "cannot be verified: " in said and "tensor_parallel_size is not printed" in said, said
+    assert why in said and "defaults_the_sample_sources_show" not in noted, said
+
+
+@needs_parts
+@pytest.mark.parametrize(
     "said",
     [
         "{}",
@@ -850,7 +1286,10 @@ def test_statements_that_show_nothing_are_not_alike(either, said):
     for log in all_logs(out):
         restate(log, said)
     code, _, failed, rows = admit(out)
-    assert (code, failed) == (3, {"baseline_present"}), {name: rows[name]["why"] for name in failed}
+    # of several cards the capture check reads the server's statement too, for its data parallel size
+    assert code == 3 and {"baseline_present"} <= failed <= {"baseline_present", "capture_check"}, {
+        name: rows[name]["why"] for name in failed
+    }
     assert "cannot be verified" in rows["baseline_present"]["why"]
 
 
@@ -1100,3 +1539,219 @@ def test_without_a_plan_that_settles_the_sample_nothing_is_judged(tmp_path):
     ]
     assert admission.main(arguments_) == 2
     assert not (tmp_path / "admission.json").exists()
+
+
+def record_files(out):
+    return sorted(
+        out.glob("capture/processes/process.*.json"), key=lambda path: json.loads(path.read_text())["rank"]
+    )
+
+
+def records(*changes):
+    """Each change to the own record of the process of its rank."""
+
+    def apply(out):
+        for path, change in zip(record_files(out), changes):
+            if change:
+                edit(path, change)
+
+    return apply
+
+
+def says(**values):
+    return lambda record: record.update(values)
+
+
+def listing(change):
+    def apply(out):
+        def on(manifest):
+            change(out / "capture", manifest)
+
+        edit(out / "capture/manifest.json", on)
+
+    return apply
+
+
+def first_listing(manifest):
+    """The traces of one phase and kind of window."""
+    if "traces" in manifest:
+        phase = manifest["traces"][0]["phase"]
+        return manifest["traces"], [t for t in manifest["traces"] if t["phase"] == phase]
+    return manifest["windows"][0]["traces"], manifest["windows"][0]["traces"]
+
+
+def a_trace_not_listed(folder, manifest):
+    listed, group = first_listing(manifest)
+    listed.remove(group[-1])
+
+
+def one_file_listed_twice(folder, manifest):
+    _, group = first_listing(manifest)
+    group[-1].update(file=group[0]["file"], bytes=group[0]["bytes"])
+
+
+def one_cards_trace_copied_as_anothers(folder, manifest):
+    _, group = first_listing(manifest)
+    (folder / group[-1]["file"]).write_bytes((folder / group[0]["file"]).read_bytes())
+    group[-1]["bytes"] = group[0]["bytes"]
+
+
+def one_cards_trace_passed_off_as_anothers(folder, manifest):
+    """The copy says the other's rank; its events are still under the first's pid."""
+    _, group = first_listing(manifest)
+    path = folder / group[-1]["file"]
+    rank = json.loads(gzip.decompress(path.read_bytes()))["distributedInfo"]["rank"]
+    path.write_bytes((folder / group[0]["file"]).read_bytes())
+    group[-1]["bytes"] = trace_edit(path, lambda document: document["distributedInfo"].update(rank=rank))
+
+
+def ranks_swapped_in_the_listing(folder, manifest):
+    """The files stay as written. A listing without ranks gives them in the files' names, which are swapped instead."""
+    _, group = first_listing(manifest)
+    one, other = group[:2]
+    if "rank" in one:
+        one["rank"], other["rank"] = other["rank"], one["rank"]
+        return
+    paths = [folder / trace["file"] for trace in (one, other)]
+    held = [path.read_bytes() for path in paths]
+    for path, content in zip(paths, reversed(held)):
+        path.write_bytes(content)
+    one["bytes"], other["bytes"] = other["bytes"], one["bytes"]
+
+
+def a_trace_of_an_unknown_process(folder, manifest):
+    listed, group = first_listing(manifest)
+    source = folder / group[0]["file"]
+    other = source.with_name(f"extra_{source.name}")
+    other.write_bytes(source.read_bytes())
+    size = trace_edit(other, lambda document: of_process(document, 999))
+    listed.append(group[0] | {"file": str(other.relative_to(folder)), "bytes": size})
+
+
+def in_two_traces(change):
+    """``change(one document, the other's)`` to the first two traces of one phase and kind of window."""
+
+    def apply(folder, manifest):
+        _, group = first_listing(manifest)
+        paths = [folder / trace["file"] for trace in group[:2]]
+        documents = [json.loads(gzip.decompress(path.read_bytes())) for path in paths]
+        change(*documents)
+        for trace, path, document in zip(group, paths, documents):
+            path.write_bytes(gzip.compress(json.dumps(document).encode(), mtime=0))
+            trace["bytes"] = path.stat().st_size
+
+    return apply
+
+
+def ranks_swapped_in_the_files(first, second):
+    one, other = first["distributedInfo"], second["distributedInfo"]
+    one["rank"], other["rank"] = other["rank"], one["rank"]
+
+
+def no_distributed_info(first, second):
+    del first["distributedInfo"]
+
+
+def another_record_of_a_model_process(out):
+    said = json.loads(record_files(out)[0].read_text())
+    write_json(out / "capture/processes/process.999.json", said | {"pid": 999, "cards": ["uuid-other"]})
+
+
+def route_ranks_swapped(out):
+    one, other = sorted(out.glob("capture/route_attrs/route_attrs.*.json"))[-2:]
+    ranks = [json.loads(path.read_text())["rank"] for path in (one, other)]
+    for path, rank in zip((one, other), reversed(ranks)):
+        edit(path, says(rank=rank))
+
+
+def two_worlds_joined(out):
+    """Two worlds of half the cards, under a server that says it was given no data parallel size."""
+    paths = record_files(out)
+    half = len(paths) // 2
+    for number, path in enumerate(paths):
+        edit(path, says(world_size=half, rank=number % half))
+
+
+def records_gone(out):
+    shutil.rmtree(out / "capture/processes")
+
+
+NOT_ONE_PROCESS_A_CARD = [
+    (lambda out: record_files(out)[-1].unlink(), "capture_check", "left no record of its own"),
+    (records_gone, "capture_check", "left no record of its own"),
+    (another_record_of_a_model_process, "capture_check", "processes have a record"),
+    (records(None, says(rank=0)), "capture_check", "say the ranks"),
+    (records(None, says(rank=None)), "capture_check", "says no rank"),
+    (records(None, says(rank="1")), "capture_check", "says no rank"),
+    (records(None, says(rank=True)), "capture_check", "says no rank"),
+    (records(None, says(world_size=1)), "capture_check", "say world sizes"),
+    (records(None, lambda r: r.pop("world_size")), "capture_check", "says no world size"),
+    (two_worlds_joined, "capture_check", "data parallel size"),
+    (records(says(cards=None)), "capture_check", "does not say which card"),
+    (records(says(cards=[])), "capture_check", "does not say which card"),
+    (records(says(cards=["uuid-0", "uuid-other"])), "capture_check", "held 2 cards"),
+    (records(None, says(cards=["uuid-0"])), "capture_check", "ran on one card"),
+    (listing(a_trace_not_listed), "capture_check", "files for"),
+    (listing(one_file_listed_twice), "capture_check", "files for"),
+    (listing(one_cards_trace_copied_as_anothers), "capture_check", "says rank 0"),
+    (listing(one_cards_trace_passed_off_as_anothers), "capture_check", "(pid, rank)"),
+    (listing(a_trace_of_an_unknown_process), "capture_check", "files for"),
+    (listing(in_two_traces(ranks_swapped_in_the_files)), "capture_check", "rank"),
+    (listing(in_two_traces(no_distributed_info)), "capture_check", "does not say its rank"),
+    (listing(ranks_swapped_in_the_listing), "capture_check", "is listed as rank"),
+    (route_ranks_swapped, "route_record", "and the process's record"),
+]
+
+
+@needs_parts
+@pytest.mark.parametrize("framework", ["sglang", "vllm"])
+@pytest.mark.parametrize("change, failing, why", NOT_ONE_PROCESS_A_CARD)
+def test_of_several_cards_every_record_is_one_process_a_card(
+    request, tmp_path, framework, change, failing, why
+):
+    built = request.getfixturevalue("complete" if framework == "sglang" else "complete_vllm")
+    out = Path(shutil.copytree(built, tmp_path / "out", symlinks=True))
+    change(out)
+    code, _, failed, rows = admit(out)
+    assert code == 3 and failing in failed and why in rows[failing]["why"], rows.get(failing)
+
+
+@needs_parts
+def test_of_several_cards_every_graph_is_captured_once_by_each(complete, tmp_path):
+    out = Path(shutil.copytree(complete, tmp_path / "out", symlinks=True))
+    edit(out / "capture/manifest.json", lambda m: m["graph_captures"].pop())
+    code, _, failed, rows = admit(out)
+    assert code == 3 and failed == {"capture_check"} and "captures of" in rows["capture_check"]["why"]
+
+
+def one_card(out):
+    edit(out / "plan.json", says(gpus=1))
+
+
+def no_card_and_no_rank(out):
+    for path in record_files(out):
+        edit(path, says(cards=None, rank=None, world_size=None))
+
+
+def only_the_preflights_records(out):
+    records_gone(out)
+
+
+def with_processes_that_ran_no_model(out):
+    for number in (1, 2):
+        said = {"pid": 900 + number, "model_process": False}
+        write_json(out / f"capture/processes/process.{900 + number}.json", said)
+
+
+@needs_parts
+@pytest.mark.parametrize("framework", ["sglang", "vllm"])
+@pytest.mark.parametrize(
+    "change", [no_card_and_no_rank, only_the_preflights_records, with_processes_that_ran_no_model]
+)
+def test_of_one_card_no_record_has_to_say_its_card_or_rank(request, tmp_path, framework, change):
+    built = request.getfixturevalue("complete" if framework == "sglang" else "complete_vllm")
+    out = Path(shutil.copytree(built, tmp_path / "out", symlinks=True))
+    one_card(out)
+    change(out)
+    code, _, failed, rows = admit(out)
+    assert code == 0 and not failed, {name: rows[name]["why"] for name in failed}

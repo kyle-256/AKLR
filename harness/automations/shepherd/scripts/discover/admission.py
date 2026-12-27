@@ -29,7 +29,9 @@ only the first passes:
   - the baseline is the two measured runs 1-A and 2-A, each with its server log and a result with every request done
   - the commands and the environments the two runs recorded are the same
   - what each server printed of itself shows the command it was started with, option by option; a value written as
-    ${...} or as JSON only has to be there
+    ${...} or as JSON only has to be there. vLLM leaves out an option whose value is its default: such an option passes
+    only where the sample's own vLLM sources give that value as the default (engine_defaults.py), and the record says
+    which files and lines, since the logs cannot show it
   - the captured server and each measured one printed the same, but for the arguments listed below
 The served AITER is held against three records: the dependency check made before dispatch (preflight.json), the one
 made on the machine before anything was installed (manifest.json, aiter.dependency_check) and what was found installed
@@ -45,6 +47,7 @@ Exit codes: 0 admitted; 3 a check did not pass; 2 it cannot be judged (no readab
 
 import argparse
 import ast
+import collections
 import hashlib
 import json
 import os
@@ -52,9 +55,8 @@ import re
 import sys
 from pathlib import Path
 
-from discover import gates, registry, verdicts
+from discover import engine_defaults, evidence_modules, gates, registry, verdicts
 
-HERE = Path(__file__).resolve().parent
 # the measured runs a baseline is made of
 RUNS = ("1-A", "2-A")
 # the line each server prints its arguments on
@@ -111,14 +113,15 @@ REWRITTEN = {"vllm": set(), "sglang": {"mem_fraction_static"}}
 GEMMA4_DRAFTS = {"Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM"}
 # the algorithms, as printed, whose handler makes the draft tokens the steps and one where top-k is one
 LINEAR_WIDTH = {"'EAGLE'", "'EAGLE3'", "'STANDALONE'"}
-# options vLLM leaves out because the command gives their default: the log cannot prove them, and the record says so
-UNPRINTED = {"vllm": {"tensor_parallel_size": ["1"]}, "sglang": {}}
 # a quoted string, or the text an object prints of itself (<...>), in the order they come
 TOKENS = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|<(?:[^<>]|<[^<>]*>)*>""")
 COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 # a run's own copy of the version it serves, the one path that differs between two runs by where they were made
 RUN_COPY = re.compile(r"/.*/work/(versions/\w+)")
 ROUTE_ATTRS = "route_attrs.*.json"
+PROCESS_RECORDS = "processes/process.*.json"
+# the events of a trace that the process's own threads record, under its pid; a card's are under the card's index
+HOST_EVENTS = {"cpu_op", "cuda_driver", "cuda_runtime", "python_function", "user_annotation"}
 
 
 class Unjudged(Exception):
@@ -135,18 +138,13 @@ def need(met, why):
 
 
 def evidence():
-    """The modules of the evidence check, which import each other by plain name."""
-    folder = HERE / "evidence"
+    """The modules of the evidence check (evidence_modules.py: under names of their own)."""
+    folder = evidence_modules.FOLDER
     if not (folder / "check.py").is_file():
         raise Unjudged(
             f"{folder} holds no evidence check: the tree of discover has to hold discover/evidence"
         )
-    sys.path.insert(0, str(folder))
-    import capture
-    import check
-    import route_record
-
-    return capture, check, route_record
+    return evidence_modules.load("capture", "check", "route_record")
 
 
 def read(path):
@@ -301,9 +299,11 @@ def other_spellings(framework, name, word, said):
     return []
 
 
-def command_shown(framework, command, said, draft=None):
+def command_shown(framework, command, said, draft=None, sources=None, proofs=None):
     """How far a server's statement shows that it was started with ``command``: (what it contradicts, what it cannot
-    show, what the command gives that the statement cannot prove: not printed, or put over by the engine)."""
+    show, what the command gives that the statement cannot prove: not printed, or put over by the engine). ``sources``:
+    the sample's vLLM sources, which alone can show that an option vLLM did not print is its default; ``proofs`` is
+    filled with where they show it."""
     differs, untold, unprinted = [], [], []
     for names in REQUIRED[framework]:
         if all(said.get(name) in (None, "None", "''") for name in names):
@@ -318,10 +318,18 @@ def command_shown(framework, command, said, draft=None):
         if name is None and not words and option.startswith("no_"):
             name, off = field_of(framework, option[3:], said), True
         if name not in said:
-            if option in UNPRINTED[framework] and words == UNPRINTED[framework][option]:
-                unprinted.append(f"{option}={words[0]}")
-            else:
+            # only vLLM leaves an argument out, where it is the default; SGLang prints every one
+            if framework != "vllm" or sources is None:
                 untold.append(f"{option} is not printed")
+                continue
+            try:
+                proof = engine_defaults.unprinted(sources, option, words)
+            except engine_defaults.Unread as why:
+                untold.append(f"{option} is not printed, and {why}")
+                continue
+            unprinted.append(f"{option}={' '.join(words)}" if words else option)
+            if proofs is not None:
+                proofs[option] = proof
             continue
         if name in REWRITTEN[framework] or any("${" in word or word.startswith(("{", "[")) for word in words):
             continue
@@ -479,14 +487,17 @@ def baseline_present(run):
     repetitions = measured_runs(run, differs, untold)
     servers = [("the captured server", run.out / "capture/server/server.log", command)]
     servers += [(path.name, path / "server.log", their_command) for path in repetitions]
-    said = {}
+    said, proofs = {}, {}
+    sources = engine_defaults.Sources(run.out / "capture/sources/vllm") if run.framework == "vllm" else None
     for name, log, started in servers:
         try:
             said[name] = server_arguments(run.framework, log)
         except Failed as failed:
             untold.append(f"{name}: {failed}")
             continue
-        against, unknown, left_out = command_shown(run.framework, started, said[name], draft_config(run))
+        against, unknown, left_out = command_shown(
+            run.framework, started, said[name], draft_config(run), sources, proofs
+        )
         differs += [f"{name}: {one}" for one in against]
         untold += [f"{name}: {one}" for one in unknown]
         unprinted |= set(left_out)
@@ -506,6 +517,8 @@ def baseline_present(run):
 
     if unprinted:
         run.recorded["launch_the_logs_cannot_prove"] = sorted(unprinted)
+    if proofs:  # engine defaults: the logs cannot show them, the sample's own sources do
+        run.recorded["defaults_the_sample_sources_show"] = [proofs[option] for option in sorted(proofs)]
     agreed(differs, untold)
     return f"{len(repetitions)} repetitions, launched and served alike", {"repetitions": len(repetitions)}
 
@@ -611,18 +624,156 @@ def cards_of(run):
 
 
 def model_processes(run, sample):
-    """What each process that ran the model said of itself. Of a plan of more than one card each says its rank."""
+    """Every record that says a process ran the model: the preflight's and the process's own."""
     models = [said for said in run.check.stated_processes(sample) if said.get("model_process") is True]
     need(models, "cannot be verified: the sample names no process that ran the model")
     need(
         all(type(said.get("pid")) is int for said in models),
         "cannot be verified: a process that ran the model has no pid",
     )
-    need(
-        cards_of(run) == 1 or all(type(said.get("rank")) is int for said in models),
-        f"cannot be verified: the plan takes {cards_of(run)} cards, and a process that ran the model says no rank",
-    )
     return models
+
+
+def own_records(run, sample):
+    """{pid: record} of the processes that ran the model, from each one's own record. Of a plan of several cards these
+    alone say a process's rank, world size and card: the preflight's record of it says less."""
+    takes = f"the plan takes {cards_of(run)} cards"
+    own = {}
+    for path in sorted(sample.root.glob(PROCESS_RECORDS)):
+        said = read(path)
+        if said.get("model_process") is True:
+            pid = said.get("pid")
+            need(type(pid) is int, f"cannot be verified: {path.name} has no pid")
+            need(pid not in own, f"two records say they are of the process {pid}")
+            own[pid] = said
+    missing = sorted({said["pid"] for said in model_processes(run, sample)} - set(own))
+    need(
+        not missing,
+        f"cannot be verified: {takes}, and the model process {', '.join(map(str, missing))} left no record of its own",
+    )
+    for pid, said in own.items():
+        need(
+            type(said.get("rank")) is int,
+            f"cannot be verified: {takes}, and the model process {pid} says no rank",
+        )
+    return own
+
+
+def parallel_of(run):
+    """(data parallel size, whether attention is data parallel), as the profiled server said it was given them."""
+    said = server_arguments(run.framework, run.out / "capture/server/server.log")
+    # vLLM prints only what is not the default, SGLang every field
+    name, default = ("data_parallel_size", "1") if run.framework == "vllm" else ("dp_size", None)
+    try:
+        size = int(said.get(name, default))
+        attention = said.get("enable_dp_attention") == "True" or int(said.get("attn_dp_size", "1")) > 1
+    except (TypeError, ValueError):
+        raise Failed(f"cannot be verified: the server does not say its {name}") from None
+    need(size >= 1, f"cannot be verified: the server says its {name} is {size}")
+    return size, attention
+
+
+def one_card_each(run, own):
+    """(world size) where the processes are one a card: as many as the plan takes cards, each on one card and no two
+    on the same, ranked 0..world-1 once in each of the server's data parallel copies."""
+    cards = cards_of(run)
+    takes = f"the plan takes {cards} cards"
+    need(len(own) == cards, f"{takes}, and {len(own)} processes have a record of running the model")
+    held = {}
+    for pid, said in sorted(own.items()):
+        on = said.get("cards")
+        need(
+            isinstance(on, list) and on and all(isinstance(one, str) and one for one in on),
+            f"cannot be verified: the model process {pid} does not say which card it ran on",
+        )
+        need(len(on) == 1, f"the model process {pid} held {len(on)} cards: {', '.join(on)}")
+        need(on[0] not in held, f"the processes {held.get(on[0])} and {pid} ran on one card, {on[0]}")
+        held[on[0]] = pid
+    need(
+        all(type(said.get("world_size")) is int and said["world_size"] >= 1 for said in own.values()),
+        "cannot be verified: a process that ran the model says no world size",
+    )
+    worlds = sorted({said["world_size"] for said in own.values()})
+    need(len(worlds) == 1, f"the processes say world sizes {worlds}")
+    world = worlds[0]
+    copies, attention = parallel_of(run)
+    need(
+        world * copies == cards or (attention and world == cards),
+        f"{takes}, the processes say a world of {world} and the server a data parallel size of {copies}",
+    )
+    ranks = collections.Counter(said["rank"] for said in own.values())
+    need(
+        ranks == {rank: cards // world for rank in range(world)},
+        f"the processes of a world of {world} say the ranks {sorted(ranks.elements())}",
+    )
+    return world
+
+
+def who_of(path):
+    """(rank, world size, pids of the host's events) as the trace itself says them, or why it cannot be read."""
+    capture, _, _ = evidence()
+    try:
+        events, meta = capture.read_events(path)
+        info = meta.get("distributedInfo") or {}
+        pids = {e.get("pid") for e in events if e.get("cat") in HOST_EVENTS and e.get("ph") == "X"}
+        return info.get("rank"), info.get("world_size"), sorted(pids, key=str)
+    except (capture.Unreadable, AttributeError, TypeError) as error:
+        return f"{type(error).__name__}: {error}"
+
+
+def trace_groups(sample):
+    """{what was recorded once on every card: [(the rank the listing gives or None, path)]}: each phase's traces of
+    each kind of window, and each graph's captures."""
+    groups = {}
+    for kind, listed in (("timed", sample.traces), ("stacks", sample.evidence)):
+        for phase, traces in listed.items():
+            groups[f"{phase} {kind} traces"] = [(one["rank"], one["path"]) for one in traces]
+    for one in sample.captures:
+        name = str(one["path"].relative_to(sample.root))
+        rank = re.search(r"rank(\d+)", one["path"].name)
+        group = groups.setdefault(f"captures of {re.sub(r'rank[0-9]+', 'rank*', name)}", [])
+        group.append((int(rank[1]) if rank else None, one["path"]))
+    return groups
+
+
+def card_records(run, sample):
+    """Of a plan of several cards: the process records name one process a card, and every phase's traces of each kind
+    of window and every graph's captures are one of each of those processes, under its rank. Rank and pid are read
+    from the trace itself, not from the listing or the file's name."""
+    own = own_records(run, sample)
+    world = one_card_each(run, own)
+    expected = collections.Counter((pid, said["rank"]) for pid, said in own.items())
+    groups = trace_groups(sample)
+    need(groups, "cannot be verified: the sample lists no trace")
+    paths = sorted({path for group in groups.values() for _, path in group})
+    _, check, _ = evidence()
+    said = dict(zip(paths, check.parallel.each(who_of, paths)))
+    for what, group in groups.items():
+        need(
+            len({path for _, path in group}) == len(group) == len(own),
+            f"{what}: {len({path for _, path in group})} files for {len(own)} processes",
+        )
+        seen = collections.Counter()
+        for listed, path in group:
+            name = path.name
+            need(not isinstance(said[path], str), f"cannot be verified: {name} cannot be read: {said[path]}")
+            rank, size, pids = said[path]
+            need(
+                type(rank) is int and type(size) is int,
+                f"cannot be verified: {name} does not say its rank and world size",
+            )
+            need(size == world, f"{name} says a world of {size}, and the processes one of {world}")
+            need(listed is None or listed == rank, f"{name} is listed as rank {listed} and says rank {rank}")
+            need(
+                len(pids) == 1 and type(pids[0]) is int,
+                f"cannot be verified: the host's events of {name} are of the processes {pids}",
+            )
+            seen[pids[0], rank] += 1
+        need(
+            seen == expected,
+            f"{what}: they are of (pid, rank) {sorted(seen.elements())}, and the process records say "
+            f"{sorted(expected.elements())}",
+        )
 
 
 def served_processes(run):
@@ -658,6 +809,8 @@ def capture_check(run):
     run.recorded["aiter"] = aiter
     agreed(*aiter_account(run, aiter))
     served_processes(run)
+    if cards_of(run) > 1:
+        card_records(run, run.capture.load(run.out / "capture"))
     document, loaded = evidence_check(run)
     found = [row for row in document["problems"] if row["id"] != "kernel-records"]
     need(not found, "; ".join(f"[{row['id']}] {row['what']}" for row in found))
@@ -749,14 +902,21 @@ def route_record(run):
         f"{name}: {one}" for name, record in records.items() for one in record["errors"]
     )
     sample = run.capture.load(run.out / "capture")
-    for pid in [said["pid"] for said in model_processes(run, sample)]:
+    own = own_records(run, sample) if cards_of(run) > 1 else {}
+    for pid in sorted({said["pid"] for said in model_processes(run, sample)}):
         name = f"route_attrs.{pid}.json"
         need(name in records, f"cannot be verified: the model process {pid} left no {name}")
         need(records[name].get("pid") == pid, f"cannot be verified: {name} is not of the process {pid}")
-        need(
-            cards_of(run) == 1 or type(records[name].get("rank")) is int,
-            f"cannot be verified: the plan takes {cards_of(run)} cards, and {name} says no rank",
-        )
+        if own:
+            rank = records[name].get("rank")
+            need(
+                type(rank) is int,
+                f"cannot be verified: the plan takes {cards_of(run)} cards, and {name} says no rank",
+            )
+            need(
+                rank == own[pid]["rank"],
+                f"{name} says rank {rank}, and the process's record {own[pid]['rank']}",
+            )
     phases = sorted(sample.traces)
     documents = [run.routes.document(folder, run.out / "capture/manifest.json", phase) for phase in phases]
     numbers = {"files": len(files), "routes": max(len(d["routes"]) for d in documents)}

@@ -71,6 +71,7 @@ placeholders). The pack does not choose which level is right.
 | `from[]` | which records these arguments come from |
 | `taken[].points[].tensor_attrs` | attributes put on the tensors before asking, where a layout variant of the contract declares them; a trace does not record them, so both are asked |
 | `taken[].points[].not_in_sample` | values the status depends on that the sample does not hold, each with `value` and `default`: read the real value from the route's source and the call site |
+| `taken[].schemas_of_contract[]` | every schema file of the contract, with its number of points and how many of them carry a passed measurement; `declared_only` marks one without kernel sources, which only declares a scenario and serves nothing |
 | `contracts_tried`, `could_not_be_asked`, `unread` | how many were asked, which could not be, and why |
 
 Read `points[].point.status` together with `attrs`, `tensor_attrs` and `not_in_sample`: a `usable` status under one

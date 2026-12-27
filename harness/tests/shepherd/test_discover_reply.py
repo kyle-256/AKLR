@@ -199,11 +199,11 @@ def analysed_on(tmp_path, monkeypatch, listed, asked, fault=None, analysed=None,
     for name in ("check_parts", "check_model", "check_sample"):
         monkeypatch.setattr(job, name, lambda *given: None)
 
-    def evidence(command, **options):
-        ran.append(command)
-        return subprocess.CompletedProcess(command, 0, "", "")
+    def evidence(command, reads, target, *given):
+        ran.append(command(target))
+        return subprocess.CompletedProcess(ran[-1], 0, "", "")
 
-    monkeypatch.setattr(job.subprocess, "run", evidence)
+    monkeypatch.setattr(job.sandbox, "apart", evidence)
     monkeypatch.setattr(job, "stack_aiter_fault", lambda tree, directory: fault)
 
     def analyse(about, entry, *given):

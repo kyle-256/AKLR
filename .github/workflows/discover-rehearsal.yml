@@ -65,6 +65,9 @@ jobs:
       - run: |
           python -m pip install pyyaml packaging numpy pydantic==2.13.4
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      # The job's own programs run in a user namespace of their own, and this image's AppArmor grants an ordinary
+      # user's namespace nothing. The machine is thrown away after the job.
+      - run: sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
           rc=0
           python3 -m discover.demo --out "$RUNNER_TEMP/rehearsal" || rc=$?

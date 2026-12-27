@@ -622,6 +622,8 @@ def schema_states(contracts, root, used):
                 {
                     "schema": s["path"],
                     "from_measured_dir": s["path"] in used,
+                    # without kernel sources a schema only declares a scenario: its points have no kernel to measure
+                    "declared_only": not (d.get("kernel") or {}).get("sources"),
                     "points": [
                         {"axes": w.get("axes"), "accuracy": w.get("accuracy"), "speedup": w.get("speedup")}
                         for w in d.get("workloads") or []
@@ -726,6 +728,7 @@ def contracts_said(answers, natives, name, states, root):
                             "points_measured_passed": sum(p["accuracy"] == "passed" for p in s["points"]),
                             "from_measured_dir": s["from_measured_dir"],
                         }
+                        | ({"declared_only": True} if s["declared_only"] else {})
                         for s in states.get(contract, [])
                     ],
                 }

@@ -324,7 +324,8 @@ def test_the_checker_is_told_of_the_other_aiter_and_the_agents_are_not(tmp_path,
 @pytest.mark.parametrize("told", [[], ["--stack-aiter", "/b"]])
 def test_both_programs_of_the_checker_get_it(tmp_path, monkeypatch, program, told):
     ran = []
-    monkeypatch.setattr(run.subprocess, "run", lambda command, **_: ran.append(command) or NOTHING)
+    apart = lambda command, reads, target, *_: ran.append(command(target)) or NOTHING  # noqa: E731
+    monkeypatch.setattr(run.sandbox, "apart", apart)
     stage = SimpleNamespace(inputs=tmp_path / "in", stack_aiter=told)
     (tmp_path / "answers").mkdir()
     if program == "merge":

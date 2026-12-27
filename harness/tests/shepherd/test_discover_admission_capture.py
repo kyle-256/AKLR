@@ -27,7 +27,7 @@ pytest.importorskip(
 
 import test_discover_admission as beside  # noqa: E402
 import test_discover_capture as harness  # noqa: E402
-from discover import admission, capture  # noqa: E402
+from discover import admission, capture, engine_defaults  # noqa: E402
 
 PROCESS_RECORD = REPOSITORY / "benchmarks/workload/process_record"
 
@@ -117,27 +117,34 @@ def printed(framework, beside):
     return BASE[framework] | beside
 
 
+@pytest.fixture(scope="module")
+def sources(tmp_path_factory):
+    """A vLLM sample's sources with the parser, for an option that vLLM does not print."""
+    return engine_defaults.Sources(beside.write_parser_sources(tmp_path_factory.mktemp("sources")))
+
+
 @pytest.mark.parametrize("framework, words, beside, good", pairs())
-def test_admission_reads_a_statement_as_it_is_meant(framework, words, beside, good):
+def test_admission_reads_a_statement_as_it_is_meant(sources, framework, words, beside, good):
     command = [*SERVE[framework].split(), *words.split()]
     said = {name: repr(value) for name, value in printed(framework, beside).items()}
-    differs, untold, _ = admission.command_shown(framework, command, said)
+    differs, untold, _ = admission.command_shown(framework, command, said, sources=sources)
     assert (not differs and not untold) is good, (differs, untold)
 
 
-def unproven_by_admission(framework, command, said, draft=None):
+def unproven_by_admission(framework, command, said, sources=None, draft=None):
     shown = {name: repr(value) for name, value in said.items()}
-    return sorted(one.split("=")[0] for one in admission.command_shown(framework, command, shown, draft)[2])
+    found = admission.command_shown(framework, command, shown, draft, sources)
+    return sorted(one.split("=")[0] for one in found[2])
 
 
 @pytest.mark.parametrize("framework, words, beside, good", pairs())
-def test_the_sampling_program_reads_it_the_same(tmp_path, framework, words, beside, good):
+def test_the_sampling_program_reads_it_the_same(tmp_path, sources, framework, words, beside, good):
     command = [*SERVE[framework].split(), *words.split()]
     said = printed(framework, beside)
     result = harness.compared(tmp_path, said, said, said, command=command, framework=framework)
     assert (result["verdict"] == "same") is good, result
     if good:
-        assert result["unproven"] == unproven_by_admission(framework, command, said)
+        assert result["unproven"] == unproven_by_admission(framework, command, said, sources)
 
 
 # the architectures of the draft's config.json, what the server states for NEXTN, whether that is the command's
@@ -295,7 +302,19 @@ class Evidence(harness.Sampling):
             )
             main = capture.main
             self.monkeypatch.setattr(capture, "main", lambda argv: main([*argv, "--grant", str(grant)]))
-        return super().run()
+        code = super().run()
+        if code == 0:
+            self._leave_out(self.out / "capture")
+        return code
+
+    def _leave_out(self, folder):
+        """A trace or the route records go from the finished sample: the sampling program writes none without them."""
+        if self.left_out == "a trace":  # SGLang's manifest lists its traces, vLLM's lists them by window
+            manifest = json.loads((folder / "manifest.json").read_text())
+            listed = manifest.get("traces") or [t for window in manifest["windows"] for t in window["traces"]]
+            (folder / listed[-1]["file"]).unlink()
+        if self.left_out == "route record":
+            shutil.rmtree(folder / "route_attrs")
 
     def _call(self, real, argv, log, env, cwd, seconds):
         if argv[1:4] != ["-B", "-m", "workload"]:
@@ -321,7 +340,8 @@ class Evidence(harness.Sampling):
         """A server's log: its statement of its arguments, then the lines of its batches."""
         launched = results["versions"]["A"]["launch"]["command"]
         if self.framework == "sglang":
-            said = harness.stated(launched) | {"port": 30000 + start, "random_seed": start}
+            # SGLang prints every field it holds, the defaults too
+            said = {"dp_size": 1} | harness.stated(launched) | {"port": 30000 + start, "random_seed": start}
             said |= {"enable_profile_cuda_graph": probes, "admin_api_key": "<redacted>" if probes else None}
         else:
             said = vllm_statement(launched) | {"port": 30000 + start}
@@ -334,6 +354,8 @@ class Evidence(harness.Sampling):
     def _profile(self, out, work):
         written = self._synthetic().write(self.root / "synthetic", self.tree)
         shutil.copytree(written, out)
+        if self.framework == "vllm":  # the served sources hold the parser, whose defaults admission reads
+            beside.write_parser_sources(out / "sources/vllm")
         results = self._results(work, "captured")
         profiled = {"arguments": [], "env": {"TORCH_PROFILER_DIR": str(out / "traces")}}
         if self.framework == "sglang":
@@ -345,9 +367,8 @@ class Evidence(harness.Sampling):
         for window in manifest["windows"]:
             window |= {"started_at": "2026-12-27T00:00:10Z", "exported_at": "2026-12-27T00:00:15Z"}
         (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
-        if self.left_out == "a trace":  # SGLang's manifest lists its traces, vLLM's lists them by window
-            listed = manifest.get("traces") or [t for window in manifest["windows"] for t in window["traces"]]
-            (out / listed[-1]["file"]).unlink()
+        beside.as_each_card_writes(out, manifest, [11 + rank for rank in range(self.plan["gpus"])])
+        (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
 
         # what the real server's model process records, as the sampling program's test writes it for SGLang
         identity = capture.image_identity(self.tree, self.framework, dict(os.environ), self.root)
@@ -365,19 +386,23 @@ class Evidence(harness.Sampling):
         record |= {"env": {"AKLR_DISABLE": "0"} | manifest["switches"], "imports": {**identity, "aklr": aklr}}
         record |= {"aiter": {"interface": True, "enabled": ["aklr"]}}
         # one process a card, each with its record
-        records = [record | {"pid": 11 + rank, "rank": rank} for rank in range(self.plan["gpus"])]
+        cards = self.plan["gpus"]
+        records = [
+            record
+            | {"pid": 11 + rank, "rank": rank, "world_size": cards, "cards": [f"uuid-{rank}"], "unread": {}}
+            for rank in range(cards)
+        ]
         for said in records:
             harness.write(out / f"processes/process.{said['pid']}.json", json.dumps(said))
         harness.write(out / "server/preflight/runtime_check.json", json.dumps({"processes": records}))
         (work / "versions/A").mkdir(parents=True)  # the measurement makes the version again
         self._log(out / "server/server.log", results, True, 1)
-        if self.left_out != "route record":
-            route = {"kind": "op", "file": "routes.py", "function": "route", "line": 1}
-            route |= {"target": ["kernel"], "groups": []}
-            for one in records:
-                path = out / f"route_attrs/route_attrs.{one['pid']}.json"
-                said = {"pid": one["pid"], "rank": one["rank"], "errors": [], "routes": [route]}
-                harness.write(path, json.dumps(said))
+        route = {"kind": "op", "file": "routes.py", "function": "route", "line": 1}
+        route |= {"target": ["kernel"], "groups": []}
+        for one in records:
+            path = out / f"route_attrs/route_attrs.{one['pid']}.json"
+            said = {"pid": one["pid"], "rank": one["rank"], "errors": [], "routes": [route]}
+            harness.write(path, json.dumps(said))
 
     def _measure(self, out, work):
         (work / "versions/A").mkdir(parents=True)
@@ -402,6 +427,7 @@ def digests(out):
 
 def admitted(tmp_path, monkeypatch, framework, left_out=None):
     """One sample, sampled and then judged: (exit code of admission, the checks that did not pass, {id: why})."""
+    beside.needs_aklr()
     sampling = Evidence(tmp_path, monkeypatch, framework, left_out)
     stack = sampling.plan["aiter_stack"] == "stack"
     aiter = {"from": "stack", "commit": harness.STACK_COMMIT} if stack else {}

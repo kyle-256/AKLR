@@ -83,9 +83,11 @@ class Provider:
     def status(self, handle):
         if self.mode == "never-ready":
             return {"state": "starting"}
+        if self._alive(handle):  # asked once: it may end between two questions
+            return {"state": "running"}
         ended = Path(handle["ended"])
-        if self._alive(handle) or not ended.is_file():
-            return {"state": "running"} if self._alive(handle) else {"state": "failed", "why": "no result"}
+        if not ended.is_file():
+            return {"state": "failed", "why": "no result"}
         said = ended.read_text()
         return {"state": "succeeded"} if said == "0" else {"state": "failed", "why": said}
 

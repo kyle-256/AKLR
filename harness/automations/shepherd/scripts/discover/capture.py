@@ -26,6 +26,7 @@ here.
 import argparse
 import ast
 import errno
+import gzip
 import hashlib
 import json
 import os
@@ -37,6 +38,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
+from collections import Counter
 from pathlib import Path
 
 from discover.new_sample import RESOLVE
@@ -70,7 +73,18 @@ SHAPE_TOOL = "TraceLens/TraceUtils/generic_shape_profiler/sitecustomize.py"
 EAGER = "enforce-eager"
 AITER = "amd-aiter"
 REPEATS = 2  # how often the measurement runs, each time on a server of its own
-UNPASSED_LIMIT = 2 << 30  # bytes; past it a stopped run keeps its logs and results alone
+UNPASSED_LIMIT = 2 << 30  # bytes a card of the run; past it a stopped run keeps its logs and results alone
+# What a trace says of the process that wrote it: torch.distributed's rank, and the pid on its CPU operators (on the GPU
+# events a pid is a card's number). Both stand before the bulk of the events.
+TRACE_INFO = re.compile(r'"distributedInfo"\s*:\s*')  # its value is parsed, whatever it nests
+TRACE_PID = re.compile(
+    r'"cat"\s*:\s*"cpu_op",\s*"name"\s*:\s*"(?:[^"\\]|\\.)*",\s*"pid"\s*:\s*(\d+)(?=\D)'
+)  # not the digits a read cut
+GRAPH_OF_RANK = re.compile(
+    r"_rank\d+(?=\.)"
+)  # taken off a graph capture's name to tell the graphs apart, no more
+# the field of each engine's statement of its arguments that says how many data-parallel replicas it runs
+REPLICAS = {"sglang": "dp_size", "vllm": "data_parallel_size"}
 # The line in which each engine's server says its arguments, and the only ones in which the profiled server and a
 # measured one may differ: the probes, and what a server takes anew at each start.
 REPORTED = {
@@ -98,9 +112,6 @@ FILES = (
     "decrypted_draft_config_file",
 )  # fields that name a file which changes what the others mean
 GEMMA4_DRAFTS = {"Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM"}
-# vLLM states only what differs from its defaults: this much a command may say without the log bearing it out.
-UNSAID = {"sglang": {}, "vllm": {"tensor_parallel_size": ["1"]}}
-# what of the installation the dependency check states versions of (preflight.json, expected.packages)
 CHECKED = ("amd-aiter", "flydsl", "triton", "torch")
 # the parser vLLM holds a server's arguments against to state the non-default ones (entrypoints/common/startup.py)
 DEFAULTS = """
@@ -108,6 +119,11 @@ import json
 from vllm.entrypoints.common.cli_args import make_arg_parser
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 print(json.dumps(vars(make_arg_parser(FlexibleArgumentParser()).parse_args([])), default=repr))
+"""
+# where the installed vLLM's sources are, found without importing it
+PACKAGE = """
+import importlib.util, pathlib
+print(pathlib.Path(importlib.util.find_spec("vllm").origin).parents[1])
 """
 # SGLang's own parser, built as SGLang builds it (srt/server_args.py): for each option, the field of the statement it
 # sets and what it says with no word after it
@@ -137,6 +153,10 @@ import hashlib, importlib.util, json, os, subprocess, sys
 from importlib import metadata
 from pathlib import Path
 from urllib.parse import unquote
+
+# what of a checkout's untracked files is compared, by suffix, outside the directories an import fills
+SOURCES = (".py", ".pyx", ".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".hip", ".s", ".co", ".so", ".mlir", ".ll")
+CACHES = {"__pycache__", "flydsl_cache"}
 
 
 def record_digest(distribution):
@@ -169,8 +189,15 @@ def belongs(distribution, path):
     return real.startswith(os.path.realpath(unquote(url["url"][len("file://") :])) + os.sep)
 
 
-def changed(path):
-    # None outside a checkout, else whether git sees changes below the package's directory
+def digest(file):
+    data = os.fsencode(os.readlink(file)) if os.path.islink(file) else Path(file).read_bytes()
+    return hashlib.sha256(data).hexdigest()
+
+
+def checkout(path):
+    # None outside a checkout, else how that checkout differs from its commit: the tracked files changed, with the digest
+    # of their diff, and the digest of each untracked source file. What else git does not track, the caches an import
+    # writes above all, is only counted
     here = os.path.dirname(os.path.realpath(path))
     if {"site-packages", "dist-packages"} & set(here.split(os.sep)):
         return None
@@ -179,9 +206,28 @@ def changed(path):
         if root == os.path.dirname(root):
             return None
         root = os.path.dirname(root)
-    git = ["git", "-c", "safe.directory=" + root, "-C", here, "status", "--porcelain", "--", "."]
-    said = subprocess.run(git, capture_output=True, text=True, timeout=300)
-    return said.returncode != 0 or bool(said.stdout.strip())
+
+    def git(*argv):
+        argv = ["git", "--no-optional-locks", "-c", "safe.directory=" + root, "-C", root, *argv]
+        return subprocess.run(argv, capture_output=True, check=True, timeout=120).stdout
+
+    said = {"root": root, "tracked": [], "untracked_sources": {}}
+    counted, size = 0, 0
+    try:
+        status = git("status", "--porcelain", "-z", "--untracked-files=all", "--no-renames")
+        said["diff_sha256"] = hashlib.sha256(git("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD")).hexdigest()
+        for entry in filter(None, os.fsdecode(status).split("\\0")):
+            state, name = entry[:2], entry[3:]
+            file = os.path.join(root, name)
+            if state != "??":
+                said["tracked"].append(state + " " + name)
+            elif name.endswith(SOURCES) and not CACHES & set(name.split("/")[:-1]):
+                said["untracked_sources"][name] = digest(file)
+            elif os.path.lexists(file):
+                counted, size = counted + 1, size + os.lstat(file).st_size
+    except (OSError, subprocess.SubprocessError) as why:
+        return {"root": root, "unreadable": str(why)[-300:]}
+    return said | {"not_compared": {"files": counted, "bytes": size}}
 
 
 spec = importlib.util.spec_from_file_location("process_record", sys.argv[1])
@@ -199,7 +245,7 @@ for module in sys.argv[3:]:
     out[name]["record_sha256"] = record_digest(name) if version else None
     out[name]["modified_ns"] = os.stat(found.origin).st_mtime_ns if found.origin else None
     out[name]["belongs"] = bool(path) and belongs(name, path)
-    out[name]["changed"] = changed(path) if path else None
+    out[name]["checkout"] = checkout(path) if path else None
 print(json.dumps(out))
 """
 IMAGE_FILE = """
@@ -331,13 +377,48 @@ def same_commit(a, b):
     return bool(a and b) and min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
 
 
+def installation(said):
+    """What an identity says of the installed distribution; its checkout is held on its own."""
+    return {name: value for name, value in said.items() if name != "checkout"}
+
+
+def unlike_checkout(before, after):
+    """Why the checkout a package is imported from is not after the install as it was before it; None where it is, and
+    where there is no checkout. What the image ships changed is its own, as the image is pinned by its digest."""
+    for when, said in (("before", before), ("after", after)):
+        if said and "unreadable" in said:
+            return f"cannot be read {when} the install: {said['unreadable']}"
+    if before is None and after is None:
+        return None
+    if before is None or after is None:
+        return "was not there both before and after the install"
+    held = ("root", "tracked", "diff_sha256", "untracked_sources")
+    if all(before[name] == after[name] for name in held):
+        return None
+    differ = set(before["tracked"]) ^ set(after["tracked"])
+    differ |= {name for name, _ in before["untracked_sources"].items() ^ after["untracked_sources"].items()}
+    what = ", ".join(sorted(differ)[:8]) or f"the content of {', '.join(after['tracked'][:8])}"
+    return f"changed during the install: {what}"
+
+
+def not_clean(said):
+    """Why a checkout does not hold what its commit does; None where it does, and where there is no checkout."""
+    if said is None:
+        return None
+    if "unreadable" in said:
+        return f"cannot be read: {said['unreadable']}"
+    if changes := said["tracked"] + sorted(said["untracked_sources"]):
+        return f"has local changes: {', '.join(changes[:8])}"
+    return None
+
+
 def aiter_of(check, planned, before, after, stack_commit):
     """``(aiter, wrong)``: which AITER serves, held three ways before a server starts. ``check``: what the dependency
     preflight says of it (``stack.aiter``); ``before`` and ``after``: what was installed before and after the install.
-    The source is never assumed: the image's own AITER is one the install left as it was, stack.json's is one the install
-    put there."""
+    The source is never assumed: the image's own AITER is one the install left as it was, its checkout too, and
+    stack.json's is one the install put there, in no changed checkout."""
     source, mine, wrong = check["from"], after[AITER], []
-    replaced = before[AITER] != mine
+    replaced = installation(before[AITER]) != installation(mine)
     if source != planned:
         wrong.append(f"the dependency check says AITER from {source}, the plan {planned}")
     if mine["version"] is None:
@@ -346,8 +427,9 @@ def aiter_of(check, planned, before, after, stack_commit):
         wrong.append(
             f"the aiter imported from {mine['file']} is not of the amd-aiter distribution that is read"
         )
-    if mine["changed"]:
-        wrong.append(f"the checkout of AITER at {mine['file']} has local changes")
+    held = before[AITER].get("checkout"), mine.get("checkout")
+    if why := unlike_checkout(*held) if source == "image" else not_clean(held[1]):
+        wrong.append(f"the checkout of AITER at {mine['file']} {why}")
     if replaced != (source == "stack"):
         wrong.append(
             f"AITER from {source}, but the install {'replaced' if replaced else 'did not replace'} the image's"
@@ -365,6 +447,7 @@ def aiter_of(check, planned, before, after, stack_commit):
     said = {"source": source, "version": mine["version"], "commit": mine["commit"], "path": mine["file"]}
     said["dependency_check"] = {name: check[name] for name in ("from", "version", "commit")}
     said["replaced_by_install"] = replaced
+    said["checkout"] = {"before_install": held[0], "after_install": held[1]}
     return said, wrong
 
 
@@ -467,6 +550,113 @@ def judge(records, expected, framework, commit, places):
     served = {"interface": bool(interfaces) and all(said is True for said in interfaces)}
     served["model_processes"] = len(models)
     return served, wrong, warned
+
+
+def ranks_of(records, count, replicas):
+    """``({pid: rank} of the model processes, what is wrong)``: a sample of ``count`` cards is of ``count`` model processes
+    that hold ``count`` different cards, one each, as ranks 0..count-1 of one world, by their own process records.
+    ``replicas``: the data-parallel replicas the server states. Neither a number of records nor their names say this."""
+    models, wrong = {}, []
+    for record in (record for record in records if record.get("model_process")):
+        pid = record.get("pid")
+        said = {name: record.get(name) for name in ("rank", "world_size", "cards", "unread")}
+        if models.setdefault(pid, said) != said:
+            wrong.append(f"pid {pid}: two process records that differ")
+    if replicas != 1:
+        wrong.append(f"the server states {replicas} data-parallel replicas, which are not sampled")
+    ranks, held = {}, {}
+    for pid, said in models.items():
+        rank, world, cards = said["rank"], said["world_size"], said["cards"]
+        named = type(cards) is list and all(isinstance(card, str) and card for card in cards)
+        if cards is not None and not named:
+            wrong.append(f"pid {pid}: cards {cards} do not name each card")
+            continue
+        if type(pid) is not int or type(rank) is not int or type(world) is not int or not named:
+            why = said["unread"] or "no such field: the tree's process record states neither"
+            wrong.append(f"pid {pid}: the record does not say its rank and cards ({why})")
+            continue
+        if len(cards) != 1:
+            wrong.append(f"pid {pid}: a model process that holds {len(cards)} cards: {cards}")
+        if world * replicas != count:
+            wrong.append(f"pid {pid}: a world of {world} and {replicas} replicas, on {count} cards")
+        ranks[pid], held[pid] = rank, cards
+    if not wrong and len({card for cards in held.values() for card in cards}) != count:
+        wrong.append(f"the model processes hold, by pid, {held}: not {count} different cards")
+    if not wrong and sorted(ranks.values()) != list(range(count)):
+        wrong.append(f"the model processes are, by pid, ranks {ranks}: not 0..{count - 1} each once")
+    return ranks, wrong
+
+
+def trace_process(file):
+    """``(pid, rank, world size)`` of the process that wrote a trace, as the trace says: the rank and world of its
+    distributedInfo and the pid on its CPU operators, every one of them. A trace with the operators of two processes is
+    of neither. The whole trace is read for that: 9 s for the 107 traces of a real one-card sample."""
+    opener = gzip.open if file.name.endswith(".gz") else open
+    said, value, info, pids = "", None, None, set()
+    try:
+        with opener(file, "rt", errors="replace") as text:
+            while chunk := text.read(1 << 20):
+                said = said[-4096:] + chunk  # an operator that a read cut is whole in this
+                pids.update(TRACE_PID.findall(said))
+                if info is not None:
+                    continue
+                if value is not None:
+                    value += chunk
+                elif found := TRACE_INFO.search(said):
+                    value = said[found.end() :]
+                if value is not None:
+                    try:
+                        info = json.JSONDecoder().raw_decode(value.lstrip())[0]
+                    except ValueError:
+                        if len(value) > 1 << 24:
+                            raise ValueError(f"the distributedInfo of {file.name} does not end") from None
+    except (EOFError, zlib.error) as error:  # gzip's, of a file cut off or overwritten
+        raise ValueError(f"{file.name} does not unpack: {error}") from None
+    rank, world = (info.get("rank"), info.get("world_size")) if isinstance(info, dict) else (None, None)
+    if type(rank) is not int or type(world) is not int or not pids:
+        raise ValueError(f"{file.name} does not say which process and rank wrote it")
+    if len(pids) != 1:
+        raise ValueError(
+            f"{file.name} holds the CPU operators of {len(pids)} processes: {', '.join(sorted(pids))}"
+        )
+    return int(pids.pop()), rank, world
+
+
+def unlike_ranks(profile, ranks, world):
+    """What keeps the traces and route records of ``profile`` from being one each of every model process of ``ranks``
+    ({pid: rank}) of a world of ``world``: each window, timed or with stacks, each captured graph, and the route
+    records. A trace says its process, rank and world itself; its name and what the manifest says of it are not read for
+    that. A route record's rank is held to the process's where it states one; the record of a process that is no model
+    process is not read."""
+    manifest = json.loads((profile / "manifest.json").read_text())
+    traced = {}
+    for window in manifest.get("windows") or []:  # vLLM lists its traces by window, SGLang one list by phase
+        name = f"the {window['window'] if 'window' in window else window['phase']} window"
+        traced.setdefault(name, []).extend(trace["file"] for trace in window.get("traces") or [])
+    for trace in manifest.get("traces") or []:
+        traced.setdefault(f"the {trace['phase']} window", []).append(trace["file"])
+    for capture in manifest.get("graph_captures") or []:
+        graph = GRAPH_OF_RANK.sub("", Path(capture["file"]).name)
+        traced.setdefault(f"the graph {graph}", []).append(capture["file"])
+    wrong = [] if traced else ["the profile's manifest names no window"]
+    every = Counter((pid, rank, world) for pid, rank in ranks.items())
+    for what, files in traced.items():
+        found = Counter(trace_process(profile / file) for file in files)
+        if found != every:
+            missing, extra = sorted((every - found).elements()), sorted((found - every).elements())
+            wrong.append(
+                f"{what}: not one trace of each model process (pid, rank, world size): without {missing}, beyond them {extra}"
+            )
+    routes = [json.loads(path.read_text()) for path in profile.glob("route_attrs/route_attrs.*.json")]
+    routes = [route for route in routes if route.get("pid") in ranks]
+    pids = [route["pid"] for route in routes]
+    if Counter(pids) != Counter(list(ranks)):  # Counter(ranks) would take the ranks for counts
+        wrong.append(f"route records of the pids {pids}, not one of each model process {sorted(ranks)}")
+    for route in routes:
+        pid, rank = route.get("pid"), route.get("rank")
+        if type(rank) is int and rank != ranks[pid]:
+            wrong.append(f"the route record of pid {pid} says rank {rank}, its process record {ranks[pid]}")
+    return wrong
 
 
 def launches(profiled, measured):
@@ -574,6 +764,29 @@ def engine_options(framework, env, cwd):
         raise ValueError(f"the options of SGLang's parser cannot be read: {error}") from error
 
 
+def source_proofs(names, written, env, cwd):
+    """``({option: proof}, {option: why not})`` of the options in ``names``, which a command gives (``written``: its words
+    after each) with the value vLLM's parser holds anyway, so that no server states them: whether the sources of the
+    installed vLLM, read as syntax trees, show that value too. The reading is the one admission makes of the sources a
+    sample keeps (discover.engine_defaults); the parser's evaluation and the sources' text are two accounts of a default,
+    and one that both do not give stops the run before anything serves."""
+    try:
+        from discover import engine_defaults as of_sources
+    except ImportError:
+        return {}, dict.fromkeys(names, "discover.engine_defaults, which reads them, is not in this checkout")
+    try:
+        found = said_by([sys.executable, "-B", "-c", PACKAGE], env, cwd).splitlines()[-1]
+    except (ValueError, IndexError, subprocess.SubprocessError) as error:
+        return {}, dict.fromkeys(names, f"the installed vLLM cannot be found: {str(error)[-200:]}")
+    sources, proofs, refused = of_sources.Sources(found), {}, {}
+    for name in names:
+        try:
+            proofs[name] = of_sources.unprinted(sources, name, written[name])
+        except of_sources.Unread as why:
+            refused[name] = str(why)
+    return proofs, refused
+
+
 def fields_of(command, options):
     """``({field: (words given, what the option says alone)}, the options that cannot be placed)`` of a command, read
     as argparse reads it: an option as written, or a beginning of one that no other field's option shares; of a field
@@ -596,6 +809,23 @@ def fields_of(command, options):
         elif words is not None:
             words.append(word)
     return fields, unplaced
+
+
+def replicated(command, options):
+    """Whether a command asks for what a several-card sample cannot hold apart: data-parallel replicas, or under SGLang
+    pipeline stages, whose graph captures take each other's file names. A way of asking that is not seen here still shows
+    in what the server states and in what the model processes say of their world (``ranks_of``)."""
+    if options is None:  # vLLM: the options as written, and its short one
+        given = options_of(command)
+        short = [value for word, value in zip(command, command[1:]) if word == "-dp"]
+        short += [word.partition("=")[2] for word in command if word.startswith("-dp=")]
+        if any(value != "1" for value in short):
+            return True
+        names = (REPLICAS["vllm"],)
+    else:
+        given = {name: words for name, (words, _) in fields_of(command, options)[0].items()}
+        names = (REPLICAS["sglang"], "pp_size")
+    return any(given.get(name, ["1"]) != ["1"] for name in names)
 
 
 def set_by_engine(framework, name, said):
@@ -695,10 +925,10 @@ def bears_out(name, said, words, flag):
     return same_value(value, words, flag)
 
 
-def against_command(framework, command, said, options=None, architectures=None):
+def against_command(framework, command, said, options=None, architectures=None, unsaid=()):
     """``(missing, other, unproven)``: what the command holds that the statement does not name, names with another
     value, or need not name. ``options``: those of SGLang's parser. ``architectures``: those of a draft the command
-    gives."""
+    gives. ``unsaid``: the options the command gives with the default of vLLM's parser, which its server leaves out."""
     missing, other, unproven = [], [], []
     for names in NAMED[framework]:
         if all(said.get(name) in (None, "None", "''") for name in names):
@@ -713,7 +943,7 @@ def against_command(framework, command, said, options=None, architectures=None):
         if framework == "vllm" and name not in said and name.startswith("no_") and not words:
             name, flag = name[3:], False  # --no-x states x as False
         if name not in said:
-            if option in UNSAID[framework] and UNSAID[framework][option] == words:
+            if framework == "vllm" and option in unsaid:
                 unproven.append(option)
             else:
                 missing.append(name)
@@ -754,7 +984,7 @@ def measured_logs(baseline, concurrency):
     return [kept / run / "server.log" for run in runs]
 
 
-def reported_arguments(framework, command, profile, baseline, concurrency, options=None, env=None):
+def reported_arguments(framework, command, profile, baseline, concurrency, options=None, env=None, unsaid=()):
     """What the servers say of themselves, against the command they were started with and against each other; with no
     ``baseline`` yet, the profiled server against the command alone. The ``verdict`` is "same", "differing" or
     "unverifiable", and only the first passes."""
@@ -779,7 +1009,7 @@ def reported_arguments(framework, command, profile, baseline, concurrency, optio
                 draft.update(file=str(file), of=of, sha256=digest, architectures=architectures)
             except (OSError, ValueError, SyntaxError) as error:
                 unverifiable.append(f"{where}: {error}")
-        missing, other, not_said = against_command(framework, command, said, options, architectures)
+        missing, other, not_said = against_command(framework, command, said, options, architectures, unsaid)
         if missing:
             unverifiable.append(f"{where} does not name {', '.join(missing)}")
         differing.extend(f"{where} says {value}" for value in other)
@@ -891,11 +1121,11 @@ def assemble(work, out, framework, aiter, launch, commit, tracelens):
     capture.rename(out / "capture")
 
 
-def keep_unpassed(work, out, step, why):
+def keep_unpassed(work, out, step, why, gpus=1):
     """What a run that stopped had sampled, under a name no reader of a sample takes: the card time is spent, and
     whether the stop was right can still be looked at. Plain files alone, no link followed; the manifest goes by another
-    name, so nothing loads the directory as a sample; past ``UNPASSED_LIMIT`` the logs and results alone. Returns what
-    of it was left alone, and why."""
+    name, so nothing loads the directory as a sample; past ``UNPASSED_LIMIT`` a card the logs and results alone. Returns
+    what of it was left alone, and why."""
     tops, left = [], []
     for name in ("profile", "baseline"):
         top = work / name
@@ -906,7 +1136,7 @@ def keep_unpassed(work, out, step, why):
     sizes = [os.fstat(file.fileno()).st_size for top in tops for _, file in plain_files(top)]
     if not sizes:
         return left
-    whole = sum(sizes) <= UNPASSED_LIMIT
+    whole = sum(sizes) <= UNPASSED_LIMIT * gpus
     target = out / "unpassed"
     target.mkdir()
     said = {"step": step, "why": why, "bytes": sum(sizes), "kept": "all" if whole else "logs and results"}
@@ -1004,13 +1234,23 @@ def sample(run, plan, args, work):
     command = said["recipe"]["launch"]["command"]
     defaults, written = engine_defaults(framework, env, work), options_of(command)
     repeated = repeats_default(command, defaults)
-    if unsaid := [name for name in repeated if UNSAID[framework].get(name) != written[name]]:
-        why = f"the command gives the engine's own default for {', '.join(unsaid)}, which its server does not state"
-        raise Stopped("setup", f"{why}: admission could not hold it to the command")
+    proofs, refused = source_proofs(repeated, written, env, work) if repeated else ({}, {})
+    if refused:
+        why = f"the command gives the engine's own default for {', '.join(refused)}, which its server does not state"
+        why += (
+            ", and the image's vLLM sources do not show it, so admission could not hold it to the command: "
+        )
+        raise Stopped("setup", why + "; ".join(f"{name}: {one}" for name, one in refused.items()))
+    if proofs:
+        run.said["defaults_not_stated"] = [proofs[name] for name in repeated]
     options = engine_options(framework, env, work)
     if options is not None and (unplaced := fields_of(command, options)[1]):
         why = f"what the server states could not be held to these options: {', '.join(unplaced)}"
         raise Stopped("setup", f"{why}; each sets no one field of SGLang's parser, or reads a file")
+    if (several := plan["gpus"] > 1) and replicated(command, options):
+        why = "data-parallel replicas number their ranks alike, and their graph captures, like those of pipeline"
+        why += " stages, take each other's names"
+        raise Stopped("setup", f"a plan with data-parallel replicas or pipeline stages is not sampled: {why}")
     served_env = env | said["recipe"]["launch"].get("env", {})
     if drafted(framework, command, options):
         given = fields_of(command, options)[0]
@@ -1061,6 +1301,10 @@ def sample(run, plan, args, work):
     installed = image_identity(tree, framework, env, work)
     if any(before[framework][key] != installed[framework][key] for key in ("version", "commit")):
         raise Stopped("install", f"the install replaced the image's {framework}")
+    held = before[framework].get("checkout"), installed[framework].get("checkout")
+    run.said["engine_checkout"] = {"before_install": held[0], "after_install": held[1]}
+    if why := unlike_checkout(*held):
+        raise Stopped("install", f"the checkout of {framework} {why}")
     if why := engine_of(framework, plan["framework"]["version"], installed[framework]):
         raise Stopped("install", why)
     if not plan["framework"]["version"]:
@@ -1095,7 +1339,7 @@ def sample(run, plan, args, work):
     # held at once: what fails here would fail again after both measurements
     command = profiled["versions"]["A"]["launch"]["command"]
     asked = (framework, command, work / "profile")
-    alone = reported_arguments(*asked, None, plan["concurrency"], options, served_env)
+    alone = reported_arguments(*asked, None, plan["concurrency"], options, served_env, repeated)
     if alone["verdict"] != "same":
         write_json(run.logs / "launch.json", {"reported_arguments": alone, "same_but_probes": False})
         run.keep_logs(work, "profile")
@@ -1108,6 +1352,19 @@ def sample(run, plan, args, work):
     places = [shared / "versions/A/aklr", tree / "aklr"]
     served, wrong, warned = judge(records, installed, framework, plan["commit"], places)
     run.said["warnings"] += warned
+    run.said["model_processes"] = [  # on one card a record only: nothing is asked of it
+        {name: record.get(name) for name in ("pid", "rank", "world_size", "cards", "unread")}
+        for record in records
+        if record.get("model_process")
+    ]
+    if several:  # each card's model process, its traces and its route record, or the sample is not of the run
+        try:
+            said_of_server = said_arguments(work / "profile/server/server.log", REPORTED[framework][0])
+            replicas = int(said_of_server.get(REPLICAS[framework], "1"))
+            ranks, unlike = ranks_of(records, plan["gpus"], replicas)
+            wrong += unlike or unlike_ranks(work / "profile", ranks, plan["gpus"] // replicas)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            wrong.append(f"the traces and route records cannot be held to the ranks: {error}")
     # an AITER without the plugin interface is sampled only where the request says that the image's is meant
     aiter |= served | {"stack_commit": stack_commit, "stated": request.get("aiter_stack") == "image"}
     if not wrong and not served["interface"] and not (aiter["source"] == "image" and aiter["stated"]):
@@ -1127,7 +1384,7 @@ def sample(run, plan, args, work):
 
     run.step("launch")
     launch, differing = launches(profiled, measured)
-    said = reported_arguments(*asked, work / "baseline", plan["concurrency"], options, served_env)
+    said = reported_arguments(*asked, work / "baseline", plan["concurrency"], options, served_env, repeated)
     launch["reported_arguments"] = said
     differing += said["differing"]
     launch["same_but_probes"] = not differing and said["verdict"] == "same"
@@ -1187,7 +1444,7 @@ def main(argv=None):
         run.said["failed"] = {"step": step, "why": why}
         run.save()
         try:
-            left = keep_unpassed(Path(work), out, step, why)
+            left = keep_unpassed(Path(work), out, step, why, plan.get("gpus", 1))
         except OSError as error:  # the stop stays the run's reason and code
             left = [f"what was sampled could not be kept: {error}"]
         if left:

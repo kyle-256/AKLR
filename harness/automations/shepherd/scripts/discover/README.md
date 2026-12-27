@@ -64,7 +64,10 @@ Where one is missing they are skipped and say which. They take a few minutes, mo
 - For real models: the `claude` command on `PATH`, and the model service in `ANTHROPIC_BASE_URL` and
   `ANTHROPIC_API_KEY` (or `MODEL_BASE_URL` and `MODEL_API_KEY`). `DISCOVER_MODEL` picks another model than the default,
   `claude-opus-5-6`. `budget.json` limits the requests and tokens of one run.
-- For real models also: Landlock ABI 3 or later, `unshare` with user, network and process namespaces, and `setpriv`.
+- Landlock ABI 3 or later, `unshare` with user, network, IPC and process namespaces, and `setpriv`, for the demo and
+  replays too: the job's programs that read a sample or an agent's answer run apart (`sandbox.apart`), and where the
+  machine lets nothing run apart the run stops. Where AppArmor grants an ordinary user's namespace nothing, as Ubuntu
+  does, that has to be lifted for the job or granted to `unshare`.
 
 ## Run it on a sample
 
@@ -150,6 +153,13 @@ checkout the server is built from, the directory of the kept samples, a provider
 programs: the dependency preflight, the sampling and admission. The list of `DISCOVER_SAMPLES` has to be writable by the
 job.
 
+**What they see of the job's environment.** The provider of machines is called inside the job's own process and sees all
+of it, so an SSH agent or a proxy with a password works for asking for a machine, looking at it and stopping it. A program
+the job starts on the runner itself (preflight, admission, the checks and the ranking) gets none of the variables that
+name a key, a token or a password or that sign in (`SSH_AUTH_SOCK`, `GIT_SSH_COMMAND`, `*_AUTH` and the like), and no
+user name or password in the address of a proxy or a package index: give such a program its credentials in files. What
+`capture` and `weights` see on the machine is for the provider to decide.
+
 The run plans from the recipe in the tree and uses a kept sample where there is one. Otherwise it runs the preflight,
 asks for one machine, samples on it, stops it and looks that it is gone, runs admission, keeps the sample read-only and
 analyses it. A step that does not pass ends the run: nothing is kept of a sample that admission turned down, and no part
@@ -209,8 +219,20 @@ It needs all of [#187](https://github.com/zhenhuang12/AKLR/pull/187), the server
 `--keep-sources`, `--route-record` and `--waves-before-window`, and the dependency check of
 [#189](https://github.com/zhenhuang12/AKLR/pull/189), `benchmarks/workload/preflight.py`. Its test runs that reach the
 install are skipped, saying so, in a checkout without #187.
+On a plan of N > 1 cards the model processes, by their own process records, have to be N processes holding N different
+cards, one each and each named, as ranks 0..N-1 of one world, with no data-parallel replica stated by the server (so
+world size times replicas is N). The traces of each window, timed or with stacks, those of each captured graph, and the
+route records have to be one of each of those processes. A trace is matched by the pid, rank and world size it states
+itself, never by its name or by how many there are, and one that holds the CPU operators of two processes is of neither;
+a route record by its pid, and by its rank where it states one, and the record of a process that is no model process is
+not read. This needs a process record that states rank and cards. A plan with data-parallel replicas, or SGLang pipeline
+stages, is not sampled: replicas repeat the ranks, and their graph captures and those of pipeline stages take each
+other's file names. On one card nothing of this is asked. `capture_run.json` lists what each model process said under
+`model_processes`.
+
 A run that stops keeps what it had sampled in `unpassed/`, with the step and the reason in `unpassed/stopped.json`; it
-is no sample, and past 2 GiB the logs and results alone are kept. The program stops, naming the step in
+is no sample, and past 2 GiB for each card of the run (so up to 16 GiB under `<out>` on eight cards) the logs and
+results alone are kept. The program stops, naming the step in
 `capture_run.json`, where:
 
 - which AITER serves (the image's or `stack.json`'s) is not the same by the recipe, the preflight, what the install left
@@ -233,14 +255,14 @@ is no sample, and past 2 GiB the logs and results alone are kept. The program st
   one. Between the profiled server and a measured one only the probes and what a server takes anew at each start may
   differ. The verdict is `same`, `differing` or `unverifiable`, and only `same` passes. A vLLM server states only what
   differs from its parser's defaults. Those are read from the image before anything serves (the run stops there where
-  they cannot be), and an option that repeats one is recorded as unproven: the log cannot bear it out.
+  they cannot be). An option that repeats one is recorded as unproven, the log cannot bear it out, and passes only where
+  the installed vLLM's sources, read as `engine_defaults.py` reads a sample's for admission, show the same default; where
+  the parser and the sources do not give it alike the run stops before anything serves, naming the option.
 
 What the program does not show:
 
 - The measured servers are not asked what they loaded. That they loaded what the profiled one did rests on one version
   file, one work directory, the same launch and the same statements of their arguments.
-- On several cards the number of model processes that left a record is recorded and not held against the number of
-  cards (the dependency check's server check does that where it runs).
 
 A vLLM recipe without `--enforce-eager` is profiled only with `--grant`, the workload owner's file of permitted
 overrides. Where `AKLR_EXECUTION_FILE` is not set it is written from the registry, which needs `skopeo` on the machine.
@@ -258,9 +280,17 @@ not pass: no launch or AITER block in the manifest, a server that did not print 
 from the run records and from the line in which each server prints its arguments. The baseline is the two runs `1-A` and
 `2-A` with every request done; each server has to show the command it was started with, option by option; and the captured
 server may differ from a measured one only in the port, the random seed, the profiler's switch and configuration and the
-key of its control calls. An option vLLM leaves out because the command gives its default (`--tensor-parallel-size 1`)
-is recorded as unproven, not as alike. The AITER is held the same way: the preflight's record, the check made again on
-the machine and what was found installed have to name one source, version and commit. Its tests are `harness/tests/shepherd/test_discover_admission.py`.
+key of its control calls. vLLM leaves out an option whose value is its default (`--tensor-parallel-size 1`,
+`--moe-backend auto`). Such an option passes only where the sample's own vLLM sources give the command's value as that
+default, and the record says that the logs cannot show it, and which files and lines do (`engine_defaults.py`). The
+sources are read as syntax trees, not run. A default is read only where it is a literal, `Field(default=literal)` or
+`OtherClass.field` followed at most twice, and every place that gives it has to say the same; anything else (an option the
+sources do not register, a computed or factory default, two different defaults) cannot be verified. The AITER is held the same way: the preflight's record, the check made again on
+the machine and what was found installed have to name one source, version and commit. Of a plan of more than one card,
+the processes' own records (`capture/processes/`) have to name one process a card, each with its rank, its world size
+and one card, and each phase's traces of each kind of window and each graph's captures have to be one of each of those
+processes, under the rank and pid that the trace itself states. Its tests are
+`harness/tests/shepherd/test_discover_admission.py`.
 
 **Not connected: a sample from a real machine.** This repository holds no provider of real machines. The preflight is
 `benchmarks/workload/preflight.py` where the tree has it; the rehearsal runs neither it nor admission. What is here
@@ -300,6 +330,14 @@ commit of the run. The command is read from that branch too, so it works once th
   machine lets none be mounted (a container that masks `/proc`, or a security profile that forbids mounting) it has no
   `/proc` but the list of processors; `run_record.json` says which it was (`sandbox`, `own_proc`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
   may run code.
+- A sandbox that is ended from outside, by its time limit or by the job's death, leaves processes without a parent. A
+  reaper above each sandbox (`reaper.py`) collects them, so that a runner whose first process collects nothing does not
+  fill up with them and their kernel keys. Where the job itself is killed, the reaper and the watcher (`watch.py`) are
+  left to the runner's first process; they hold no key of the sandbox. A sandbox that cannot be set up is said so, with
+  the reason, in the run's record.
+- **The job's own programs run apart**: the evidence pack, the contract index, the merge, the confirmation, the ranking
+  and the overview reach no network, get nothing of the job's environment, read what they are given and write a directory
+  of their own. **Admission of a new sample does not**: it reads the sample's traces on the runner, unconfined.
 - A pack records the paths of its traces and sources. They are copied into what the agents read only where they lie
   below the sample's directory or a source directory given on the command line; anything else stops the run.
 - The agents read the text of a sample: its traces and source files. Run only samples you trust.
@@ -320,7 +358,7 @@ commit of the run. The command is read from that branch too, so it works once th
 | `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |
 | `reply.py` | what a run may say outside its runner |
 | `run.py`, `review.py`, `review_task.md`, `agents.py` | the analysis, the review and the second round |
-| `sandbox.py`, `netns.py`, `watch.py`, `endpoint.py`, `budget.json` | where the agents run and what they may spend |
+| `sandbox.py`, `netns.py`, `userns.py`, `reaper.py`, `watch.py`, `endpoint.py`, `budget.json` | where the agents and the job's programs run, and what a run may spend |
 | `evidence/`, `campaign/check/`, `campaign/rank/` | the evidence pack, the checker and the ranking |
 
 Where a directory is missing, the programs say which and stop.

@@ -1,4 +1,5 @@
-"""Runs an analysis agent where it reads its inputs, writes its own directory and reaches nothing but the model.
+"""Runs an analysis agent where it reads its inputs, writes its own directory and reaches nothing but the model; and
+runs apart the job's own programs, which read what others wrote: a sample's traces, the agents' answers.
 
 kernel/sandbox.py confines a coding agent and the kernels it wrote; this differs where a discovery run needs it:
 
@@ -13,16 +14,23 @@ kernel/sandbox.py confines a coding agent and the kernels it wrote; this differs
   let one be mounted it has no /proc but the list of processors, and a command that needs more does not run;
 - it starts from an environment built here, not from the job's with names taken out;
 - it does not outlive the run: it takes the run's death as its own, and watch.py stands by for what that misses;
+- what is left of one that is ended from outside stays with its reaper (reaper.py), not with the machine;
 - the inputs are given read-only and no clone of the code is made.
+
+One of the job's own programs (apart) differs in this: it stays the job's user, to read what the job was given (where
+that is root, root of a user namespace with nobody mapped beside it: userns.py); it reaches nothing, not even a model; it writes a directory of its own, from which the job takes files and directories
+and nothing else (publish), after the program has ended.
 
 Landlock (kernel/landlock.py) and the PID namespace are the same. Landlock does not restrict stat(): a path that is
 already known can be asked whether it exists, but no file outside can be read and no directory listed.
 """
 
+import contextlib
 import functools
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,8 +43,13 @@ PORT = 8080  # of the sandbox's own loopback
 SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/sys")
 NAMESPACES = ("unshare", "--user", "--map-root-user", "--net", "--ipc", "--pid", "--fork", "--kill-child")
 OWN_PROC = ("--mount", "--mount-proc")
+MAPPING = ("--user", "--map-root-user")
 HERE = Path(__file__).resolve().parent
 LANDLOCK = HERE.parent / "kernel" / "landlock.py"
+# how long a sandbox has to end once its reaper is told to, before the reaper is killed too
+GRACE = 30
+# more than any program of the job's hands back: a sample's pack is some hundreds of files and some 100 MB
+MADE_FILES, MADE_BYTES = 100_000, 4 << 30
 
 
 class Stage:
@@ -154,10 +167,31 @@ def own_proc():
     return subprocess.run(tried, capture_output=True, timeout=60).returncode == 0
 
 
+def reaped(command):
+    """``command`` below a reaper (reaper.py), which collects what is left of it."""
+    return [sys.executable, "-I", HERE / "reaper.py", os.getpid(), *command]
+
+
+def end(process):
+    """End the sandbox of the reaper ``process``. The reaper kills it and collects what it leaves; one that does not end
+    is killed, and the sandbox takes its death as its own."""
+    process.terminate()
+    try:
+        process.wait(timeout=GRACE)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def prefixes():
+    """Where the interpreter is, where the system directories do not hold it."""
+    return [p for p in (sys.prefix, sys.base_prefix) if not p.startswith(SYSTEM)]
+
+
 def argv(stage, directory, socket_path, command):
     """The command line that runs ``command`` confined to ``directory`` and the stage's inputs."""
     readable = [*SYSTEM, str(stage.tools), str(stage.inputs)]
-    readable += [p for p in (sys.prefix, sys.base_prefix) if not p.startswith(SYSTEM)]
+    readable += prefixes()
     mounted = own_proc()
     readable += ["/proc"] if mounted else []
     namespaces = [*NAMESPACES, *(OWN_PROC if mounted else ())]
@@ -171,7 +205,7 @@ def argv(stage, directory, socket_path, command):
         PORT,
     ]
     confined = [":".join(readable), directory, *command]
-    return [str(a) for a in (*as_user(), *namespaces, "--", *launcher, *confined)]
+    return [str(a) for a in reaped([*as_user(), *namespaces, "--", *launcher, *confined])]
 
 
 def run(stage, directory, socket_path, command, env, stdin_text, stdout_path, seconds):
@@ -194,10 +228,147 @@ def run(stage, directory, socket_path, command, env, stdin_text, stdout_path, se
         try:
             process.communicate(stdin_text, timeout=seconds)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            end(process)
             return 124
         finally:
             if process.poll() is not None:  # one still running is the watcher's to end
                 stage.tell("-", process.pid)
     return process.returncode
+
+
+def git_places(checkout):
+    """The directories git reads for ``checkout`` wherever they lie: its own, the one it shares and those it borrows
+    objects from; none where it is no checkout. For a checkout the runner gives, not for anything a sample holds."""
+    command = ["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir", "--git-common-dir"]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if done.returncode or len(said := done.stdout.splitlines()) != 2:
+        return []
+    own, common = said
+    places = [Path(own), (Path(checkout) / common).resolve()]
+    borrowed = places[-1] / "objects/info/alternates"
+    if borrowed.is_file():
+        lines = borrowed.read_text().splitlines()
+        places += [(places[-1] / "objects" / line).resolve() for line in lines if line and line[0] != "#"]
+    return [str(place) for place in places]
+
+
+@contextlib.contextmanager
+def scratch():
+    """A directory for one program of the job's: home/ for its HOME and temporary files, made/ for what it writes. Its
+    git reads the checkouts that the job's own git would, though another user owns them."""
+    parent = os.environ.get("DISCOVER_STAGE_PARENT") or tempfile.gettempdir()
+    root = Path(tempfile.mkdtemp(prefix="aklr-job-", dir=parent))
+    try:
+        for made in ("home", "home/tmp", "made"):
+            (root / made).mkdir()
+        listed = ["git", "config", "--get-all", "safe.directory"]
+        for held in subprocess.run(
+            listed, capture_output=True, text=True, timeout=60, cwd="/"
+        ).stdout.splitlines():
+            keep = ["git", "config", "--file", str(root / "home/.gitconfig"), "--add", "safe.directory", held]
+            subprocess.run(keep, check=True, timeout=60)
+        yield root
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def job_environment(place, extra=()):
+    """The whole environment of one of the job's programs: nothing of the job's but how many threads it may take."""
+    home = place / "home"
+    return {
+        "PATH": f"{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(home),
+        "TMPDIR": str(home / "tmp"),
+        "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HIP_VISIBLE_DEVICES": "",
+        "CUDA_VISIBLE_DEVICES": "",
+        "GIT_NO_LAZY_FETCH": "1",
+        **{name: os.environ[name] for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS") if name in os.environ},
+        **dict(extra),
+    }
+
+
+def job_argv(place, reads, command):
+    """The command line of one of the job's programs: it reads ``reads`` and writes below ``place``."""
+    mounted = own_proc()
+    readable = [*SYSTEM, *prefixes(), *(str(path) for path in reads), *(["/proc"] if mounted else [])]
+    if unnamed := [path for path in readable if ":" in path]:
+        raise ValueError(f"a path with a colon cannot be given to the sandbox: {unnamed[0]}")
+    namespaces = [*NAMESPACES, *(OWN_PROC if mounted else ())]
+    if os.getuid() == 0:  # the same namespaces, with nobody mapped beside root (userns.py)
+        namespaces = [sys.executable, "-I", HERE / "userns.py", *(n for n in namespaces if n not in MAPPING)]
+    launcher = [sys.executable, "-I", HERE / "netns.py", LANDLOCK, "", PORT]
+    confined = [":".join(readable), place, *command]
+    return [
+        str(a) for a in reaped(["setpriv", "--pdeathsig", "KILL", *namespaces, "--", *launcher, *confined])
+    ]
+
+
+def publish(made, target):
+    """Copy what a program made at ``made`` to ``target``: files and directories alone, no link followed at either end,
+    and no more of them than a program of the job's hands back. ValueError for anything else."""
+    files, size = 0, 0
+
+    def copy(source, destination):
+        nonlocal files, size
+        held = os.lstat(source)
+        if os.path.islink(destination):
+            raise ValueError(f"{destination.name} is a link where the copy would go")
+        if stat.S_ISDIR(held.st_mode):
+            destination.mkdir(exist_ok=True)
+            for name in sorted(os.listdir(source)):
+                copy(source / name, destination / name)
+        elif stat.S_ISREG(held.st_mode):
+            files, size = files + 1, size + held.st_size
+            if files > MADE_FILES or size > MADE_BYTES:
+                raise ValueError(f"more than {MADE_FILES} files or {MADE_BYTES} bytes were made")
+            shutil.copyfile(source, destination)
+        else:
+            raise ValueError(f"{source.name} is no file and no directory")
+
+    copy(Path(made), Path(target))
+
+
+def apart(command, reads, target, seconds, env=()):
+    """Run one of the job's programs apart, to its end. ``command(made)`` is its command line with its output at
+    ``made``; what it left there is copied to ``target``, whatever its exit code. ``target`` is absent or an empty
+    directory, or ValueError before anything runs: what a program makes is written once, and ``made`` is new each time,
+    so the program's own check of that sees nothing. ``reads``: the directories and files it may read. Returns as
+    ``subprocess.run`` does with its text captured; where the program names ``made``, which is gone by then, the text
+    names ``target``."""
+    target = Path(target)
+    if os.path.lexists(target) and (target.is_symlink() or not target.is_dir() or any(target.iterdir())):
+        raise ValueError(f"{target.name} is there already: what a program makes is written once")
+    with scratch() as place:
+        made = place / "made" / target.name
+        arguments = command(made)
+        process = subprocess.Popen(
+            job_argv(place, reads, arguments),
+            cwd=place / "made",
+            env=job_environment(place, env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+        try:
+            said, complained = process.communicate(timeout=seconds)
+        except BaseException:
+            end(process)
+            process.communicate()
+            raise
+        # The program may write anywhere below ``place``: with a link where made/ was, publish would copy what it leads
+        # to, which the program itself could not read. All its processes have ended: nothing changes it from here on.
+        try:
+            held = os.lstat(place / "made").st_mode
+        except OSError:
+            held = 0
+        if not stat.S_ISDIR(held):
+            raise ValueError("the program replaced the directory it was to write in")
+        if os.path.lexists(made):
+            publish(made, target)
+    said, complained = (text.replace(str(made), str(target)) for text in (said, complained))
+    return subprocess.CompletedProcess(arguments, process.returncode, said, complained)

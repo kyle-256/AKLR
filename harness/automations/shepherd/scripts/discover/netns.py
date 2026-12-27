@@ -5,11 +5,14 @@ command.
 Landlock does not speak of a file's mode, owner, times or extended attributes, and where the command's user owns a
 file, as every file of root's looks to it on a shared mount, the kernel would let it change them. The calls that do
 are filtered: they answer that they did it and do nothing. The calls on the kernel's keyrings are refused: no namespace
-separates those, and a key the starter holds would be read through them.
+separates those, and a key the starter holds would be read through them. A new session keyring also leaves the
+starter's behind, and where there is a /proc of the sandbox's own, its lists of keys are covered: they name every key
+the command's user may view, whatever keyrings the command holds.
 
     python3 -I netns.py LANDLOCK SOCKET PORT READABLE:READABLE:... WRITABLE COMMAND...
 
-LANDLOCK is kernel/landlock.py. sandbox.py starts this as the first process of the namespaces.
+LANDLOCK is kernel/landlock.py. sandbox.py starts this as the first process of the namespaces. An empty SOCKET: the
+command reaches nothing at all. A READABLE may be a directory or one file.
 
 A network namespace does not separate unix sockets that have a path, and Landlock does not say who may connect to
 one. The command can therefore make no unix socket at all: what it reaches is the loopback of its own namespace,
@@ -29,12 +32,17 @@ import sys
 import threading
 
 PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 22, 2
+# how a launch that could not confine its command ends, and how the line that says why begins
+NOT_STARTED, SAID = 97, "sandbox not started: "
 AUDIT_ARCH_X86_64, X32_SYSCALL = 0xC000003E, 0x40000000
 NR_SOCKET, NR_SOCKETPAIR, NR_IO_URING_SETUP = 41, 53, 425
 # chmod, fchmod, chown, fchown, lchown, utime, the six of extended attributes, utimes, fchownat, futimesat, fchmodat,
 # utimensat, fchmodat2, setxattrat, removexattrat (x86_64)
 ATTRIBUTES = (90, 91, 92, 93, 94, 132, 188, 189, 190, 197, 198, 199, 235, 260, 261, 268, 280, 452, 463, 466)
 KEYRINGS = (248, 249, 250)  # add_key, request_key, keyctl
+JOIN_SESSION_KEYRING, MS_BIND = 1, 4096
+# names and descriptions of keys, one line each
+KEY_LISTS = ("/proc/keys", "/proc/key-users")
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK, SOCK_STREAM = 1, 2, 10, 16, 1
 # All of /dev that the command may use. The rest has other processes' shared memory (/dev/shm) and the machine's devices.
 DEVICES = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random")
@@ -107,6 +115,29 @@ def only_ip_sockets(libc):
         raise OSError(ctypes.get_errno(), "the socket filter was not taken")
 
 
+def leave_keyrings(libc):
+    """Join a new, anonymous session keyring: what the starter's holds is not this process's any more."""
+    arguments = (ctypes.c_long(JOIN_SESSION_KEYRING), ctypes.c_long(0))
+    if libc.syscall(ctypes.c_long(KEYRINGS[2]), *arguments) < 0:
+        # where the calls are refused or the kernel has no keys, there is nothing this process can reach by them
+        if (code := ctypes.get_errno()) not in (errno.EPERM, errno.ENOSYS):
+            full = (
+                ": the user holds as many kernel keys as it may (/proc/key-users)"
+                if code == errno.EDQUOT
+                else ""
+            )
+            raise OSError(code, f"no new session keyring could be joined{full}")
+
+
+def cover_key_lists(libc):
+    """Show an empty file where this namespace's /proc lists keys."""
+    for listed in KEY_LISTS:
+        if os.path.exists(listed) and libc.mount(
+            b"/dev/null", listed.encode(), None, ctypes.c_ulong(MS_BIND), None
+        ):
+            raise OSError(ctypes.get_errno(), f"{listed} could not be covered")
+
+
 def pump(source, target):
     try:
         while data := source.recv(65536):
@@ -148,15 +179,26 @@ def start_relay(server, path):
 
 
 def main(landlock_file, socket_path, port, readable, writable, *command):
-    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
-    server = socket.create_server(("127.0.0.1", int(port)))
-    start_relay(server, socket_path)
-    server.close()
     spec = importlib.util.spec_from_file_location("landlock", landlock_file)
     landlock = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(landlock)
-    landlock.confine(readable.split(":"), writable, DEVICES, PROC_FILES)
-    only_ip_sockets(landlock.libc)
+    try:
+        leave_keyrings(landlock.libc)
+        readable = readable.split(":")
+        # this /proc is the namespace's own (sandbox.own_proc)
+        if os.readlink("/proc/self") == str(os.getpid()):
+            cover_key_lists(landlock.libc)
+        if socket_path:
+            subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+            server = socket.create_server(("127.0.0.1", int(port)))
+            start_relay(server, socket_path)
+            server.close()
+        files = [path for path in readable if os.path.isfile(path)]
+        landlock.confine(readable, writable, DEVICES, (*PROC_FILES, *files))
+        only_ip_sockets(landlock.libc)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"{SAID}{error}", file=sys.stderr, flush=True)
+        sys.exit(NOT_STARTED)
     # Without the handlers' clean-up: the namespace ends with this process.
     os._exit(landlock.run(list(command)))
 

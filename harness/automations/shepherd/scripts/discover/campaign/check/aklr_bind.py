@@ -368,8 +368,9 @@ def cheapest(found):
 
 
 def measured_at(held, table, kept, match):
-    """The kernels the schemas have at a key that none of them serves, the best speedup measured of them there (None:
-    none is) and the speedup a kernel has to reach."""
+    """The kernels the schemas have at a key that none of them serves, the best speedup measured there of one whose
+    accuracy did not fail (None: none is), the speedup a kernel has to reach, and by name the kernels that failed
+    accuracy and those nobody has measured."""
     from aklr.core.platform.env import DEFAULT_MIN_SPEEDUP
 
     there = [
@@ -378,12 +379,18 @@ def measured_at(held, table, kept, match):
         for workload in schema.workloads
         if table.match_key(held.codec.to_fast_key(schema.point(workload.axes))) == match
     ]
-    speedups = [workload.speedup for _, workload in there if workload.speedup is not None]
-    return {
+    failed = {name for name, workload in there if workload.accuracy == "failed"}
+    rest = [(name, workload) for name, workload in there if workload.accuracy != "failed"]
+    found = {
         "kernels": sorted({name for name, _ in there}),
-        "speedup": max(speedups, default=None),
+        "speedup": max((w.speedup for _, w in rest if w.speedup is not None), default=None),
         "threshold": DEFAULT_MIN_SPEEDUP,
     }
+    if failed:
+        found["inaccurate"] = sorted(failed)
+    if unmeasured := sorted({name for name, workload in rest if workload.speedup is None}):
+        found["unmeasured"] = unmeasured
+    return found
 
 
 class Tree:
@@ -446,7 +453,12 @@ class Tree:
             path = table.runnables[match]
             return {"status": "usable", "schema": path, "name": names[path]}
         if match in table.fallback_reasons:
-            return {"status": table.fallback_reasons[match].value, **measured_at(held, table, kept, match)}
+            status = table.fallback_reasons[match].value
+            found = measured_at(held, table, kept, match)
+            # the dispatcher's reason is the slow kernel's; one beside it that nobody measured may be fast enough
+            if status == "not_qualified" and found.get("unmeasured"):
+                status = "not_measured"
+            return {"status": status, **found}
         if table.runnables or table.fallback_reasons:
             return {"status": "no_workload"}
         return {

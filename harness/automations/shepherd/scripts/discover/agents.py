@@ -14,7 +14,7 @@ import shutil
 import stat
 import time
 
-from discover import sandbox
+from discover import netns, sandbox
 
 MODEL = os.environ.get("DISCOVER_MODEL") or "claude-opus-5-6"
 CLIENT = (
@@ -202,6 +202,16 @@ def startup_fault(stage, program):
     return f"exit {code}: {out.read_text(errors='replace')[-600:]}" if code else None
 
 
+def not_started(code, transcript):
+    """Why the sandbox of an agent could not be set up (netns.py says so in a line of its own), or None where it was."""
+    if code == netns.NOT_STARTED:
+        with open(transcript, errors="replace") as said:
+            for line in said.read(4096).splitlines():
+                if line.startswith(netns.SAID):
+                    return line.removeprefix(netns.SAID)[:300]
+    return None
+
+
 def run_agents(
     stage,
     prompts,
@@ -243,6 +253,8 @@ def run_agents(
             "seconds": round(time.time() - started),
             "answer": left_by(directory, answer),
         }
+        if why := not_started(code, transcript):
+            record["not_started"] = why
         if finished(record):
             mark_finished(logs, name, record, files)
         return record

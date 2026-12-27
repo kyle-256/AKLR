@@ -3,6 +3,7 @@ image are the stand-ins of tests/benchmarks; the preflight and the install are s
 model, no torch."""
 
 import argparse
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -51,6 +52,10 @@ if [[ -n ${FAKE_REINSTALLS:-} ]]; then
   sed -i "s/$FAKE_AITER_COMMIT/$FAKE_REINSTALLS/" "$FAKE_AITER_INFO/direct_url.json"
   touch -d '2001-01-01' "$FAKE_AITER_INFO/../aiter/__init__.py"
 fi
+for file in ${FAKE_INSTALL_WRITES:-}; do
+  mkdir -p "$(dirname "$file")"
+  echo 'WRITTEN = True' >> "$file"
+done
 printf 'TRITON_CACHE_DIR=%s/triton\\nAKLR_COMPAT_PATCHES_STRICT=1\\n' "$1" > "$1/aklr.env"
 exit ${FAKE_INSTALL_EXIT:-0}
 """
@@ -180,6 +185,57 @@ def options_of_the_parser(command):
         else:
             options |= {name: [field, True] for name in names}
     return options
+
+
+PIDS = (11, 12, 13, 14)  # the model processes of the four cards, by rank
+
+
+def of_rank(file, rank, pid=None, world=None):
+    """The trace at ``file`` as the process of ``rank`` would have written it: before the stand-in's events, what a
+    trace says of its rank and a CPU operator with the process's pid. What an earlier call put there goes."""
+    pid = PIDS[rank] if pid is None else pid
+    world = len(PIDS) if world is None else world
+    said = {"ph": "X", "cat": "cpu_op", "name": "stand_in::who", "pid": pid, "tid": pid}
+    head = [f'"distributedInfo": {json.dumps({"backend": "nccl", "rank": rank, "world_size": world})}']
+    head.append(json.dumps(said))
+    held = gzip.decompress(file.read_bytes()).decode().split("\n")
+    held = [line for line in held if "distributedInfo" not in line and "stand_in::who" not in line]
+    file.write_bytes(gzip.compress("\n".join(head + held).encode()))
+
+
+def of_each_rank(out):
+    """Give the stand-in's profile what one of four cards shows of itself: each window's traces and each graph capture
+    one of each rank, and a route record of each."""
+    manifest = json.loads((out / "manifest.json").read_text())
+    windows = [manifest.get("traces") or []]
+    windows += [window.get("traces") or [] for window in manifest.get("windows") or []]
+    for traces in windows:
+        for number, trace in enumerate(traces):
+            of_rank(out / trace["file"], trace.get("rank", number % len(PIDS)))
+    graphs = {
+        capture.GRAPH_OF_RANK.sub("", Path(one["file"]).name): one
+        for one in manifest.get("graph_captures") or []
+    }
+    captured = []
+    for one in graphs.values():
+        first = out / one["file"]
+        held = first.read_bytes()
+        for rank in range(len(PIDS)):
+            file = first.with_name(capture.GRAPH_OF_RANK.sub("", first.name).replace(".", f"_rank{rank}.", 1))
+            file.write_bytes(held)
+            of_rank(file, rank)
+            captured.append({"file": str(file.relative_to(out)), "bytes": file.stat().st_size})
+        if first.name not in {Path(made["file"]).name for made in captured}:
+            first.unlink()
+    if graphs:
+        manifest["graph_captures"] = captured
+        (out / "manifest.json").write_text(json.dumps(manifest))
+    routes = sorted(out.glob("route_attrs/route_attrs.*.json"))
+    held = json.loads(routes[0].read_text()) if routes else {"schema": "route-attrs/1", "routes": []}
+    for file in routes:
+        file.unlink()
+    for rank, pid in enumerate(PIDS):
+        write(out / f"route_attrs/route_attrs.{pid}.json", json.dumps(held | {"pid": pid, "rank": rank}))
 
 
 def stated(command):
@@ -365,25 +421,32 @@ class Sampling:
                 lines.write(f"[t] server_args={said | self.arguments[command]!r}\n")
 
     def _records(self, out, work):
-        """The process record a real server would have written (benchmarks/workload/process_record/)."""
+        """What a real server on the recipe's four cards would have left beside the stand-in's traces: a process record
+        of each model process (benchmarks/workload/process_record/), its rank and pid in its traces, its route record."""
         identity = capture.image_identity(self.tree, "sglang", dict(os.environ), self.root)
         aklr = {
             "version": "0",
             "commit": self.plan["commit"],
             "file": str(work / "versions/A/aklr/__init__.py"),
         }
-        record = {
-            "schema": "aklr-server-process/1",
-            "pid": 11,
-            "model_process": True,
-            "env": {"AKLR_DISABLE": "0"},
-            "imports": {**identity, "aklr": aklr},
-            "plugin": {"registered": True},
-            "aiter": {"interface": True, "enabled": ["aklr"]},
-        }
-        for name, said in self.records.items():
-            record[name] = said(record[name]) if callable(said) else said
-        write(out / "processes/process.11.json", json.dumps(record))
+        for rank, pid in enumerate(PIDS):
+            record = {
+                "schema": "aklr-server-process/1",
+                "pid": pid,
+                "model_process": True,
+                "env": {"AKLR_DISABLE": "0"},
+                "imports": {**identity, "aklr": aklr},
+                "plugin": {"registered": True},
+                "aiter": {"interface": True, "enabled": ["aklr"]},
+                "rank": rank,
+                "world_size": len(PIDS),
+                "cards": [f"uuid-{rank}"],
+                "unread": {},
+            }
+            for name, said in self.records.items():
+                record[name] = said(record[name]) if callable(said) else said
+            write(out / f"processes/process.{pid}.json", json.dumps(record))
+        of_each_rank(out)
 
     def parser_of(self, command):
         """SGLang's parser in the stand-in image: one that knows the options of ``command``."""
@@ -469,8 +532,9 @@ def test_a_run_writes_a_sample_that_is_kept_and_two_measurements(sampling, tmp_p
         "path": str(sampling.site / "aiter/__init__.py"),
         "dependency_check": {"from": "image", "version": "1.0.0", "commit": AITER_COMMIT},
         "replaced_by_install": False,
+        "checkout": {"before_install": None, "after_install": None},  # a wheel is in no checkout
         "interface": True,
-        "model_processes": 1,
+        "model_processes": 4,
         "stack_commit": None,
         "stated": False,
     }
@@ -696,7 +760,9 @@ def test_a_path_that_was_not_expected_is_recorded_and_stops_nothing(sampling):
         "imports": lambda said: said | {"aklr": said["aklr"] | {"file": "/elsewhere/aklr/x.py"}}
     }
     assert sampling.run() == 0
-    assert sampling.said()["warnings"] == ["pid 11: aklr imported from /elsewhere/aklr/x.py"]
+    assert sampling.said()["warnings"] == [
+        f"pid {pid}: aklr imported from /elsewhere/aklr/x.py" for pid in PIDS
+    ]
 
 
 @needs_187
@@ -845,8 +911,13 @@ SAID = {"model": "/m", "port": 5, "max_num_seqs": 64, "served_model_name": ["org
 SAID |= {"enable_prefix_caching": False, "trust_remote_code": True}
 
 
-def compared(tmp_path, profile, *runs, command=VLLM, framework="vllm", options=None):
-    """``reported_arguments`` of a sample whose logs hold these lines; a run given as None has no log."""
+# what vLLM's parser holds with nothing given, for the options the commands here repeat
+PARSER_DEFAULTS = {"tensor_parallel_size": 1, "data_parallel_size": 1, "moe_backend": "auto"}
+
+
+def compared(tmp_path, profile, *runs, command=VLLM, framework="vllm", options=None, defaults=None):
+    """``reported_arguments`` of a sample whose logs hold these lines; a run given as None has no log. ``defaults``:
+    those of vLLM's parser, which say which options of the command no server states."""
     marker = capture.REPORTED[framework][0]
 
     def log(path, said):
@@ -866,7 +937,10 @@ def compared(tmp_path, profile, *runs, command=VLLM, framework="vllm", options=N
     if framework == "sglang" and options is None:
         options = options_of_the_parser(command)
     kept = (tmp_path / "profile", tmp_path / "baseline")
-    return capture.reported_arguments(framework, command, *kept, 48, options=options)
+    repeated = []
+    if framework == "vllm":
+        repeated = capture.repeats_default(command, PARSER_DEFAULTS if defaults is None else defaults)
+    return capture.reported_arguments(framework, command, *kept, 48, options=options, unsaid=repeated)
 
 
 def test_what_vllm_states_bears_the_command_out(tmp_path):
@@ -1134,36 +1208,132 @@ def test_an_aiter_of_no_known_version_stops(sampling):
     assert not sampling.ran
 
 
-def editable(sampling, monkeypatch):
-    """AITER installed from a checkout, which its distribution names."""
-    source = sampling.root / "aiter-src"
-    write(source / "aiter/__init__.py", "")
+def editable(sampling, monkeypatch, package="aiter"):
+    """``package`` installed from a checkout, which its distribution names."""
+    source = sampling.root / f"{package}-src"
+    write(source / package / "__init__.py", "")
+    write(source / package / "kernel.py", "CACHE = None\n")
+    write(source / "hsa/kernel.co", "as built\n")
     write(source / ".gitignore", "__pycache__/\n")
+    if package == "sglang":  # its parser is read from where it is imported
+        shutil.copytree(sampling.site / "sglang/srt", source / "sglang/srt")
     subprocess.run(["git", "init", "-q", str(source)], check=True)
     git(source, "add", "-A")
-    git(source, "commit", "-qm", "aiter")
-    shutil.rmtree(sampling.site / "aiter")
+    git(source, "commit", "-qm", package)
+    info = sampling.aiter_info
+    if package == "aiter":  # the commit the dependency check names is the checkout's
+        sampling.checked("image", git(source, "rev-parse", "HEAD"))
+    else:
+        info = sampling.site / f"{package}-1.0.0.dist-info"
+    shutil.rmtree(sampling.site / package)
     url = {"url": f"file://{source}", "dir_info": {"editable": True}}
-    write(sampling.aiter_info / "direct_url.json", json.dumps(url))
-    write(sampling.aiter_info / "RECORD", "")
+    write(info / "direct_url.json", json.dumps(url))
+    write(info / "RECORD", "")
     ahead_of_the_installed(sampling, monkeypatch, source)
     return source
 
 
+def as_shipped(source):
+    """What the SGLang image ships changed in its checkout of AITER: a module and a code object edited after the clone,
+    and a cache of compiled kernels git does not ignore."""
+    write(source / "aiter/kernel.py", "CACHE = ...\n")
+    write(source / "hsa/kernel.co", "patched\n")
+    write(source / "aiter/jit/flydsl_cache/kernel.pkl", "compiled")
+
+
 @needs_187
-@pytest.mark.parametrize("edited", [False, True])
-def test_a_checkout_aiter_is_installed_from_has_to_be_clean(sampling, monkeypatch, edited):
+def test_what_an_image_ships_changed_in_its_checkout_is_recorded_and_serves(sampling, monkeypatch):
     source = editable(sampling, monkeypatch)
-    if edited:
-        write(source / "aiter/__init__.py", "DIRTY = True\n")
-    env = dict(os.environ)
-    found = capture.image_identity(sampling.tree, "sglang", env, sampling.root)["amd-aiter"]
-    assert (found["belongs"], found["changed"]) == (True, edited)
-    said = {"version": found["version"], "commit": found["commit"]}
-    check = {"from": "image"} | said
-    wrong = capture.aiter_of(check, "image", {"amd-aiter": found}, {"amd-aiter": found}, None)[1]
-    assert [line for line in wrong if "local changes" in line] == (wrong if edited else [])
-    assert bool(wrong) is edited
+    as_shipped(source)
+    write(source / "aiter/added.py", "")
+    # an import fills the caches, which are counted and not compared
+    monkeypatch.setenv(
+        "FAKE_INSTALL_WRITES", f"{source}/aiter/jit/flydsl_cache/other.pkl {source}/aiter/build.log"
+    )
+    assert sampling.run() == 0, sampling.said()["failed"]
+    said = json.loads((sampling.out / "capture/manifest.json").read_text())["aiter"]["checkout"]
+    before, after = said["before_install"], said["after_install"]
+    assert sorted(before["tracked"]) == [" M aiter/kernel.py", " M hsa/kernel.co"]
+    assert list(before["untracked_sources"]) == ["aiter/added.py"]
+    for name in ("root", "tracked", "diff_sha256", "untracked_sources"):
+        assert before[name] == after[name]
+    assert (before["not_compared"]["files"], after["not_compared"]["files"]) == (1, 3)
+
+
+@needs_187
+@pytest.mark.parametrize(
+    "written, what",
+    [
+        ("aiter/kernel.py", "changed during the install: the content of"),  # edited once more
+        ("aiter/jit/core.hip", "changed during the install: aiter/jit/core.hip"),
+        ("hsa/other.co", "changed during the install: hsa/other.co"),
+        (".gitignore", "changed during the install:  M .gitignore"),
+    ],
+)
+def test_an_install_that_changes_the_images_checkout_stops(sampling, monkeypatch, written, what):
+    source = editable(sampling, monkeypatch)
+    as_shipped(source)
+    monkeypatch.setenv("FAKE_INSTALL_WRITES", f"{source}/{written}")
+    stops(sampling, "install", what)
+    assert not sampling.ran
+    assert (
+        sampling.said()["aiter"]["checkout"]["before_install"]
+        != sampling.said()["aiter"]["checkout"]["after_install"]
+    )
+
+
+@needs_187
+def test_an_images_checkout_that_git_cannot_read_stops(sampling, monkeypatch):
+    source = editable(sampling, monkeypatch)
+    write(source / ".git/index", "broken")
+    stops(sampling, "install", "cannot be read before the install")
+
+
+@needs_187
+@pytest.mark.parametrize("written", [None, "sglang/kernel.py", "sglang/added.h"])
+def test_the_engines_checkout_has_to_stay_as_the_image_ships_it(sampling, monkeypatch, written):
+    source = editable(sampling, monkeypatch, "sglang")
+    write(source / "sglang/kernel.py", "PATCHED = True\n")
+    write(source / "sglang/shipped.hip", "")
+    if written:
+        monkeypatch.setenv("FAKE_INSTALL_WRITES", f"{source}/{written}")
+        stops(sampling, "install", "the checkout of sglang changed during the install")
+    else:
+        assert sampling.run() == 0, sampling.said()["failed"]
+    said = sampling.said()["engine_checkout"]["before_install"]
+    assert (said["tracked"], list(said["untracked_sources"])) == (
+        [" M sglang/kernel.py"],
+        ["sglang/shipped.hip"],
+    )
+
+
+def held(**more):
+    said = {"root": "/x", "tracked": [], "untracked_sources": {}, "diff_sha256": "0", "not_compared": {}}
+    return said | more
+
+
+def test_a_stack_aiter_is_in_no_changed_checkout():
+    """stack.json's AITER is what its commit holds: an edit or a source file of its checkout is another AITER."""
+    for checkout_of_it, what in (
+        (held(tracked=[" M aiter/kernel.py"]), "has local changes:  M aiter/kernel.py"),
+        (held(untracked_sources={"aiter/added.py": "1"}), "has local changes: aiter/added.py"),
+        ({"root": "/x", "unreadable": "no index"}, "cannot be read: no index"),
+    ):
+        assert what == capture.not_clean(checkout_of_it)
+        image = aiter("1.0.0", "a" * 9, file="/i/aiter/__init__.py")
+        stack = aiter("1.0.0", "b" * 9, checkout=checkout_of_it)
+        check = {"from": "stack", "version": "1.0.0", "commit": "b" * 40}
+        wrong = capture.aiter_of(check, "stack", image, stack, "b" * 40)[1]
+        assert wrong == [f"the checkout of AITER at /x/aiter/__init__.py {what}"]
+    assert capture.not_clean(None) is None
+    assert capture.not_clean(held(not_compared={"files": 9, "bytes": 9})) is None
+
+
+def test_a_checkout_is_compared_by_what_it_holds_and_not_by_its_caches():
+    assert capture.unlike_checkout(None, None) is None
+    assert capture.unlike_checkout(held(), held(not_compared={"files": 9, "bytes": 9})) is None
+    assert "both before and after" in capture.unlike_checkout(held(), None)
+    assert "after the install: no index" in capture.unlike_checkout(held(), {"unreadable": "no index"})
 
 
 def record_of(sampling):
@@ -1302,12 +1472,69 @@ def test_the_defaults_of_vllms_parser_are_read(tmp_path):
     }
     said = compared(tmp_path / "sample", unstated, unstated, unstated, command=command)
     assert said["verdict"] == "unverifiable" and "max_num_seqs" in said["unverifiable"][0]
+    # the parser's defaults say why they are not stated: unproven, which the gate before serving has to allow first
+    known = defaults | {"tensor_parallel_size": 1}  # the command gives that one too
+    said = compared(tmp_path / "known", unstated, unstated, unstated, command=command, defaults=known)
+    assert said["verdict"] == "same" and {"max_num_seqs", "enable_prefix_caching"} <= set(said["unproven"])
 
 
 def test_an_option_that_spells_out_the_engines_default_stops_before_anything_serves(sampling, monkeypatch):
     monkeypatch.setattr(capture, "engine_defaults", lambda *args: {"trust_remote_code": True})
     stops(sampling, "setup", "engine's own default for trust_remote_code")
     assert sampling.ran == []
+
+
+def vllm_sources(folder, flag, default):
+    """The two files of a vLLM's sources that register its arguments, with one argument of this default, as text."""
+    registering = "class EngineArgs:\n    @staticmethod\n    def add_cli_args(parser):\n"
+    registering += f'        parser.add_argument("{flag}", default={default})\n        return parser\n'
+    write(folder / "vllm/engine/arg_utils.py", registering)
+    write(folder / "vllm/entrypoints/common/cli_args.py", "def make_arg_parser(parser):\n    return parser\n")
+    write(folder / "vllm/__init__.py", "")
+    return folder
+
+
+@pytest.mark.parametrize(
+    "word, written, passes",
+    [("auto", '"auto"', True), ("triton", '"auto"', False), ("auto", "pick_one()", False)],
+)
+def test_the_gate_before_serving_and_admission_conclude_alike(tmp_path, word, written, passes):
+    of_sources = pytest.importorskip("discover.engine_defaults")
+    from discover import admission
+
+    image = vllm_sources(tmp_path / "image", "--moe-backend", written)
+    env = dict(os.environ) | {"PYTHONPATH": str(image)}
+    proofs, refused = capture.source_proofs(["moe_backend"], {"moe_backend": [word]}, env, tmp_path)
+    assert (sorted(proofs), sorted(refused)) == ((["moe_backend"], []) if passes else ([], ["moe_backend"]))
+    command = ["vllm", "serve", "/m", "--moe-backend", word]
+    kept = of_sources.Sources(image)
+    differs, untold, unproven = admission.command_shown("vllm", command, {"model": "'/m'"}, sources=kept)
+    assert (not differs and not untold) is passes, (differs, untold)
+    assert [one.split("=")[0] for one in unproven] == sorted(proofs)
+
+
+@pytest.mark.parametrize("in_sources, passes", [("True", True), ("False", False)])
+@needs_187
+def test_a_default_the_parser_and_the_sources_do_not_give_alike_stops_at_setup(
+    sampling, monkeypatch, in_sources, passes
+):
+    pytest.importorskip("discover.engine_defaults")
+    # the parser's account: the recipe's --trust-remote-code repeats a default; the image's sources give ``in_sources``
+    monkeypatch.setattr(capture, "engine_defaults", lambda *args: {"trust_remote_code": True})
+    vllm_sources(sampling.site, "--trust-remote-code", in_sources)
+    if passes:
+        assert sampling.run() == 0, sampling.said()["failed"]
+        (proof,) = sampling.said()["defaults_not_stated"]
+        assert proof["option"] == "trust_remote_code" and proof["value"] is True and proof["sources"]
+    else:
+        stops(sampling, "setup", "trust_remote_code: the command's value is not the default")
+        assert sampling.ran == []
+
+
+def test_a_default_that_nothing_can_be_read_for_stops_and_names_the_option(tmp_path):
+    env = dict(os.environ) | {"PYTHONPATH": str(tmp_path)}  # no vllm to be found
+    proofs, refused = capture.source_proofs(["moe_backend"], {"moe_backend": ["auto"]}, env, tmp_path)
+    assert proofs == {} and list(refused) == ["moe_backend"] and refused["moe_backend"]
 
 
 def test_defaults_that_cannot_be_read_stop_before_anything_serves(sampling, monkeypatch):
@@ -1378,7 +1605,7 @@ def aiter(version, commit, **more):
         "commit": commit,
         "file": "/x/aiter/__init__.py",
         "belongs": True,
-        "changed": None,
+        "checkout": None,
     }
     return {"amd-aiter": said | more}
 
@@ -1448,6 +1675,23 @@ def test_a_stopped_run_past_the_limit_keeps_its_logs_and_results_alone(sampling,
     assert json.loads((kept / "stopped.json").read_text())["kept"] == "logs and results"
     names = {path.name for path in kept.rglob("*") if path.is_file()} - {"stopped.json"}
     assert names and all(name.endswith(".log") or name in ("result.json", "results.json") for name in names)
+
+
+@pytest.mark.parametrize("gpus, kept", [(1, "logs and results"), (4, "all")])
+def test_the_limit_of_what_a_stopped_run_keeps_is_per_card(tmp_path, monkeypatch, gpus, kept):
+    monkeypatch.setattr(capture, "UNPASSED_LIMIT", 100)
+    write(tmp_path / "work/profile/traces/one.trace.json.gz", "x" * 300)
+    (tmp_path / "out").mkdir()
+    capture.keep_unpassed(tmp_path / "work", tmp_path / "out", "launch", "why", gpus)
+    assert json.loads((tmp_path / "out/unpassed/stopped.json").read_text())["kept"] == kept
+
+
+@needs_187
+def test_a_stopped_run_is_held_to_the_limit_of_its_number_of_cards(sampling, monkeypatch):
+    seen, keep = [], capture.keep_unpassed
+    monkeypatch.setattr(capture, "keep_unpassed", lambda *args: seen.append(args[4]) or keep(*args))
+    stopped_at_the_launch(sampling)
+    assert seen == [4]
 
 
 @needs_187
@@ -1564,3 +1808,407 @@ def test_every_step_that_can_stop_has_its_own_exit_code():
     assert len(set(capture.EXIT.values())) == len(capture.EXIT)
     assert not {0, 1} & set(capture.EXIT.values())
     assert verdicts.ADMISSION  # the admission that reads the sample
+
+
+def on_cards(sampling, changes, more=None):
+    """Say something else of the model processes of these ranks ({rank: fields}), and do ``more`` to the profile."""
+
+    def change(out):
+        for number, said in changes.items():
+            path = out / f"processes/process.{PIDS[number]}.json"
+            path.write_text(json.dumps(json.loads(path.read_text()) | said))
+        if more:
+            more(out)
+
+    sampling.tamper["profile"] = change
+
+
+def stopped_over_ranks(sampling, match):
+    assert sampling.run() == capture.EXIT["versions"], sampling.said()["failed"]
+    assert match in sampling.said()["failed"]["why"], sampling.said()["failed"]["why"]
+
+
+def without_process(out, rank):
+    (out / f"processes/process.{PIDS[rank]}.json").unlink()
+
+
+def another_record(out, pid=15, **said):
+    """A further process's record, made from that of rank 1."""
+    held = json.loads((out / f"processes/process.{PIDS[1]}.json").read_text())
+    write(out / f"processes/process.{pid}.json", json.dumps(held | {"pid": pid} | said))
+
+
+NOT_EACH = "not 4 different cards"
+
+
+@needs_187
+@pytest.mark.parametrize(
+    "changes, why",
+    [
+        ({1: {"cards": []}}, "a model process that holds 0 cards"),
+        ({1: {"cards": None, "unread": {"cards": "no CUDA"}}}, "({'cards': 'no CUDA'})"),
+        ({1: {"rank": 0}}, "ranks {11: 0, 12: 0, 13: 2, 14: 3}: not 0..3"),
+        ({1: {"rank": None, "unread": {"rank": "no group"}}}, "({'rank': 'no group'})"),
+        ({0: {"world_size": 2}, 1: {"world_size": 1}}, "pid 12: a world of 1 and 1 replicas, on 4 cards"),
+        ({0: {"cards": ["uuid-0", "uuid-1"]}}, "holds 2 cards: ['uuid-0', 'uuid-1']"),
+        ({1: {"cards": ["uuid-0"]}}, "{11: ['uuid-0'], 12: ['uuid-0'], 13: ['uuid-2'], 14: ['uuid-3']}"),
+        # a plan of four cards served as two replicas of two: the ranks repeat, whatever the server states
+        (
+            {n: {"rank": n % 2, "world_size": 2} for n in range(4)},
+            "a world of 2 and 1 replicas, on 4 cards",
+        ),
+        ({1: {"model_process": False}}, NOT_EACH),
+    ],
+)
+def test_on_several_cards_each_card_and_rank_is_one_model_process(sampling, changes, why):
+    on_cards(sampling, changes)
+    stopped_over_ranks(sampling, why)
+
+
+@needs_187
+@pytest.mark.parametrize(
+    "more, why",
+    [
+        (lambda out: without_process(out, 1), NOT_EACH),
+        (lambda out: [without_process(out, rank) for rank in (1, 2, 3)], NOT_EACH),
+        (lambda out: another_record(out, cards=["uuid-9"]), NOT_EACH),
+    ],
+)
+def test_on_several_cards_a_process_record_too_few_or_too_many_stops(sampling, more, why):
+    on_cards(sampling, {}, more)
+    stopped_over_ranks(sampling, why)
+
+
+@needs_187
+def test_a_plan_of_eight_cards_that_left_the_record_of_one_process_stops(sampling, monkeypatch):
+    resolve = capture.resolve
+
+    def eight(tree, plan, env):
+        said = resolve(tree, plan, env)
+        said["recipe"]["gpus"] = 8
+        return said
+
+    def alone(out):
+        for rank in (1, 2, 3):
+            without_process(out, rank)
+            (out / f"route_attrs/route_attrs.{PIDS[rank]}.json").unlink()
+
+    monkeypatch.setattr(capture, "resolve", eight)
+    monkeypatch.setattr(capture, "gpu_count", lambda env, cwd: 8)
+    sampling.plan["gpus"] = 8
+    on_cards(sampling, {0: {"world_size": 8}}, alone)  # the one record is right as far as it goes
+    stopped_over_ranks(sampling, "not 8 different cards")
+
+
+@needs_187
+def test_records_of_processes_that_ran_no_model_and_of_the_preflight_count_for_nothing(sampling):
+    def more(out):
+        another_record(out, 15, model_process=False, rank=None, world_size=None, cards=[])
+        another_record(out, 16, model_process=False, cards=None)
+        again = [{"pid": PIDS[n], "model_process": True, "rank": n} for n in range(2)]
+        write(out / "server/preflight/runtime_check.json", json.dumps({"processes": again}))
+
+    on_cards(sampling, {}, more)
+    assert sampling.run() == 0, sampling.said()["failed"]
+    said = sampling.said()["model_processes"]
+    assert [one["pid"] for one in said] == list(PIDS)
+    assert said[2] == {"pid": 13, "rank": 2, "world_size": 4, "cards": ["uuid-2"], "unread": {}}
+
+
+def graph_of(out, rank):
+    manifest = json.loads((out / "manifest.json").read_text())
+    return next(out / one["file"] for one in manifest["graph_captures"] if f"_rank{rank}." in one["file"])
+
+
+def trace_of(out, rank):
+    return next(out.glob(f"traces/decode-TP-{rank}[.-]*trace.json.gz"))
+
+
+def unlisted(out, file):
+    manifest = json.loads((out / "manifest.json").read_text())
+    name = str(file.relative_to(out))
+    for key in ("traces", "graph_captures"):
+        manifest[key] = [one for one in manifest[key] if one["file"] != name]
+    (out / "manifest.json").write_text(json.dumps(manifest))
+
+
+def one_trace_more(out):
+    """A further trace in the decode window, of a process without a record."""
+    manifest = json.loads((out / "manifest.json").read_text())
+    file = out / "traces/decode-TP-9.trace.json.gz"
+    file.write_bytes(trace_of(out, 0).read_bytes())
+    of_rank(file, 0, pid=99)
+    listed = next(one for one in manifest["traces"] if one["phase"] == "decode")
+    manifest["traces"].append(listed | {"file": str(file.relative_to(out))})
+    (out / "manifest.json").write_text(json.dumps(manifest))
+
+
+def route(out, of, **said):
+    path = out / f"route_attrs/route_attrs.{PIDS[of]}.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | said))
+
+
+def swapped(out):
+    of_rank(trace_of(out, 0), 1, pid=PIDS[0])
+    of_rank(trace_of(out, 1), 0, pid=PIDS[1])
+
+
+@needs_187
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        (lambda out: unlisted(out, trace_of(out, 2)), "the decode window: not one trace of each"),
+        (lambda out: of_rank(trace_of(out, 2), 1), "without [(13, 2, 4)], beyond them [(12, 1, 4)]"),
+        (one_trace_more, "beyond them [(99, 0, 4)]"),
+        (swapped, "without [(11, 0, 4), (12, 1, 4)], beyond them [(11, 1, 4), (12, 0, 4)]"),
+        # the file's name and the manifest say rank 1, the trace itself says 0
+        (lambda out: of_rank(trace_of(out, 1), 0, pid=PIDS[1]), "beyond them [(12, 0, 4)]"),
+        (lambda out: of_rank(trace_of(out, 1), 1, world=8), "beyond them [(12, 1, 8)]"),
+        (lambda out: unlisted(out, graph_of(out, 3)), "the graph "),
+        (lambda out: of_rank(graph_of(out, 3), 0), "without [(14, 3, 4)], beyond them [(11, 0, 4)]"),
+        (lambda out: (out / "route_attrs/route_attrs.14.json").unlink(), "route records of the pids"),
+        (lambda out: route(out, 1, pid=11), "route records of the pids"),
+        (lambda out: [route(out, 0, rank=1), route(out, 1, rank=0)], "pid 11 says rank 1, its process"),
+        (
+            lambda out: trace_of(out, 0).write_bytes(gzip.compress(b'{"traceEvents": []}')),
+            "does not say which",
+        ),
+    ],
+)
+def test_on_several_cards_each_trace_and_route_record_is_of_its_process(sampling, change, why):
+    sampling.tamper["profile"] = change
+    stopped_over_ranks(sampling, why)
+
+
+@needs_187
+def test_a_route_record_of_a_process_that_ran_no_model_does_not_stop_the_run(sampling):
+    sampling.tamper["profile"] = lambda out: write(
+        out / "route_attrs/route_attrs.99.json",
+        json.dumps({"schema": "route-attrs/1", "routes": [], "pid": 99}),
+    )
+    assert sampling.run() == 0, sampling.said()["failed"]
+
+
+@needs_187
+def test_a_route_record_that_states_no_rank_is_matched_by_its_pid(sampling):
+    sampling.tamper["profile"] = lambda out: route(out, 1, rank=None)
+    assert sampling.run() == 0, sampling.said()["failed"]
+
+
+@needs_187
+def test_a_server_that_states_data_parallel_replicas_stops_the_run(sampling):
+    def replicas(out):
+        log = out / "server/server.log"
+        log.write_text(log.read_text().replace("'tp_size': 4", "'tp_size': 4, 'dp_size': 2"))
+        assert "'dp_size': 2" in log.read_text()
+
+    on_cards(sampling, {n: {"rank": n % 2, "world_size": 2} for n in range(4)}, replicas)
+    stopped_over_ranks(sampling, "the server states 2 data-parallel replicas")
+
+
+def process_said(pid, rank, card, **more):
+    said = {"pid": pid, "model_process": True, "rank": rank, "world_size": 2, "cards": [card]}
+    return said | {"unread": {}} | more
+
+
+@pytest.mark.parametrize(
+    "records, why",
+    [
+        # any two of a machine's cards, and whatever each process numbers them
+        ([process_said(1, 0, "u3"), process_said(2, 1, "u5")], None),
+        ([process_said(1, 0, "u0"), process_said(1, 0, "u0"), process_said(2, 1, "u1")], None),
+        ([process_said(1, 0, "u0"), process_said(1, 1, "u0"), process_said(2, 1, "u1")], "that differ"),
+        ([process_said(1, 0, "u0"), process_said(2, 0, "u1")], "ranks {1: 0, 2: 0}"),
+        ([process_said(1, 0, "u0")], "not 2 different cards"),
+        ([], "not 2 different cards"),
+        ([process_said(1, 0, ""), process_said(2, 1, "u1")], "pid 1: cards [''] do not name each card"),
+        ([process_said(1, 0, "u0"), process_said(2, 1, None)], "pid 2: cards [None] do not name each card"),
+    ],
+)
+def test_what_the_model_processes_of_two_cards_have_to_say(records, why):
+    ranks, wrong = capture.ranks_of(records, 2, 1)
+    if why is None:
+        assert (ranks, wrong) == ({1: 0, 2: 1}, [])
+    else:
+        assert why in "; ".join(wrong), wrong
+
+
+def vllm_profile(out, windows):
+    """A vLLM profile of two cards: traces listed by window, a route record of each process."""
+    listed = []
+    for name, ranks in windows.items():
+        phase, kind = name.split("-")
+        traces = []
+        for number, rank in enumerate(ranks):
+            file = out / f"traces/{name}_{number}.pt.trace.json.gz"
+            write(file, "")
+            file.write_bytes(gzip.compress(b""))
+            of_rank(file, rank, world=2)
+            traces.append({"file": str(file.relative_to(out))})
+        listed.append({"window": name, "phase": phase, "kind": kind, "traces": traces})
+    write(out / "manifest.json", json.dumps({"windows": listed}))
+    for rank in range(2):
+        write(out / f"route_attrs/route_attrs.{PIDS[rank]}.json", json.dumps({"pid": PIDS[rank]}))
+    return {PIDS[rank]: rank for rank in range(2)}
+
+
+@pytest.mark.parametrize("missing", [None, "decode-timed", "decode-stacks", "prefill-stacks"])
+def test_timed_and_stack_windows_are_each_held_to_the_ranks(tmp_path, missing):
+    names = ("decode-timed", "decode-stacks", "prefill-timed", "prefill-stacks")
+    ranks = vllm_profile(tmp_path, {name: [0] if name == missing else [0, 1] for name in names})
+    wrong = capture.unlike_ranks(tmp_path, ranks, 2)
+    if missing is None:
+        assert wrong == []
+    else:
+        assert len(wrong) == 1 and wrong[0].startswith(f"the {missing} window"), wrong
+
+
+def test_a_window_without_any_trace_is_not_passed_over(tmp_path):
+    ranks = vllm_profile(tmp_path, {"decode-timed": [0, 1], "decode-stacks": []})
+    assert capture.unlike_ranks(tmp_path, ranks, 2)[0].startswith("the decode-stacks window")
+
+
+def test_a_route_record_of_a_process_that_ran_no_model_is_not_read(tmp_path):
+    ranks = vllm_profile(tmp_path, {"decode-timed": [0, 1]})
+    # a process of the server that asks a route without running the model: the engine's main process
+    write(tmp_path / "route_attrs/route_attrs.99.json", json.dumps({"pid": 99, "rank": 7}))
+    assert capture.unlike_ranks(tmp_path, ranks, 2) == []
+    # and it does not stand in for a model process whose record is not there
+    (tmp_path / f"route_attrs/route_attrs.{PIDS[1]}.json").unlink()
+    assert capture.unlike_ranks(tmp_path, ranks, 2) == [
+        f"route records of the pids [{PIDS[0]}], not one of each model process [{PIDS[0]}, {PIDS[1]}]"
+    ]
+
+
+def test_a_trace_of_another_world_is_not_one_of_these_processes(tmp_path):
+    ranks = vllm_profile(tmp_path, {"decode-timed": [0, 1]})
+    of_rank(tmp_path / "traces/decode-timed_1.pt.trace.json.gz", 1, world=8)
+    (wrong,) = capture.unlike_ranks(tmp_path, ranks, 2)
+    assert f"without [({PIDS[1]}, 1, 2)], beyond them [({PIDS[1]}, 1, 8)]" in wrong
+
+
+@needs_187
+@pytest.mark.parametrize("option", [["--dp", "2"], ["--data-parallel-size", "2"], ["--dp-size=4"]])
+def test_a_plan_with_data_parallel_replicas_is_not_sampled(sampling, monkeypatch, option):
+    resolve = capture.resolve
+
+    def replicas(tree, plan, env):
+        said = resolve(tree, plan, env)
+        said["recipe"]["launch"]["command"] += option
+        sampling.parser_of(said["recipe"]["launch"]["command"])
+        return said
+
+    monkeypatch.setattr(capture, "resolve", replicas)
+    assert sampling.run() == capture.EXIT["setup"]
+    assert "data-parallel replicas or pipeline stages is not sampled" in sampling.said()["failed"]["why"]
+    assert not sampling.ran
+
+
+@needs_187
+def test_one_card_is_sampled_with_records_that_say_no_rank_or_card(sampling, monkeypatch):
+    resolve = capture.resolve
+
+    def one(tree, plan, env):
+        said = resolve(tree, plan, env)
+        said["recipe"]["gpus"] = 1
+        return said
+
+    monkeypatch.setattr(capture, "resolve", one)
+    monkeypatch.setattr(capture, "gpu_count", lambda env, cwd: 1)
+    sampling.plan["gpus"] = 1
+    sampling.records = {name: None for name in ("rank", "world_size", "cards")}
+    assert sampling.run() == 0, sampling.said()["failed"]
+    assert sampling.said()["model_processes"][0]["cards"] is None
+
+
+@needs_187
+def test_a_plan_that_names_no_number_of_cards_stops_with_its_own_code(sampling):
+    del sampling.plan["gpus"]
+    assert sampling.run() == capture.EXIT["setup"]
+    assert "'gpus'" in sampling.said()["failed"]["why"]
+
+
+@pytest.mark.parametrize(
+    "command, options, replicated",
+    [
+        (["serve", "--data-parallel-size", "2"], None, True),
+        (["serve", "-dp", "2"], None, True),
+        (["serve", "-dp=2"], None, True),
+        (["serve", "-dp", "1", "--data_parallel_size=1"], None, False),
+        (["serve", "--tensor-parallel-size", "8"], None, False),
+        (["serve", "--pipeline-parallel-size", "2"], None, False),  # vLLM captures no graph
+        (["serve", "--dp", "2"], {"--dp": ["dp_size", None], "--dp-size": ["dp_size", None]}, True),
+        (["serve", "--dp-s", "1"], {"--dp-size": ["dp_size", None]}, False),
+        (["serve", "--pp", "2"], {"--pp": ["pp_size", None], "--pp-size": ["pp_size", None]}, True),
+    ],
+)
+def test_what_a_several_card_sample_cannot_hold_apart(command, options, replicated):
+    assert capture.replicated(command, options) is replicated
+
+
+def test_a_trace_says_its_process_wherever_the_events_begin(tmp_path):
+    event = {"ph": "X", "cat": "cpu_op", "name": 'a "quoted" {name}', "pid": 41, "tid": 41}
+    kernel = {"ph": "X", "cat": "kernel", "name": "k", "pid": 2}
+    # as Kineto writes it for a process in several groups: objects stand before the rank is said
+    info = {"backend": "nccl", "pg_config": [{"ranks": [0, 5]}], "rank": 5, "world_size": 8}
+    said = {"distributedInfo": info, "pad": "x" * (3 << 20)}
+    file = tmp_path / "one.trace.json.gz"
+    file.write_bytes(gzip.compress(json.dumps(said | {"traceEvents": [kernel, event]}).encode()))
+    assert capture.trace_process(file) == (41, 5, 8)
+    # the operators of a second process, far behind the first one's
+    other = said | {"traceEvents": [event, {**event, "name": "x" * (3 << 20)}, {**event, "pid": 42}]}
+    file.write_bytes(gzip.compress(json.dumps(other).encode()))
+    with pytest.raises(ValueError, match="holds the CPU operators of 2 processes: 41, 42"):
+        capture.trace_process(file)
+    file.write_bytes(gzip.compress(json.dumps({"traceEvents": [kernel, event]}).encode()))
+    with pytest.raises(ValueError, match="does not say which process"):
+        capture.trace_process(file)
+
+
+READ_BYTES = 1 << 20  # what trace_process takes of a trace at a time
+TRACE_OPERATOR = '{"ph": "X", "cat": "cpu_op", "name": "aten::add", "pid": 4224, "tid": 1}'
+TRACE_HEAD = '{"distributedInfo": {"rank": 0, "world_size": 1}, "traceEvents": [\n'
+
+
+@pytest.mark.parametrize("digits", [1, 2, 3, 4])
+def test_a_read_that_ends_inside_a_pid_does_not_make_a_second_process(tmp_path, digits):
+    into = TRACE_OPERATOR.index("4224") + digits  # of the first operator, what the first read holds
+    text = (
+        TRACE_HEAD
+        + " " * (READ_BYTES - len(TRACE_HEAD) - into)
+        + TRACE_OPERATOR
+        + ",\n"
+        + TRACE_OPERATOR
+        + "\n]}"
+    )
+    assert text[:READ_BYTES].endswith("4224"[:digits])
+    file = tmp_path / "one.trace.json"
+    file.write_text(text)
+    assert capture.trace_process(file) == (4224, 0, 1)
+
+
+def test_the_digits_a_trace_ends_on_are_no_pid(tmp_path):
+    file = tmp_path / "cut.trace.json"  # cut off inside the pid of its second operator
+    file.write_text(TRACE_HEAD + TRACE_OPERATOR + ",\n" + TRACE_OPERATOR[: TRACE_OPERATOR.index("4224") + 2])
+    assert capture.trace_process(file) == (4224, 0, 1)
+
+
+def test_the_rank_is_read_where_a_read_ends_just_before_it(tmp_path):
+    head, key = '{"pad": "', '", "distributedInfo":'
+    text = head + "x" * (READ_BYTES - len(head) - len(key) - 2) + key + " " * 8
+    text += '{"rank": 1, "world_size": 2}, "traceEvents": [' + TRACE_OPERATOR + "]}"
+    assert text[:READ_BYTES].endswith(":  ")
+    file = tmp_path / "one.trace.json"
+    file.write_text(text)
+    assert capture.trace_process(file) == (4224, 1, 2)
+
+
+@pytest.mark.parametrize("damage", ["cut off", "overwritten"])
+def test_a_trace_that_does_not_unpack_is_named(tmp_path, damage):
+    whole = gzip.compress((TRACE_HEAD + TRACE_OPERATOR + "]}").encode())
+    broken = {"cut off": whole[: len(whole) // 2], "overwritten": whole[:10] + b"\xff" * (len(whole) - 10)}
+    file = tmp_path / "one.trace.json.gz"
+    file.write_bytes(broken[damage])
+    # what the sample catches, so that it stops in order and keeps what it has
+    with pytest.raises(ValueError, match="one.trace.json.gz does not unpack"):
+        capture.trace_process(file)
