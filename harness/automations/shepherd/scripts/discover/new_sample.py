@@ -28,7 +28,13 @@ only the runner knows: inventory, sources, jit, hub, accepted_licenses. The depe
                 "{preflight_request}", "--out", "{preflight}"]
     weights:   ["{python}", "-B", "{tree}/benchmarks/workload/preflight.py", "weights", "--request",
                 "{preflight_request}"]
-    admission: ["{python}", "-B", "-m", "discover.admission", "{plan}", "{out}", "{admission}"]
+    admission: ["{python}", "-B", "-m", "discover.admission", "{plan}", "{out}", "{admission}", "--tree",
+                "{tree}"]
+
+and the sampling (capture.py)
+
+    capture:   ["{python}", "-B", "-m", "discover.capture", "{plan}", "{out}", "--tree", "{tree}", "--request",
+                "{preflight_request}"]
 
 ``weights`` is run on the machine, before the sampling, where the preflight could not see the weight cache; a runner
 whose preflight can see it needs none.

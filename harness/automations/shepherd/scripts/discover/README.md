@@ -202,9 +202,69 @@ is answered with a sample the other kept. Every reply about a rehearsal or about
 A run that was killed could not give its machine back. The provider ends every machine at its own deadline, and
 `python3 -m discover.new_sample reap --config <file> --machine <out>/new/machine.json` stops it and looks for it.
 
-**Not connected: admission of a sample from a real machine.** The admission program (`python3 -m discover.admission`) is
-not in this tree yet, and this repository holds no provider of real machines. The preflight is
-`benchmarks/workload/preflight.py` where the tree has it; the rehearsal does not run it. What is here rehearses the flow
+**The sampling program** (`capture.py`, what a runner names as `programs.capture`) runs on the machine, in the recipe's
+image. It runs the preflight there again, installs the tree (`scripts/install_aklr.sh`), takes `workload profile` and
+then `workload measure --repeats 2` from one version file and one work directory, and writes `capture/` and `baseline/`.
+It needs all of [#187](https://github.com/zhenhuang12/AKLR/pull/187), the servers' process record and the profile's
+`--keep-sources`, `--route-record` and `--waves-before-window`, and the dependency check of
+[#189](https://github.com/zhenhuang12/AKLR/pull/189), `benchmarks/workload/preflight.py`. Its test runs that reach the
+install are skipped, saying so, in a checkout without #187.
+A run that stops keeps what it had sampled in `unpassed/`, with the step and the reason in `unpassed/stopped.json`; it
+is no sample, and past 2 GiB the logs and results alone are kept. The program stops, naming the step in
+`capture_run.json`, where:
+
+- which AITER serves (the image's or `stack.json`'s) is not the same by the recipe, the preflight, what the install left
+  or replaced, and what each server process says it imported. The sample records it (`manifest.json`, `aiter`), and
+  `sources.json` passes it to the packing;
+- the imported `aiter` is not of the `amd-aiter` distribution that is read, that version cannot be read, or the checkout
+  it was installed from has local changes; the engine installed is not of the version the image's tag states;
+- the installed packages are not those the dependency check expects (`expected.packages`); an image's AITER is not the
+  one whose `RECORD` the check states for that image (byte for byte), or names no commit where none is stated;
+- the dependency check made before the machine was asked for (`<out>/preflight.json`) says another AITER source,
+  version or commit than the one on the machine, or lacks one of them. A run on its own has no such file: that is
+  recorded, and admission judges it;
+- `--tracelens` is not an unchanged checkout at the pinned commit, which `manifest.json` records;
+- a server process loaded another AKLR or engine than planned, the engine's plugin is not registered, AKLR is no enabled
+  provider of AITER's plugin interface, or `AITER_PLUGINS` turns that interface off;
+- the measurement is not exactly the two runs asked for, each with its log, one result and all its requests completed;
+- the servers' own statements of their arguments do not pass. Every log is read, and every statement in it: each has to
+  be whole, non-empty and like the others, name the model (SGLang also its parallel size, memory fraction, prefill chunk
+  and CUDA graph configuration) and every option of the launch command with the command's value, where that is a plain
+  one. Between the profiled server and a measured one only the probes and what a server takes anew at each start may
+  differ. The verdict is `same`, `differing` or `unverifiable`, and only `same` passes. A vLLM server states only what
+  differs from its parser's defaults. Those are read from the image before anything serves (the run stops there where
+  they cannot be), and an option that repeats one is recorded as unproven: the log cannot bear it out.
+
+What the program does not show:
+
+- The measured servers are not asked what they loaded. That they loaded what the profiled one did rests on one version
+  file, one work directory, the same launch and the same statements of their arguments.
+- On several cards the number of model processes that left a record is recorded and not held against the number of
+  cards (the dependency check's server check does that where it runs).
+
+A vLLM recipe without `--enforce-eager` is profiled only with `--grant`, the workload owner's file of permitted
+overrides. Where `AKLR_EXECUTION_FILE` is not set it is written from the registry, which needs `skopeo` on the machine.
+The program has run against stand-ins alone: it has not run on a GPU.
+
+**Admission** (`discover.admission`, with the two gates against the baseline in `discover.gates`) reads what the capture
+left and runs nothing on a machine. In the runner's configuration:
+
+```json
+"admission": ["{python}", "-B", "-m", "discover.admission", "{plan}", "{out}", "{admission}", "--tree", "{tree}"]
+```
+
+It needs the evidence check (`evidence/`) beside it and judges nothing without it (exit 2). A record that is missing does
+not pass: no launch or AITER block in the manifest, a server that did not print its arguments. The launches are compared
+from the run records and from the line in which each server prints its arguments. The baseline is the two runs `1-A` and
+`2-A` with every request done; each server has to show the command it was started with, option by option; and the captured
+server may differ from a measured one only in the port, the random seed, the profiler's switch and configuration and the
+key of its control calls. An option vLLM leaves out because the command gives its default (`--tensor-parallel-size 1`)
+is recorded as unproven, not as alike. The AITER is held the same way: the preflight's record, the check made again on
+the machine and what was found installed have to name one source, version and commit. Its tests are `harness/tests/shepherd/test_discover_admission.py`.
+
+**Not connected: a sample from a real machine.** This repository holds no provider of real machines. The preflight is
+`benchmarks/workload/preflight.py` where the tree has it; the rehearsal runs neither it nor admission. What is here
+rehearses the flow
 with stand-ins (`standins/`, `fake_machine.py`), and no GPU sample has been taken this way:
 
 ```bash
@@ -254,6 +314,8 @@ commit of the run. The command is read from that branch too, so it works once th
 | `local.py`, `simulate.py`, `demo/` | the three ways to run it by hand |
 | `intake.py`, `job.py`, `publish.py` | the steps of the workflow |
 | `new_sample.py`, `registry.py`, `verdicts.py`, `weights_first.py` | taking a new sample, keeping it, and what it has to show |
+| `capture.py` | sampling on the machine |
+| `admission.py`, `gates.py` | holding a new sample to its checks, the two against its baseline among them |
 | `provider.py`, `fake_machine.py`, `standins/` | the machine a sample is taken on, and what rehearses it |
 | `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |
 | `reply.py` | what a run may say outside its runner |
