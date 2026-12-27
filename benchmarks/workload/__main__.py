@@ -58,6 +58,12 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--out", type=Path, required=True, help="a fresh directory")
             command.add_argument("--work", type=Path, help="default <out>/work")
             command.add_argument("--hub", type=Path, default=os.environ.get("HF_HUB_CACHE"))
+        if name in ("measure", "profile"):
+            command.add_argument(
+                "--trace-dispatch",
+                action="store_true",
+                help="run the servers with AKLR_TRACE=op: a line in the server's log for each distinct dispatch",
+            )
         if name == "measure":
             command.add_argument("--repeats", type=positive_int, default=1, help="of every version")
         if name == "profile":
@@ -73,6 +79,11 @@ def parser() -> argparse.ArgumentParser:
                 "--route-record",
                 action="store_true",
                 help="also record what AKLR's routes read (route_probe/); it costs speed where it records",
+            )
+            command.add_argument(
+                "--call-records",
+                action="store_true",
+                help="run the server with AKLR_EXPORT into <out>/call_records; a route may take another path then",
             )
             command.add_argument(
                 "--keep-sources",
@@ -142,6 +153,12 @@ def main(argv: list[str] | None = None) -> int:
         session = Session(args.command, args.workload, plan, versions, grant, out, work)
         if args.command == "profile" and plan["framework"]["id"] == "vllm":
             profile_vllm.check_launch(session.launches["A"]["command"])
+        if getattr(args, "trace_dispatch", False):
+            session.extra_env["AKLR_TRACE"] = "op"
+        if getattr(args, "call_records", False):
+            session.extra_env |= {"AKLR_EXPORT": "1", "AKLR_EXPORT_DIR": str(out / "call_records")}
+        if session.extra_env:
+            session.results["extra_env"] = session.extra_env
     except (Refused, ConfigError, OSError, ValueError, KeyError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return EXIT_CODES["refused"]

@@ -39,6 +39,8 @@ class Session:
         self.plan, self.versions, self.out, self.work = plan, versions, out, work
         self.host: dict = {}
         self.served_reports: dict = {}
+        # variables every server of this command is given beside its own; none unless the command asked
+        self.extra_env: dict[str, str] = {}
         self.launches = {
             version.label: resolve_launch(plan, version.overrides, grant, version.env(work))
             for version in versions
@@ -117,7 +119,8 @@ class Session:
     def server_environment(self, version: Version, extra_env: dict[str, str]) -> dict[str, str]:
         """The whole environment a server of the version is started in: the image's, then the version's and
         ``extra_env``."""
-        return {**execution_env(self.host["image_env"]), **self._server_env(version, extra_env)}
+        extra = {**self.extra_env, **extra_env}
+        return {**execution_env(self.host["image_env"]), **self._server_env(version, extra)}
 
     @contextmanager
     def server(
@@ -130,7 +133,7 @@ class Session:
         """The version's server, started in ``out`` with its log there; the caller waits for it to be ready."""
         out.mkdir(parents=True, exist_ok=True)
         command = [*self.launches[version.label]["command"], *extra_arguments]
-        env = self._server_env(version, extra_env or {})
+        env = self._server_env(version, {**self.extra_env, **(extra_env or {})})
         # SGLang's Engram table drops the weights from the page cache, so the server before this one may have too.
         cache_weights(self.plan, self.host)
         server = start(command, env, self.host, out / "server.log", cwd=out)
