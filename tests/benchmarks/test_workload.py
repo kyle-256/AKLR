@@ -454,8 +454,10 @@ def test_a_profile_captures_both_phases_of_every_rank_under_load(
     assert server["env"]["SGLANG_GRAPH_BATCH_CAPTURE"] == "1"
     assert server["env"]["TRACELENS_SHAPE_DISCOVERY"] == "1"
     assert server["env"]["PS_PROCESS_RECORD_DIR"] == str(tmp_path / "out/processes")
-    # the route probe's and the process record's sitecustomize first: each runs the next, the shape tool's last
-    assert server["env"]["PYTHONPATH"].startswith(f"{profile.ROUTE_PROBE}:{profile.PROCESS_RECORD}:{tool}:")
+    assert server["env"]["PS_CAPTURE_STACKS_DIR"] == str(tmp_path / "out/capture_stacks")
+    # the probes' sitecustomize first: each runs the next, the shape tool's last
+    hooks = (profile.ROUTE_PROBE, profile.PROCESS_RECORD, profile.STACK_PROBE, tool)
+    assert server["env"]["PYTHONPATH"].startswith(":".join(map(str, hooks)) + ":")
     prefill, stop, decode, _ = host.posts
     assert (prefill["path"], stop["path"]) == ("/start_profile", "/stop_profile")
     assert (decode["body"]["profile_id"], decode["body"]["num_steps"]) == ("decode", 16)
@@ -477,7 +479,12 @@ def test_a_profile_captures_both_phases_of_every_rank_under_load(
     assert [window["steps"] for window in manifest["windows"]] == [4, 16] and manifest[
         "requests_in_flight"
     ] == 48
-    assert [Path(trace["file"]).parts[0] for trace in manifest["graph_captures"]] == ["traces"]
+    assert [Path(trace["file"]).parts[0] for trace in manifest["graph_captures"]] == ["traces"] * 4
+    stacks = manifest["capture_stacks"]
+    assert [(one["ranks"], one["by"]) for one in stacks["processes"]] == [
+        ([n], {"thread": 1}) for n in range(4)
+    ]
+    assert (stacks["asked"], stacks["missing"]) == ("thread", [])
     assert manifest["switches"]["AKLR_AITER_PLUGIN"] == "1" and manifest["switches"]["AKLR_DISABLE"] == "0"
     assert manifest["sources"] == {"sglang": "sources/sglang", "aiter": "sources/aiter"}
     assert json.loads((tmp_path / "out/sources.json").read_text()) == manifest["sources"]
@@ -504,7 +511,8 @@ def test_a_profile_asks_the_server_for_nothing_new_unless_told_to(tmp_path, vers
         "SGLANG_TORCH_PROFILER_DIR": traces,
         "SGLANG_GRAPH_BATCH_CAPTURE": "1",
         "TRACELENS_SHAPE_DISCOVERY": "1",
-        "PYTHONPATH": str(tool),
+        "PS_CAPTURE_STACKS_DIR": str(tmp_path / "out/capture_stacks"),
+        "PYTHONPATH": f"{profile.STACK_PROBE}:{tool}",
     }
     assert results["capture"]["arguments"] == ["--enable-profile-cuda-graph"]
     assert results["capture"]["request"] == {
@@ -534,16 +542,63 @@ def test_only_a_profile_that_asks_mounts_the_route_probe(tmp_path, versions, hos
         assert str(profile.PROCESS_RECORD) not in server["env"].get("PYTHONPATH", "")
 
 
+def test_a_profile_fails_when_one_process_says_nothing_of_its_captures(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    host.server_options["silent_rank"] = 3
+    code, results = run(tmp_path, "profile", "--version", versions["new"])
+    assert (code != 0, results["outcome"]) == (True, "failed")
+    assert results["error"].startswith(
+        "rank 3: the stack probe reported nothing of 1 of its 1 graph captures"
+    )
+    manifest = json.loads((tmp_path / "out/manifest.json").read_text())
+    assert [one["ranks"] for one in manifest["capture_stacks"]["processes"]] == [[0], [1], [2]]
+
+
+def test_a_capture_without_stacks_is_set_aside_and_fails_only_a_run_that_needs_it(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    host.server_options["graph_sizes"] = [1, 2]
+    host.server_options["refused_files"] = ["DecodeCudaGraphRunner_bs_1_rank3.json.gz"]
+    code, results = run(tmp_path, "profile", "--version", versions["new"])
+    # one of the eight captures of its kind is more than a tenth
+    assert (code != 0, results["outcome"]) == (True, "failed")
+    assert results["error"].startswith("1 of the 8 captures of DecodeCudaGraphRunner have no Python stacks")
+    manifest = json.loads((tmp_path / "out/manifest.json").read_text())
+    # only rank 3's capture was refused, and the graph goes with every rank's
+    moved = [f"DecodeCudaGraphRunner_bs_1_rank{rank}.json.gz" for rank in range(4)]
+    assert [(one["file"], one["refused"]) for one in manifest["capture_stacks"]["refused"]] == [
+        (name, name == moved[3]) for name in moved
+    ]
+    assert all((tmp_path / "out/traces/capture_stacks_refused" / name).is_file() for name in moved)
+    assert [one["file"] for one in manifest["graph_captures"]] == [
+        f"traces/graph_capture_profile/DecodeCudaGraphRunner_bs_2_rank{rank}.json.gz" for rank in range(4)
+    ]
+
+
+def test_a_profile_asked_for_torchs_stacks_mounts_no_stack_probe(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    code, results = run(tmp_path, "profile", "--version", versions["new"], "--capture-stacks", "torch")
+    assert (code, results["outcome"], results["error"]) == (0, "captured", None)
+    (server,) = host.servers
+    assert "PS_CAPTURE_STACKS_DIR" not in server["env"]
+    assert str(profile.STACK_PROBE) not in server["env"].get("PYTHONPATH", "")
+    manifest = json.loads((tmp_path / "out/manifest.json").read_text())
+    assert manifest["capture_stacks"]["asked"] == "torch" and not manifest["capture_stacks"]["processes"]
+
+
 def test_a_profile_of_the_steps_times_alone_leaves_off_what_slows_the_engine(tmp_path, versions, host):
     host.set_client(point_s=30)
     code, results = run(tmp_path, "profile", "--version", versions["new"], "--timing-only", "--keep-sources")
     assert (code, results["outcome"], results["error"]) == (0, "captured", None)
     (server,) = host.servers
     assert "--enable-profile-cuda-graph" not in server["argv"]
-    assert not {"SGLANG_GRAPH_BATCH_CAPTURE", "PS_ROUTE_ATTRS_DIR", "PS_PROCESS_RECORD_DIR"} & set(
-        server["env"]
-    )
-    assert str(profile.ROUTE_PROBE) not in server["env"]["PYTHONPATH"]
+    probes = {
+        "SGLANG_GRAPH_BATCH_CAPTURE",
+        "PS_ROUTE_ATTRS_DIR",
+        "PS_PROCESS_RECORD_DIR",
+        "PS_CAPTURE_STACKS_DIR",
+    }
+    assert not probes & set(server["env"])
+    assert str(profile.ROUTE_PROBE) not in server["env"].get("PYTHONPATH", "")
     assert results["capture"]["arguments"] in ([], ())
     for window in (host.posts[0], host.posts[2]):
         body = window["body"]

@@ -83,6 +83,14 @@ def parser() -> argparse.ArgumentParser:
                 default=profile.WAVES_BEFORE_WINDOW,
                 help="waves of requests into the point before the first window opens (default: %(default)s)",
             )
+            command.add_argument(
+                "--capture-stacks",
+                choices=("thread", "torch"),
+                default="thread",
+                help="SGLang: who records the Python stacks of the graphs' capture, the capturing thread alone "
+                "(stack_probe/) or torch's tracer, as the engine asks, which before torch 2.12 can fault the "
+                "server (default: %(default)s)",
+            )
     return root
 
 
@@ -145,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.timing_only,
                 args.route_record,
                 args.keep_sources,
+                args.capture_stacks,
             )
         ),
         "served": served.run,

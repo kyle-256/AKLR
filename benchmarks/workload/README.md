@@ -74,6 +74,7 @@ The default captures stacks, shapes and graph traces. Choose additional evidence
 | `--timing-only` | Record step timing without stacks, shapes or graph traces. Incompatible with `--route-record` and `--tracelens`. |
 | `--route-record` | Mount the optional [route probe](route_probe/README.md) on the profiled server and write branch evidence to `route_attrs/`. |
 | `--keep-sources` | Keep the framework and AITER Python sources in `sources/` alongside `sources.json`. For a full profile, also record [what each server process loaded](process_record/README.md) in `processes/`. |
+| `--capture-stacks thread\|torch` | Who records the Python stacks of the graphs' capture: the capturing thread alone ([stack probe](stack_probe/README.md), the default), or torch's tracer as SGLang asks. `manifest.json` says which, capture by capture, under `capture_stacks`. |
 
 Keep timing baselines separate from instrumented runs. The probes can affect throughput. Check the effect on the
 target workload before using its measurements. A sample with the AITER plugin enabled needs evidence of the

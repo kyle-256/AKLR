@@ -41,6 +41,7 @@ from utils.files import utc_now, write_json
 from utils.server import start_server, stop
 
 from workload.definition import Refused
+from workload.refused_captures import set_aside
 from workload.session import Session
 
 # The steps of each window. A prefill step runs without a CUDA graph, so its trace is far larger.
@@ -66,6 +67,7 @@ FIND_PACKAGES = (
     "if (spec := importlib.util.find_spec(name)) else None for name in sys.argv[1:]}))"
 )
 STEP = re.compile(r'"name": "step\[(\w+)')
+CAPTURE_RANK = re.compile(r"_rank(\d+)(?=\.json)")  # in the name of a graph capture's trace
 # In a TraceLens checkout: gives shapes to the kernels that do not go through PyTorch's dispatcher (Triton, FlyDSL).
 SHAPE_TOOL = Path("TraceLens/TraceUtils/generic_shape_profiler")
 # Records what AKLR's routes read when they are asked (route_probe/README.md): for a profiled server alone, when
@@ -73,6 +75,8 @@ SHAPE_TOOL = Path("TraceLens/TraceUtils/generic_shape_profiler")
 ROUTE_PROBE = Path(__file__).resolve().parent / "route_probe"
 # Each server process's own statement of what it runs (process_record/README.md): asked for with the sources.
 PROCESS_RECORD = Path(__file__).resolve().parent / "process_record"
+# Records the Python stacks of the graphs' capture on the capturing thread (stack_probe/README.md).
+STACK_PROBE = Path(__file__).resolve().parent / "stack_probe"
 
 
 def check_request(
@@ -214,6 +218,66 @@ def _but_python(directory: str, names: list[str]) -> list[str]:
     ]
 
 
+def stacks_account(out: Path, captures: list[Path], asked: str, ranks: range) -> dict:
+    """How the Python stacks of each graph capture were taken: ``thread`` by stack_probe, ``torch`` by torch's tracer as
+    the engine asks, ``none`` not at all. The windows' are always torch's. Each rank's process records its own, so the
+    account is by process, and with ``thread`` asked, ``missing`` says which rank has no capture, or one the probe says
+    nothing of, or fewer captures than another. The probe's status files are removed."""
+    raw, said, processes, problems = out / "capture_stacks", {}, [], []
+    for file in sorted(raw.glob("status_*.json")):
+        try:
+            process = json.loads(file.read_text())
+        except (OSError, ValueError) as error:
+            problems.append(f"{file.name} cannot be read: {type(error).__name__}")
+            continue
+        problems += process["problems"]
+        mine = {
+            one["file"]: {k: v for k, v in one.items() if k != "file"} for one in process["graph_captures"]
+        }
+        if not mine:
+            continue
+        said |= mine
+        errors = [one["clock_error_ns"] for one in mine.values() if "clock_error_ns" in one]
+        processes.append(
+            {
+                "pid": process["pid"],
+                "ranks": sorted({int(found[1]) for name in mine if (found := CAPTURE_RANK.search(name))}),
+                "captures": len(mine),
+                "by": dict(Counter(one["by"] for one in mine.values())),
+                "clock_error_ns": max(errors, default=None),
+            }
+        )
+    shutil.rmtree(raw, ignore_errors=True)
+    missing = []
+    if asked == "thread":
+        of_rank = {rank: {} for rank in ranks}  # rank -> {the name without it: the file}
+        for file in captures:
+            if (found := CAPTURE_RANK.search(file.name)) and int(found[1]) in of_rank:
+                of_rank[int(found[1])][CAPTURE_RANK.sub("", file.name)] = file.name
+        every = set().union(*of_rank.values())
+        for rank, files in of_rank.items():
+            if not files:
+                missing.append(f"rank {rank} wrote no graph capture")
+                continue
+            if silent := sorted(name for name in files.values() if name not in said):
+                missing.append(
+                    f"rank {rank}: the stack probe reported nothing of {len(silent)} of its {len(files)} graph "
+                    f"captures, the first {silent[0]}"
+                )
+            if lacking := sorted(every - set(files)):
+                missing.append(
+                    f"rank {rank} lacks {len(lacking)} captures another rank wrote, the first {lacking[0]}"
+                )
+    return {
+        "asked": asked,
+        "windows": "torch",
+        "processes": sorted(processes, key=lambda one: (one["ranks"], one["pid"])),
+        "graph_captures": {file.name: said.get(file.name, {"by": "torch"}) for file in captures},
+        "missing": missing,
+        "problems": problems,
+    }
+
+
 def run(
     session: Session,
     tracelens: Path | None,
@@ -221,11 +285,13 @@ def run(
     timing_only: bool = False,
     route_record: bool = False,
     keep_sources: bool = False,
+    capture_stacks: str = "thread",
 ) -> str:
     """``timing_only``: capture the steps and the kernels for their times alone: stacks, shapes and the trace of the
     graphs' capture are left off, each of which slows the engine. ``route_record``: mount the route probe.
     ``keep_sources``: copy the engine's and AITER's Python files beside the traces, and, unless ``timing_only``, have
-    each server process state what it loaded."""
+    each server process state what it loaded. ``capture_stacks``: who records the Python stacks of the graphs' capture,
+    ``thread`` (stack_probe/) or ``torch``."""
     (version,), plan, host, out = session.versions, session.plan, session.host, session.out
     (workload,) = plan["workloads"]
     (conc,) = workload["concurrency"]
@@ -243,6 +309,9 @@ def run(
     if keep_sources and not timing_only:
         env["PS_PROCESS_RECORD_DIR"] = str(out / "processes")
         hooks.append(PROCESS_RECORD)
+    if capture_stacks == "thread" and not timing_only:
+        env["PS_CAPTURE_STACKS_DIR"] = str(out / "capture_stacks")
+        hooks.append(STACK_PROBE)
     if tracelens is not None:
         env["TRACELENS_SHAPE_DISCOVERY"] = "1"
         hooks.append(tracelens / SHAPE_TOOL)
@@ -282,6 +351,13 @@ def run(
             ranks = range(plan["recipe"]["gpus"])
             windows = [_capture(phase, server, conc, ranks, capture) for phase in WINDOWS]
             is_load_held = load.poll() is None
+    stacks, unusable = {}, []
+    if not timing_only:
+        made = sorted((traces / "graph_capture_profile").glob("*.json.gz"))
+        stacks = stacks_account(out, made, capture_stacks, ranks)
+        # before anything lists the captures: one that was refused its stacks is moved out of their folder
+        replays = {(phase, rank): _trace_file(traces, phase, rank) for phase in WINDOWS for rank in ranks}
+        stacks["refused"], unusable = set_aside(made, stacks["graph_captures"], replays)
     manifest = {
         "workload": session.results["workload"],
         "requests_in_flight": conc,
@@ -296,6 +372,8 @@ def run(
         ],
         "switches": {name: served.get(name) for name in SWITCHES},
     }
+    if stacks:
+        manifest["capture_stacks"] = stacks
     if keep_sources:
         manifest["sources"] = _keep_sources(served, plan["framework"]["id"], out)
     write_json(out / "manifest.json", manifest)
@@ -307,6 +385,7 @@ def run(
     ]
     if not (timing_only or manifest["graph_captures"]):
         problems.append("no trace of the CUDA graphs' capture")
+    problems += unusable + stacks.get("missing", [])
     if not is_load_held:
         problems.append("the client ended before the windows did")
     session.results["error"] = "; ".join(problems) or None

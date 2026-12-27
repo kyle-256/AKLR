@@ -1,0 +1,41 @@
+# Python stacks of the graphs' capture
+
+SGLang traces the capture of its decode graphs (`--enable-profile-cuda-graph` with `SGLANG_GRAPH_BATCH_CAPTURE`) with
+Python stacks, one profiler start and stop for each shape. Before torch 2.12, torch's Python tracer sets its hook on
+every thread of the process at each of these, by swapping itself into the thread's state, and a server has faulted in
+`PyEval_SetProfile` under it while capturing. A capture of many shapes on many ranks starts it hundreds of times.
+[pytorch#178551](https://github.com/pytorch/pytorch/pull/178551) removed the swapping: with torch 2.12 or later this
+probe can go.
+
+`python3 -m workload profile` mounts it on the profiled SGLang server unless `--timing-only` or `--capture-stacks torch`
+is asked for. It changes no file of SGLang: in `runner_backend/capture_profile.py` it replaces the name `profile`, so
+that a profiler asked for stacks runs without them and the capturing thread records its own, by `sys.setprofile`
+(`ps_stacks.py`). They are written into the exported trace as the `python_function` events torch's tracer writes, under
+the same names, `nn.Module: Class_n` included.
+
+Every rank's process records its own captures. `manifest.json` says under `capture_stacks` how each capture's stacks
+were taken, and by process how many and how far off its clocks may be. The profile fails when a rank has no graph
+capture, has one the probe says nothing of, or has fewer than another rank.
+
+A capture that cannot be given its stacks is moved to `traces/capture_stacks_refused/`, out of what readers take, and
+with it every other rank's capture of the same graph, so that each graph left has a capture of every process.
+`capture_stacks.refused` lists what was moved, with graph, batch and reason; its field `refused` is false for a capture
+that only went along (`refused_captures.py`). The profile fails when a window replays the kernels of a moved capture,
+when no capture of a kind of graph is left, when a rank had more than 3 refused, or when more than a tenth of one kind's
+captures were refused.
+
+What differs from torch's tracer:
+
+- Of the other threads only the stacks they were in when the recording began are written, not what they called later.
+- The frames' times are Python's clock, set against the profiler's in two steps. Five marks at each end of a recording,
+  each around one operator call that the profiler times, leave them up to `clock_error_ns` apart. A frame can outlast the
+  launch it makes by a few hundred ns, so a mistake of that size would leave the innermost frames off their launches
+  unnoticed: the frames are then moved, within that error and a margin, to where the kernel launches together sit in the
+  most of them (`clock_shift_ns`; `clock_plateau_ns` is how wide the range of moves that does as well is).
+- A trace is written without stacks when the launches agree on no such move (fewer than 500 ns of them, its first and
+  second half apart, or only beyond the error), or when a launch then sits in no recorded frame or in a frame its
+  operator crosses.
+- A thread that already has a profile function keeps it: torch takes that capture's stacks, the manifest says why, and
+  the function, which torch's tracer would drop, is put back.
+
+The windows' traces (`/start_profile`) are still torch's: a few starts and stops of its tracer remain in every profile.

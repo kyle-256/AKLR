@@ -25,7 +25,18 @@ if os.environ.get("AKLR_TRACE") == "all":
 if "--enable-profile-cuda-graph" in sys.argv:
     graphs = Path(os.environ["SGLANG_TORCH_PROFILER_DIR"], "graph_capture_profile")
     graphs.mkdir(parents=True)
-    (graphs / "DecodeCudaGraphRunner_bs_1_rank0.json.gz").write_bytes(gzip.compress(b"{{}}"))
+    for rank in range(4):  # each rank's process records its own, and the stack probe mounted on it says how
+        said = os.environ.get("PS_CAPTURE_STACKS_DIR")
+        records = []
+        for size in options.get("graph_sizes", [1]):
+            name = f"DecodeCudaGraphRunner_bs_{{size}}_rank{{rank}}.json.gz"
+            (graphs / name).write_bytes(gzip.compress(b'{{"traceEvents": []}}'))
+            how = {{"by": "none", "why": "no stacks"}} if name in options.get("refused_files", []) else {{"by": "thread"}}
+            records.append({{"file": name, **how}})
+        if said and rank != options.get("silent_rank"):
+            status = {{"pid": 100 + rank, "problems": [], "graph_captures": records}}
+            Path(said).mkdir(parents=True, exist_ok=True)
+            Path(said, f"status_{{rank}}.json").write_text(json.dumps(status))
 
 
 VLLM = Path(sys.argv[0]).name == "vllm"
