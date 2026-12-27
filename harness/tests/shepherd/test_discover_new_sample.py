@@ -468,6 +468,11 @@ from pathlib import Path
 from discover.standins import admission, capture, preflight
 step, honest, *argv = sys.argv[1:]
 code = {"preflight": preflight, "capture": capture, "admission": admission}[step].main(argv)
+if step == "capture" and not code:  # a machine's sample names a commit of its AITER; the stand-in has none
+    manifest = Path(argv[1]) / "capture/manifest.json"
+    said = json.loads(manifest.read_text())
+    said["aiter"]["commit"] = json.loads((Path(argv[3]) / "stack.json").read_text())["aiter"]
+    manifest.write_text(json.dumps(said, indent=1))
 document = {"preflight": 1, "admission": 2}.get(step)
 if document and step not in honest.split(","):
     said = json.loads(Path(argv[document]).read_text())
@@ -554,6 +559,8 @@ def test_a_rehearsal_is_not_answered_with_a_real_sample(tmp_path):
             "configuration for new samples is wrong",
         ),
         ({"preflight_request": {"accepted_licenses": None}}, "configuration for new samples is wrong"),
+        ({"stack_aiter": "/no/such/checkout"}, "configuration for new samples is wrong"),
+        ({"stack_aiter": None}, "configuration for new samples is wrong"),
     ],
 )
 def test_a_runner_that_names_a_stand_in_has_to_be_marked_as_a_rehearsal(tmp_path, change, public):
@@ -607,8 +614,170 @@ def taken(at):
     return entry, plan, at / "made"
 
 
-def keep(at, made, plan):
-    return registry.add(at / "samples.json", at / "kept", made, plan, REPOSITORY)
+def keep(at, made, plan, stack_aiter=None):
+    return registry.add(at / "samples.json", at / "kept", made, plan, REPOSITORY, stack_aiter)
+
+
+AITER = {"version": "0.1.30", "commit": "581579ab5", "path": "/opt/lib/aiter/__init__.py"}
+STACK = json.loads((REPOSITORY / "stack.json").read_text())[
+    "aiter"
+]  # the commit this tree's stack.json names
+
+
+def recorded(made, **aiter):
+    """The sample below ``made`` records ``aiter``, and admission's record says it is of that sample."""
+    manifest = json.loads((made / "capture/manifest.json").read_text())
+    (made / "capture/manifest.json").write_text(json.dumps(manifest | {"aiter": aiter}))
+    said = json.loads((made / "admission.json").read_text())
+    said["capture_sums_sha256"] = registry.digest_of(made / "capture")
+    (made / "admission.json").write_text(json.dumps(said))
+
+
+@needs_parts
+def test_an_entry_lists_what_the_sample_records_of_its_aiter(tmp_path):
+    _, plan, made = taken(tmp_path)
+    recorded(made, source="image", interface=True, **AITER)
+    entry = keep(tmp_path, made, plan)
+    assert (entry["aiter_stack"], entry["aiter_served"]) == ("image", AITER)
+
+
+@needs_parts
+@pytest.mark.parametrize(
+    "source, aiter, listed",
+    [
+        ("image", AITER, None),
+        ("image", AITER | {"commit": None}, "1bba3f6"),  # the image's package names none, the check lists one
+        ("image", AITER, "581579ab51ca26ddd4a08a6aa6aa983a78aaf276"),  # one of the two abbreviated
+        ("stack", AITER | {"commit": STACK[:9]}, None),
+    ],
+)
+def test_a_sample_from_a_machine_is_kept_where_its_record_says_which_aiter_it_was(
+    tmp_path, source, aiter, listed
+):
+    _, plan, made = taken(tmp_path)
+    check = {"dependency_check": {"from": source, "commit": listed}} if listed else {}
+    recorded(made, source=source, **aiter, **check)
+    served = keep(tmp_path, made, plan | {"aiter_stack": source, "stand_in": False})["aiter_served"]
+    expected = {name: value for name, value in aiter.items() if value} | (
+        {"listed_commit": listed} if listed else {}
+    )
+    assert served == expected
+
+
+@needs_parts
+@pytest.mark.parametrize(
+    "source, changed, said",
+    [
+        ("image", {"version": None}, "the version and the installed path"),
+        ("image", {"version": " "}, "the version and the installed path"),
+        ("image", {"path": None}, "the version and the installed path"),
+        ("image", {"commit": None}, "records no commit"),
+        ("image", {"commit": "unknown", "dependency_check": {"commit": None}}, "records no commit"),
+        ("stack", {"commit": None, "dependency_check": {"commit": "1bba3f6"}}, "names no commit of its own"),
+    ],
+)
+def test_a_sample_is_not_kept_where_its_record_does_not_say_which_aiter_it_was(
+    tmp_path, source, changed, said
+):
+    _, plan, made = taken(tmp_path)
+    recorded(made, source=source, **AITER | changed)
+    before = kept(tmp_path)  # taken() has kept one already
+    with pytest.raises(registry.Refused, match=said):
+        keep(tmp_path, made, plan | {"aiter_stack": source, "stand_in": False})
+    assert kept(tmp_path) == before
+
+
+@needs_parts
+@pytest.mark.parametrize(
+    "source, changed, said",
+    [
+        ("image", {"dependency_check": {"commit": "0123456789"}}, "two different commits"),
+        ("image", {"dependency_check": {"version": "0.1.31"}}, "two different versions"),
+        ("image", {"dependency_check": {"from": "stack"}}, "its dependency check says another"),
+        ("image", {"replaced_by_install": True}, "what the install replaced says otherwise"),
+        (
+            "stack",
+            {"commit": STACK, "replaced_by_install": False},
+            "what the install replaced says otherwise",
+        ),
+        ("stack", {"commit": "0123456789"}, "a commit that stack.json does not name"),
+    ],
+)
+def test_a_sample_is_not_kept_where_its_record_of_the_aiter_contradicts_itself(
+    tmp_path, source, changed, said
+):
+    _, plan, made = taken(tmp_path)
+    recorded(made, source=source, **AITER | changed)
+    before = kept(tmp_path)
+    with pytest.raises(registry.Refused, match=said):
+        keep(tmp_path, made, plan | {"aiter_stack": source})
+    assert kept(tmp_path) == before
+
+
+@needs_parts
+def test_a_kept_sample_whose_entry_does_not_list_its_aiter_is_not_used_again(tmp_path):
+    entry, plan, _ = taken(tmp_path)
+    listed = tmp_path / "samples.json"
+    listed.write_text(json.dumps({"samples": [{k: v for k, v in entry.items() if k != "aiter_served"}]}))
+    assert registry.find(listed, plan) == (None, ["its record of the AITER"])
+
+
+@needs_parts
+def test_only_a_stand_ins_sample_is_kept_without_a_commit(tmp_path):
+    _, plan, made = taken(tmp_path)
+    recorded(made, source=plan["aiter_stack"], **AITER | {"commit": None})
+    assert plan["stand_in"] is True
+    assert keep(tmp_path, made, plan)["aiter_served"] == {"version": AITER["version"], "path": AITER["path"]}
+
+
+@needs_parts
+@pytest.mark.parametrize(
+    "record", [{}, AITER | {"replaced_by_install": True}]
+)  # says too little, or two things
+def test_a_kept_sample_whose_record_does_not_say_which_aiter_it_was_is_not_used_again(
+    tmp_path, monkeypatch, record
+):
+    _, plan, made = taken(tmp_path)
+    assert plan["aiter_stack"] == "image"
+    recorded(made, source="image", **record)
+    at = tmp_path / "earlier"  # a list of its own: taken() has kept a good one in the other
+    at.mkdir()
+    listed = at / "samples.json"
+    with monkeypatch.context() as earlier:  # as an earlier version of this program kept it
+        earlier.setattr(registry, "served_aiter", lambda *_: {})
+        entry = keep(at, made, plan)
+        assert registry.find(listed, plan) == (entry, [])
+
+    assert registry.find(listed, plan) == (None, ["its record of the AITER"])
+    with pytest.raises(job.Failed, match="has to hold now: its record of the AITER"):
+        job.check_sample(entry)
+
+
+@needs_parts
+@pytest.mark.parametrize("source, attached", [("image", True), ("stack", False)])
+def test_the_checkout_to_compare_with_is_listed_for_the_images_own_aiter(tmp_path, source, attached):
+    first, plan, made = taken(tmp_path)
+    assert "stack_aiter" not in first  # this runner keeps none
+    recorded(made, source=source, **AITER | ({"commit": STACK} if source == "stack" else {}))
+    checkout = tmp_path / "stack-aiter"
+    checkout.mkdir()
+    entry = keep(tmp_path, made, plan | {"aiter_stack": source}, checkout)
+    assert entry["aiter_stack"] == source
+    assert entry.get("stack_aiter") == ({"path": str(checkout)} if attached else None)
+
+
+@needs_parts
+def test_a_kept_sample_is_used_again_with_the_checkout_the_runner_has_now(tmp_path):
+    first, _ = take(tmp_path)
+    (tmp_path / "stack-aiter").mkdir()
+    for name, given in (("second", str(tmp_path / "stack-aiter")), ("third", None)):
+        config, listed = runner(tmp_path)
+        said = json.loads(config.read_text()) | ({"stack_aiter": given} if given else {})
+        config.write_text(json.dumps(said))
+        (tmp_path / name).mkdir()
+        entry, _ = new_sample.take(target(), config, tmp_path / name, listed)
+        assert entry["id"] == first["id"] and machine_of(tmp_path, name) is None
+        assert entry.get("stack_aiter") == ({"path": given} if given else None)
 
 
 def admitted_again(made):
@@ -645,11 +814,10 @@ def test_the_same_capture_with_other_step_times_is_another_sample(tmp_path):
     "field, value",
     [
         ("image", "vendor/engine:v1.0.0@sha256:" + "0" * 64),
-        ("aiter_stack", "stack"),
         ("recipe_sha256", "0" * 64),
     ],
 )
-def test_the_same_capture_under_another_image_stack_or_recipe_is_another_sample(tmp_path, field, value):
+def test_the_same_capture_under_another_image_or_recipe_is_another_sample(tmp_path, field, value):
     first, plan, made = taken(tmp_path)
     other = plan | {field: value}
     assert plan[field] != value and registry.find(tmp_path / "samples.json", other) == (None, [])
@@ -657,6 +825,34 @@ def test_the_same_capture_under_another_image_stack_or_recipe_is_another_sample(
     assert second["id"] != first["id"] and second[field] == value and first[field] == plan[field]
     assert registry.find(tmp_path / "samples.json", other) == (second, [])
     assert registry.find(tmp_path / "samples.json", plan) == (first, [])
+
+
+@needs_parts
+@pytest.mark.parametrize(
+    "record, said",
+    [
+        (None, "does not record which AITER"),
+        ({}, "does not record which AITER"),
+        ({"source": "newest"}, "does not record which AITER"),
+        ({"source": "stack"}, "taken with the stack AITER and the plan asked for the image one"),
+    ],
+)
+def test_a_sample_is_kept_only_under_the_aiter_that_it_says_it_was_taken_with(tmp_path, record, said):
+    first, plan, made = taken(tmp_path)
+    assert plan["aiter_stack"] == first["aiter_stack"] == "image"
+    manifest = json.loads((made / "capture/manifest.json").read_text())
+    assert manifest.pop("aiter")["source"] == "image"
+    (made / "capture/manifest.json").write_text(
+        json.dumps(manifest | ({} if record is None else {"aiter": record}))
+    )
+    admission = json.loads((made / "admission.json").read_text())
+    admission["capture_sums_sha256"] = registry.digest_of(
+        made / "capture"
+    )  # so that it is the record that is refused
+    (made / "admission.json").write_text(json.dumps(admission))
+    with pytest.raises(registry.Refused, match=said):
+        keep(tmp_path, made, plan)
+    assert kept(tmp_path)[0] == [first] and len(kept(tmp_path)[1]) == 1
 
 
 @needs_parts
@@ -1270,3 +1466,58 @@ def test_the_request_of_a_run_is_one_the_preflight_reads(tmp_path, on_the_machin
             "weights with no README": "licence of the model's weights",
         }
         assert said[on_the_machine] in stopped.public and kept(tmp_path) == ([], [])
+
+
+CHECKOUTS = {  # what is wrong with the checkout the runner keeps of stack.json's AITER, None where nothing is
+    "as committed": None,
+    "with what a build leaves": None,
+    "an empty directory": "not a git checkout of its own",
+    "a directory inside it": "not a git checkout of its own",
+    "at another commit": "at another commit",
+    "with a changed file": "changed after its commit",
+    "with a new module": "changed after its commit",
+}
+
+
+def compared_checkout(at, case):
+    """``(tree, directory)``: a tree whose stack.json names the made-up AITER's commit, and a checkout in ``case``."""
+    source, head = aiter_source(at)
+    tree = files(at / "stacked", {"stack.json": json.dumps({"aiter": head})})
+    if case == "with what a build leaves":
+        files(source, {"aiter/build/made.py": "", "aiter/_version.py": ""})
+    elif case == "an empty directory":
+        source = at / "empty"
+        source.mkdir()
+    elif case == "a directory inside it":
+        source = source / "aiter"
+    elif case == "at another commit":
+        files(source, {"aiter/later.py": ""})
+        repository(at, source)
+    elif case == "with a changed file":
+        files(source, {"aiter/__init__.py": "changed = True\n"})
+    elif case == "with a new module":
+        files(source, {"aiter/new.py": ""})
+    return tree, source
+
+
+@pytest.mark.parametrize("case", CHECKOUTS)
+def test_a_checkout_is_compared_with_only_while_it_is_what_stack_json_names(tmp_path, case):
+    fault, expected = job.stack_aiter_fault(*compared_checkout(tmp_path, case)), CHECKOUTS[case]
+    assert fault is None if expected is None else expected in fault, fault
+    assert str(tmp_path) not in (fault or "")
+
+
+CHECKER = SCRIPTS / "discover/campaign/check/check.py"
+
+
+@pytest.mark.skipif(not CHECKER.is_file(), reason="not in this repository: campaign/check/check.py")
+@pytest.mark.parametrize("case", CHECKOUTS)
+def test_the_job_and_the_checker_take_the_same_checkouts(tmp_path, case):
+    tree, directory = compared_checkout(tmp_path, case)
+    asked = (
+        "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import check; "
+        "print(check.stack_aiter_of(Path(sys.argv[2]), sys.argv[3])[0] is not None)"
+    )
+    command = [sys.executable, "-B", "-c", asked, str(CHECKER.parent), str(tree), str(directory)]
+    checker = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert checker.stdout.strip() == str(job.stack_aiter_fault(tree, directory) is None)

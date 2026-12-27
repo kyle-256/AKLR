@@ -28,6 +28,14 @@ def main(argv=None):
     taken = (manifest["workload"], manifest["requests_in_flight"])
     if taken != (plan["workload"], plan["concurrency"]):
         raise SystemExit(f"the synthetic sample stands in for {taken[0]} at concurrency {taken[1]} only")
+    # a sample says which AITER it was taken with; what stands in for one says the plan's
+    manifest["aiter"] = {
+        "source": plan["aiter_stack"],
+        "version": "stand-in",
+        "commit": None,
+        "path": "stand-in",
+    }
+    (made / "capture/manifest.json").write_text(json.dumps(manifest, indent=1))
     (made / "capture").rename(args.out / "capture")
     (args.out / "baseline").mkdir()
     shutil.move(made / "step_time.json", args.out / "baseline/step_time.json")

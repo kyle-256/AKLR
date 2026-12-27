@@ -12,6 +12,9 @@ sample it returns. The runner's owner describes the runner in a file, never a re
      "programs": {"preflight": [...], "capture": [...], "admission": [...], "weights": [...]},
      "limits_s": {"total": 14400, "preflight": 900, "start": 1800, "capture": 10800, "admission": 900}}
 
+Optional: ``"stack_aiter": "<a checkout of the AITER that the tree's stack.json names>"``. A sample taken on the image's
+own AITER is listed with it, for the checker to tell what only that AITER keeps closed.
+
 ``"rehearsal": true`` marks a runner that only tries the flow. The stand-ins (``fake``, discover/standins) are taken on
 such a runner and nowhere else, whatever it keeps is listed as made by stand-ins and every reply about it says that it
 is a rehearsal, and neither kind of runner is answered with a sample the other kind kept.
@@ -108,6 +111,12 @@ def settings_of(path):
         wrong += [] if isinstance(said["provider"], str) else ["provider"]
         wrong += [] if words(said["programs"].get("weights", ["none"])) else ["programs.weights"]
         wrong += [] if type(said["rehearsal"]) is bool else ["rehearsal"]
+        if "stack_aiter" in said:
+            given = said["stack_aiter"]
+            if isinstance(given, str) and Path(given).is_dir():
+                said["stack_aiter"] = str(Path(given).resolve())
+            else:
+                wrong.append("stack_aiter")
         accepted = said["preflight_request"].get("accepted_licenses", [])
         # a list of names: in a string, or in anything else, "in" would take a part of a name for the whole
         listed = isinstance(accepted, list) and all(isinstance(repo, str) for repo in accepted)
@@ -337,7 +346,7 @@ def take(target, config, out, listed):
     passed_over = ""
     if not request["again"]:
         try:
-            found, lacking = registry.find(listed, plan)
+            found, lacking = registry.find(listed, plan, settings["tree"])
         except registry.Refused as error:
             raise Stop("reuse", str(error)) from error
         if lacking:
@@ -345,7 +354,7 @@ def take(target, config, out, listed):
             print(passed_over.strip(), flush=True)
         if found:
             # the checkout this runner has now is at that commit; where it was when the sample was taken does not matter
-            found = found | {"tree": {"path": settings["tree"]}}
+            found = registry.at_checkouts(found, settings["tree"], settings.get("stack_aiter"))
             kept = "kept from an earlier run of the same workload, commit, image, recipe and AITER stack"
             if plan["stand_in"]:
                 kept = f"a rehearsal's, made by stand-ins and {kept}: nothing in it was measured"
@@ -408,7 +417,9 @@ def take(target, config, out, listed):
         if isinstance(admitted, dict) and admitted.get("stand_in") and not plan["stand_in"]:
             fault = (["stand-in"], "admission says it is a stand-in")
         hold_to("admission", ran, fault, machine)
-        entry = registry.add(listed, settings["keep"], work, plan, settings["tree"])
+        entry = registry.add(
+            listed, settings["keep"], work, plan, settings["tree"], settings.get("stack_aiter")
+        )
     except registry.Refused as error:
         raise Stop("keeping", f"{error} {machine}") from error
     except OSError as error:

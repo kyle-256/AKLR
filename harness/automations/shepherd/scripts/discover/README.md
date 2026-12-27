@@ -174,6 +174,16 @@ a document of another shape, or one that does not name the files of this run by 
   `lost_kernels`, `disturbance_gate`, `step_time` and `route_record` once each; `capture_sums_sha256`, the sum of the list
   of sums of `capture/`; and `step_time_sha256` of `step_time.json`, whose `usable` is true and whose
   `share_denominator_ms` (and `prefill_denominator_ms`, where given) is a positive time.
+- The sample's own record of the AITER, `aiter` in `capture/manifest.json`: `source`, `image` or `stack`, which is the
+  plan's; `version` and `path`, the installed package's; and `commit`, the package's own, as the server's processes
+  reported it. An `image` package that names no commit may have the one the dependency check lists
+  (`dependency_check.commit`) instead; a `stack` one may not. What the record says twice has to agree
+  (`dependency_check.from`, `.version` and `.commit`, `replaced_by_install`), and a `stack` AITER has to be at the commit
+  `stack.json` names. A sample that lacks any of these is not kept, and one kept without them is not used again; only a
+  stand-in's sample does without a commit. Its entry lists what was recorded, which the reply repeats without the path,
+  and for the image's own AITER the runner's `stack_aiter` checkout where it has one. The job looks at that checkout when
+  it analyses: unless it is then a git checkout of its own, at the commit `stack.json` names and unchanged, the checker
+  is not given it, and the reply says that nothing was compared, and why.
 
 **A kept sample** has an id computed from the workload, the concurrency, the AKLR commit, the image's digest, the AITER
 stack, the recipe's sum, the provider of machines, whether it is a rehearsal's and the sums of the capture, of `step_time.json` and of `admission.json`. The same capture with

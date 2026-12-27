@@ -1,5 +1,6 @@
 """The samples a runner keeps that were taken here: each sealed in a directory of its own and listed in the runner's
-samples.json, which discover.job reads. Only a sample that passed admission is kept.
+samples.json, which discover.job reads. Only a sample that passed admission is kept, and only under the AITER that its
+own record says it was taken with (manifest.json, ``aiter.source``): the plan's is not taken in its place.
 
 Each entry says which provider of machines made it and whether stand-ins had a part in it. A runner that rehearses and
 one that samples never answer each other's requests with a kept sample, and a kept sample is used again only while its
@@ -14,6 +15,7 @@ sample, with another id and another record. A kept sample answers a request only
 import fcntl
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -32,6 +34,7 @@ SAME = (
 )
 IDENTITY = (*SAME, "capture_sums_sha256", "step_time_sha256", "admission_sha256")
 CHANGED = "A kept sample was changed after it was sealed: the runner's owner has to look."
+COMMIT = re.compile(r"[0-9a-f]{7,40}")  # full, or abbreviated as a version string gives it
 
 
 class Refused(Exception):
@@ -101,8 +104,10 @@ def verify(entry):
         raise Refused(CHANGED)
 
 
-def shortfall(entry):
-    """What the sealed records of a verified entry do not meet of what has to hold now: the names to say, or None."""
+def shortfall(entry, tree=None):
+    """What the sealed records of a verified entry do not meet of what has to hold now: the names to say, or None.
+    ``tree``: the AKLR checkout whose stack.json holds it now, where that is not the one the entry lists."""
+    tree = tree or (entry.get("tree") or {}).get("path")
     kept = Path(entry["sha256"]).parent
     admission, step_time = verdicts.read(kept / "admission.json"), verdicts.read(kept / "step_time.json")
     if fault := verdicts.admission_fault(admission, entry["capture_sums_sha256"], entry["step_time_sha256"]):
@@ -111,12 +116,20 @@ def shortfall(entry):
         return ["its step times"]
     if admission.get("stand_in") and entry.get("stand_in") is not True:
         return ["a record that is not a stand-in's"]
+    manifest = verdicts.read(kept / "capture/manifest.json")
+    try:
+        served = served_aiter(manifest, entry.get("aiter_stack"), entry.get("stand_in") is True, tree)
+    except Refused:
+        served = None
+    # what the entry lists is what the reply repeats: it has to be what the sealed record says
+    if served is None or entry.get("aiter_served") != served:
+        return ["its record of the AITER"]
     return None
 
 
-def find(listed, plan):
+def find(listed, plan, tree=None):
     """``(entry, lacking)``: the newest kept sample of the measurement ``plan`` settles that is verified and still passes,
-    or None; and what the newer ones that do not pass lack."""
+    or None; and what the newer ones that do not pass lack. ``tree``: the runner's checkout of the plan's commit."""
     wanted = {name: plan[name] for name in SAME if name != "image_digest"}
     wanted["image_digest"] = image_digest(plan["image"])
     lacking = []
@@ -127,11 +140,64 @@ def find(listed, plan):
         if not isinstance(sums, str) or not Path(sums).parent.is_dir():
             continue  # the owner took the whole sample away
         verify(entry)
-        if lacks := shortfall(entry):
+        if lacks := shortfall(entry, tree):
             lacking += [name for name in lacks if name not in lacking]
             continue
         return entry, lacking
     return None, lacking
+
+
+def stack_commit(tree):
+    """The commit of AITER that stack.json of the AKLR checkout ``tree`` names, or None."""
+    said = verdicts.read(Path(tree) / "stack.json") if tree else None
+    commit = said.get("aiter") if isinstance(said, dict) else None
+    return commit if isinstance(commit, str) and COMMIT.fullmatch(commit) else None
+
+
+def same_commit(one, other):
+    """Whether two commit ids, of which either may be abbreviated, name the same one."""
+    return one.startswith(other) or other.startswith(one)
+
+
+def served_aiter(manifest, stack, stand_in, tree):
+    """What a sample's ``manifest`` records of the AITER it was taken with, where that is the ``stack`` ("image" or
+    "stack") one that was asked for and the record says which build it was: its version, the path it was installed at
+    and a commit of it, which only a stand-in's sample does without. What the record says twice has to agree, and
+    stack.json's AITER has to be at the commit that ``tree``'s stack.json names. Refused otherwise."""
+    said = manifest.get("aiter") if isinstance(manifest, dict) else None
+    source = said.get("source") if isinstance(said, dict) else None
+    if source not in ("image", "stack"):
+        raise Refused("The sample does not record which AITER it was taken with.")
+    if source != stack:
+        raise Refused(f"The sample was taken with the {source} AITER and the plan asked for the {stack} one.")
+    served = {name: said.get(name) for name in ("version", "path")}
+    if not all(isinstance(value, str) and value.strip() for value in served.values()):
+        raise Refused("The sample does not record the version and the installed path of its AITER.")
+    by_check = said.get("dependency_check")
+    by_check = by_check if isinstance(by_check, dict) else {}
+    # ``commit`` is the package's own, which the server's processes reported; the dependency check only lists one
+    for name, commit in (("commit", said.get("commit")), ("listed_commit", by_check.get("commit"))):
+        if isinstance(commit, str) and COMMIT.fullmatch(commit):
+            served[name] = commit
+    if by_check.get("from") not in (None, source):
+        raise Refused(f"The sample records the {source} AITER, and its dependency check says another.")
+    if said.get("replaced_by_install") not in (None, source == "stack"):
+        raise Refused(f"The sample records the {source} AITER, and what the install replaced says otherwise.")
+    if by_check.get("version") not in (None, served["version"]):
+        raise Refused("The sample records two different versions of its AITER.")
+    commits = [served[name] for name in ("commit", "listed_commit") if name in served]
+    if len(commits) == 2 and not same_commit(*commits):
+        raise Refused("The sample records two different commits of its AITER.")
+    if source == "stack" and commits:
+        wanted = stack_commit(tree)
+        if not wanted or not all(same_commit(commit, wanted) for commit in commits):
+            raise Refused("The sample records the stack AITER at a commit that stack.json does not name.")
+    if not stand_in:
+        if source == "stack" and "commit" not in served:
+            raise Refused("The sample was taken with the stack AITER, which names no commit of its own.")
+        if "commit" not in served and "listed_commit" not in served:
+            raise Refused("The sample records no commit of its AITER.")
+    return served
 
 
 def seal(directory):
@@ -141,9 +207,9 @@ def seal(directory):
     Path(directory).chmod(0o555)
 
 
-def checked(made, plan):
-    """``(phases, sum of the capture, admission.json, step_time.json)`` of the sample below ``made``, the last two as the
-    bytes that were judged, or Refused."""
+def checked(made, plan, tree):
+    """``(phases, sum of the capture, admission.json, step_time.json, the AITER it records)`` of the sample below
+    ``made``, the two files as the bytes that were judged, or Refused."""
     records = {}
     for name in ("admission.json", "step_time.json"):
         if (made / name).is_symlink() or not (made / name).is_file():
@@ -169,17 +235,28 @@ def checked(made, plan):
     asked = (plan["workload"], plan["concurrency"])
     if (manifest.get("workload"), manifest.get("requests_in_flight")) != asked:
         raise Refused("The sample is not of the workload and concurrency that were asked for.")
+    served = served_aiter(manifest, plan["aiter_stack"], plan["stand_in"], tree)
     framework = plan["workload"].split("/")[2]
     if missing := [n for n in (framework, "aiter") if not (made / "capture/sources" / n).is_dir()]:
         raise Refused(f"The sample holds no copy of the served source of: {', '.join(missing)}.")
     phases = sorted({window["phase"] for window in windows})
-    return phases, sums, records["admission.json"], records["step_time.json"]
+    return phases, sums, records["admission.json"], records["step_time.json"], served
 
 
-def add(listed, directory, made, plan, tree):
+def at_checkouts(entry, tree, stack_aiter):
+    """``entry`` with the checkouts the runner has: the tree the sample was served from, and, for a sample taken on the
+    image's own AITER where the runner keeps a checkout of the one stack.json names, that one to compare with."""
+    entry = {name: value for name, value in entry.items() if name != "stack_aiter"}
+    entry["tree"] = {"path": str(Path(tree).resolve())}
+    if entry["aiter_stack"] == "image" and stack_aiter:
+        entry["stack_aiter"] = {"path": str(Path(stack_aiter).resolve())}
+    return entry
+
+
+def add(listed, directory, made, plan, tree, stack_aiter=None):
     """Keep the sample below ``made`` (capture/, admission.json, step_time.json) and list it. Returns its entry."""
     made, directory = Path(made), Path(directory).resolve()
-    phases, sums, admission, step_time = checked(made, plan)
+    phases, sums, admission, step_time, served = checked(made, plan, tree)
     framework = plan["workload"].split("/")[2]
     entry = {
         **{name: plan[name] for name in SAME if name != "image_digest"},
@@ -196,12 +273,13 @@ def add(listed, directory, made, plan, tree):
         **entry,
         "capture": str(kept / "capture"),
         "sha256": str(kept / "SHA256SUMS"),
-        "tree": {"path": str(Path(tree).resolve())},
+        "aiter_served": served,
         framework: {"path": str(kept / "capture/sources" / framework)},
         "aiter": {"path": str(kept / "capture/sources/aiter")},
         "phases": phases,
         "taken": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    entry = at_checkouts(entry, tree, stack_aiter)
     directory.mkdir(parents=True, exist_ok=True)
     listed = Path(listed)
     with open(f"{listed}.lock", "a") as lock:
