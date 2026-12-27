@@ -1,0 +1,241 @@
+"""One server of the card check, run on the machine, and what it did written down.
+
+    python3 serve.py --plan DIR --group K --arm P|N|F --tree AKLR --weights DIR --out NEW_DIR
+        [--image-env config.json] [--port N] [--python PYTHON]
+
+``--plan`` is what plan.py wrote and ``--tree`` a checkout at its base. The arms:
+
+    P  the group's patches, the sample's own server: does it start, and do the routes get to ask AKLR
+    N  no patch, CUDA graphs off and the group's contracts disabled, the requests twice: what the engine computes
+    F  the patches, else as N: with AKLR handing every call back, the patched functions have to return what N's did
+
+The server gets the image's environment (``--image-env``; without it a short list of names) and the sample's, and
+nothing else of this process's. ``NEW_DIR`` gets server.log, calls/ (probe/card_probe.py) and facts.json.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ARMS = ("P", "N", "F")
+GRAPH_FLAGS = ("--cuda-graph-backend-decode", "--cuda-graph-backend-prefill")
+# of this process's environment, what a server gets where the image's own is not given
+KEPT = ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PYTHONPATH", "ROCM_PATH", "HIP_PATH")
+REQUEST_SECONDS = 900
+
+
+def command_of(command, arm, weights, port, python):
+    """The sample's launch line for ``arm``: its places filled in and, but for P, the CUDA graphs off."""
+    said = [w.replace("${E2E_MODEL_PATH}", str(weights)).replace("${E2E_PORT}", str(port)) for w in command]
+    if said[0] in ("python", "python3"):
+        said[0] = python
+    if arm == "P":
+        return said
+    kept, skip = [], False
+    for word in said:
+        if skip:
+            skip = False
+        elif word.split("=")[0] in GRAPH_FLAGS:
+            skip = "=" not in word
+        else:
+            kept.append(word)
+    return kept + [word for flag in GRAPH_FLAGS for word in (flag, "disabled")]
+
+
+def environment(args, plan, group, version_path, probe_config):
+    if args.image_env:
+        given = json.loads(args.image_env.read_text())["config"]["Env"]
+        env = dict(entry.split("=", 1) for entry in given)
+    else:
+        env = {name: os.environ[name] for name in KEPT if name in os.environ}
+    # what the launcher of the sample filled in is not a value
+    env |= {k: v for k, v in (plan["server"].get("env") or {}).items() if "${" not in str(v)}
+    paths = [str(HERE / "probe"), str(version_path), *filter(None, env.get("PYTHONPATH", "").split(":"))]
+    env |= {
+        "PYTHONPATH": ":".join(paths),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "AKLR_SGLANG_PLUGIN": "1",
+        "AKLR_TRACE": "op",
+        "PS_CARD_PROBE": str(probe_config),
+    }
+    if args.arm != "P":
+        env["AKLR_DISABLE"] = ",".join(group["contracts"])
+    if plan["measured"]:
+        env["AKLR_MEASURED_DIR"] = str(args.plan / "measured")
+    return env
+
+
+def prepared(args, group):
+    """The checkout this arm serves: the base one for N, else a copy with the group's patches applied."""
+    if args.arm == "N":
+        return args.tree
+    tree = args.out / "tree"
+    shutil.copytree(args.tree, tree, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    # no checkout above the copy is git's: it would skip what lies outside its own paths without a word
+    env = os.environ | {"GIT_CEILING_DIRECTORIES": str(args.out)}
+    for name in group["patches"]:
+        patch = args.plan / "patches" / f"{name}.patch"
+        if hashlib.sha256(patch.read_bytes()).hexdigest() != name:
+            raise SystemExit(f"{patch} is not the patch the plan names")
+        subprocess.run(["git", "apply", str(patch)], cwd=tree, env=env, check=True, timeout=120)
+    return tree
+
+
+def linked(tree, work):
+    """A directory that, on PYTHONPATH, is ``tree`` installed (benchmarks/workload/version.py of the checkout)."""
+    sys.path.insert(0, str(tree / "benchmarks"))
+    from workload.version import Version
+
+    return Version("card", tree).link(work)
+
+
+def post(port, path, body=None, seconds=REQUEST_SECONDS):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method="POST")
+    request.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(request, timeout=seconds) as response:
+        return response.status, response.read()
+
+
+def ask(port, model, prompt, max_tokens):
+    body = {"model": model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0, "ignore_eos": True}
+    try:
+        status, said = post(port, "/v1/completions", body)
+        text = json.loads(said)["choices"][0]["text"]
+        return {"status": status, "text_sha256": hashlib.sha256(text.encode()).hexdigest()}
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        return {"status": getattr(error, "code", None), "error": f"{type(error).__name__}: {error}"[:300]}
+
+
+def ready(process, port, seconds):
+    """None once the server answers its health check; else why it did not."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if (code := process.poll()) is not None:
+            return f"the server ended with {code} before it was ready"
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=10) as response:
+                if response.status == 200:
+                    return None
+        except OSError:
+            pass
+        time.sleep(1)
+    return f"the server was not ready after {seconds} s"
+
+
+def stop(process):
+    """End the server's own process group."""
+    for sign, seconds in ((signal.SIGTERM, 60), (signal.SIGKILL, 30)):
+        try:
+            os.killpg(process.pid, sign)
+        except ProcessLookupError:
+            return
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            process.poll()  # the leader, once ended, is collected: then an empty group is gone
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.2)
+
+
+def label(path, text):
+    """Say what the calls from here on belong to (probe/card_probe.py)."""
+    staged = path.with_suffix(".new")
+    staged.write_text(text)
+    os.replace(staged, path)
+
+
+def drive(args, plan, said, port, facts):
+    """The serial requests, pass by pass, labelled s<pass>.<request>; for P then the load, all at once."""
+    command = [part for word in plan["server"]["command"] for part in word.split("=", 1)]
+    named = "--served-model-name" in command
+    model = command[command.index("--served-model-name") + 1] if named else "default"
+    window = args.out / "window"
+    facts["passes"] = []
+    for number in range(1, (plan["passes"] if args.arm == "N" else 1) + 1):
+        label(window, "")
+        post(port, "/flush_cache")
+        answers = []
+        for index, prompt in enumerate(said["serial"]):
+            label(window, f"s{number}.{index}")
+            answers.append(ask(port, model, prompt, said["max_tokens"]))
+        facts["passes"].append(answers)
+    if args.arm == "P":
+        label(window, "load")
+        with ThreadPoolExecutor(said["concurrency"]) as pool:
+            facts["load"] = list(pool.map(lambda p: ask(port, model, p, said["max_tokens"]), said["load"]))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    for name in ("plan", "tree", "weights", "out"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--group", required=True, type=int)
+    parser.add_argument("--arm", required=True, choices=ARMS)
+    parser.add_argument("--image-env", type=Path)
+    parser.add_argument("--port", type=int, default=30100)
+    parser.add_argument("--python", default=sys.executable)
+    args = parser.parse_args(argv)
+    args.plan, args.tree, args.out = args.plan.resolve(), args.tree.resolve(), args.out.resolve()
+    plan = json.loads((args.plan / "plan.json").read_text())
+    given = (args.plan / "requests.json").read_bytes()
+    if hashlib.sha256(given).hexdigest() != plan["requests_sha256"]:
+        raise SystemExit("the requests are not the ones the plan was written with")
+    group, said = plan["groups"][args.group], json.loads(given)
+    args.out.mkdir(parents=True)
+    calls = args.out / "calls"
+    calls.mkdir()
+    version_path = linked(prepared(args, group), args.out)
+    probe = {
+        "targets": group["targets"],
+        "out": str(calls),
+        "digests": args.arm != "P",
+        "limit": plan["limit"],
+    }
+    probe["window"] = str(args.out / "window")
+    (args.out / "probe.json").write_text(json.dumps(probe))
+    command = command_of(plan["server"]["command"], args.arm, args.weights, args.port, args.python)
+    env = environment(args, plan, group, version_path, args.out / "probe.json")
+    facts = {"arm": args.arm, "group": args.group, "command": command, "ready": False, "fault": None}
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that the server is stopped below
+    started = time.monotonic()
+    with open(args.out / "server.log", "w") as log:
+        process = subprocess.Popen(
+            command, cwd=args.out, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+        )
+    try:
+        facts["fault"] = ready(process, args.port, plan["ready_timeout_s"])
+        if not facts["fault"]:
+            facts["ready"], facts["ready_s"] = True, round(time.monotonic() - started)
+            drive(args, plan, said, args.port, facts)
+            if (code := process.poll()) is not None:
+                facts["fault"] = f"the server ended with {code} under the requests"
+    except (OSError, urllib.error.URLError) as error:
+        facts["fault"] = f"the server could not be driven: {type(error).__name__}: {error}"[:300]
+    finally:
+        stop(process)
+        lines = (args.out / "server.log").read_text(errors="replace").splitlines()
+        facts["tracebacks"] = sum(line.startswith("Traceback (most recent call last)") for line in lines)
+        facts["log_tail"] = lines[-40:]
+        (args.out / "facts.json").write_text(json.dumps(facts, indent=1) + "\n")
+    print(args.arm, "ready" if facts["ready"] else "not ready", facts["fault"] or "")
+    return 0 if facts["ready"] and not facts["fault"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
