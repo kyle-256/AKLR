@@ -144,8 +144,8 @@ Only someone who can write to the repository gets a run. A request from a pull r
   one from the request, is planned and not built: it is answered with just that. Taking a sample needs a GPU machine, the
   right to use it and its scheduling, which differ from place to place.
 - **The agents' confinement has not been independently verified.** Each agent runs with its inputs read-only, one
-  directory to write, no network but the model, and no key in its environment (`sandbox.py`, `netns.py`,
-  `endpoint.py`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
+  directory to write, no network but the model, no key in its environment, of `/dev` only the null and random devices,
+  and no IPC with the machine's processes (`sandbox.py`, `netns.py`, `endpoint.py`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
   may run code.
 - A pack records the paths of its traces and sources. They are copied into what the agents read only where they lie
   below the sample's directory or a source directory given on the command line; anything else stops the run.
