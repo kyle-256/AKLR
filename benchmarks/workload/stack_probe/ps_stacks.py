@@ -487,12 +487,9 @@ def fit_moves(
         )
     stretches = _stretches(counts, reach, len(calls))
     if len(stretches) > 1:
-        # off their launches the frames can sit where no call crosses them; every launch then lacks a frame there
-        held = _held(frames, launches)
-        ranked = sorted(((held(stretch), stretch) for stretch in stretches), reverse=True)
-        if ranked[0][0] - ranked[1][0] <= len(launches) // 2:
-            raise StacksError("the thread's calls fit two separate moves of the frames equally well")
-        stretches = [ranked[0][1]]
+        # off their launches the frames can sit where no call crosses them. How many frames then hold the launches does
+        # not say which move is right: frames that ran just before a launching one hold it too, when moved onto it
+        raise StacksError("the thread's calls fit two separate moves of the frames")
     ((low, high),) = stretches
     across = round(
         drift * (calls[-1][0] - start)

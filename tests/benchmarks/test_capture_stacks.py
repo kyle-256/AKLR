@@ -365,14 +365,27 @@ def test_frames_stay_where_every_allowed_move_keeps_the_calls_whole(stacks):
 
 
 def test_a_drift_that_the_marks_got_wrong_is_found_from_the_calls(stacks):
-    # each layer's frames are 100 ns further back than the layer before's: no single move keeps them all whole
-    frames, launches = layers(count=40, later=lambda layer: -100 * layer)
-    first, last, _, crossing = fitted(stacks, frames, launches, 6000)
-    assert crossing == 0 and last - first == pytest.approx(3900, abs=200)
+    # each layer's frames are 60 ns further back than the layer before's: no single move keeps them all whole
+    frames, launches = layers(count=40, later=lambda layer: -60 * layer)
+    first, last, _, crossing = fitted(stacks, frames, launches, 3000)
+    assert crossing == 0 and last - first == pytest.approx(2340, abs=200)
     for layer, (began, ended) in enumerate(launches):
         inner_began, inner_ended, _ = frames[2 * layer + 2]
         move = first + (last - first) * (began - launches[0][0]) / (launches[-1][0] - launches[0][0])
         assert inner_began + move <= began and ended <= inner_ended + move
+
+
+def test_two_moves_that_fit_the_calls_are_refused_however_many_frames_hold_the_launches(stacks):
+    # three frames ran one inside another just before the frame that launches: moved 700 ns later they hold the launch,
+    # and more frames do than at the move that is right
+    frames, launches, calls = [(0, 1_000_000)], [], []
+    for at in range(1_000, 401_000, 10_000):
+        frames += [(at + 1_000 + 10 * depth, at + 1_700 - 10 * depth) for depth in range(3)]
+        frames.append((at + 1_750, at + 2_450))
+        launches.append((at + 1_850, at + 2_250))
+        calls.append((at + 1_800, at + 2_300))  # the operator around the launch
+    with pytest.raises(stacks.StacksError, match="two separate moves"):
+        stacks.fit_moves(frames, sorted(calls + launches), launches, [], 900)
 
 
 def test_the_launchers_own_frames_have_to_agree_with_the_calls(stacks):
@@ -392,6 +405,8 @@ def test_the_launchers_own_frames_have_to_agree_with_the_calls(stacks):
             "keeps the thread's calls whole|two separate moves",
         ),
         ({"later": lambda layer: 2200}, 500, "only further off than the marks allow"),
+        # marks this loose also allow moves that take every launch out of its innermost frame and cross nothing
+        ({"count": 40, "later": lambda layer: -100 * layer}, 6000, "two separate moves"),
     ],
 )
 def test_calls_that_cannot_settle_the_move_are_refused(stacks, kwargs, error, said):
