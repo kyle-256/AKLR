@@ -1,16 +1,18 @@
 """One server of the card check, run on the machine, and what it did written down.
 
-    python3 serve.py --plan DIR --group K --arm P|N|F --tree AKLR --weights DIR --out NEW_DIR
-        [--image-env config.json] [--port N] [--python PYTHON]
+    python3 serve.py --plan DIR --group K --arm P|N|F|S --tree AKLR --weights DIR --out NEW_DIR
+        [--port N] [--python PYTHON]
 
 ``--plan`` is what plan.py wrote and ``--tree`` a checkout at its base. The arms:
 
     P  the group's patches, the sample's own server: does it start, and do the routes get to ask AKLR
     N  no patch, CUDA graphs off and the group's contracts disabled, the requests twice: what the engine computes
     F  the patches, else as N: with AKLR handing every call back, the patched functions have to return what N's did
+    S  the patches, CUDA graphs off, AKLR on: the first calls of each request run with and without it and are saved for
+       shadow.py; the engine goes on with what it computes without AKLR
 
-The server gets the image's environment (``--image-env``; without it a short list of names) and the sample's, and
-nothing else of this process's. ``NEW_DIR`` gets server.log, calls/ (probe/card_probe.py) and facts.json.
+The server gets the image's environment (the plan's, where it holds one; else a short list of this process's names)
+and the sample's, and nothing else of this process's but the cards it may see. ``NEW_DIR`` gets server.log, calls/ (probe/card_probe.py) and facts.json.
 """
 
 import argparse
@@ -28,11 +30,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ARMS = ("P", "N", "F")
+ARMS = ("P", "N", "F", "S")
 GRAPH_FLAGS = ("--cuda-graph-backend-decode", "--cuda-graph-backend-prefill")
 # of this process's environment, what a server gets where the image's own is not given
 KEPT = ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PYTHONPATH", "ROCM_PATH", "HIP_PATH")
-REQUEST_SECONDS = 900
+# which cards the job was given: the server's whatever its environment is made of
+CARDS = ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
 
 
 def command_of(command, arm, weights, port, python):
@@ -54,11 +57,12 @@ def command_of(command, arm, weights, port, python):
 
 
 def environment(args, plan, group, version_path, probe_config):
-    if args.image_env:
-        given = json.loads(args.image_env.read_text())["config"]["Env"]
-        env = dict(entry.split("=", 1) for entry in given)
+    image = args.plan / "image_env.json"
+    if image.is_file():
+        env = json.loads(image.read_text())
     else:
         env = {name: os.environ[name] for name in KEPT if name in os.environ}
+    env |= {name: os.environ[name] for name in CARDS if name in os.environ}
     # what the launcher of the sample filled in is not a value
     env |= {k: v for k, v in (plan["server"].get("env") or {}).items() if "${" not in str(v)}
     paths = [str(HERE / "probe"), str(version_path), *filter(None, env.get("PYTHONPATH", "").split(":"))]
@@ -69,7 +73,7 @@ def environment(args, plan, group, version_path, probe_config):
         "AKLR_TRACE": "op",
         "PS_CARD_PROBE": str(probe_config),
     }
-    if args.arm != "P":
+    if args.arm in ("N", "F"):
         env["AKLR_DISABLE"] = ",".join(group["contracts"])
     if plan["measured"]:
         env["AKLR_MEASURED_DIR"] = str(args.plan / "measured")
@@ -100,7 +104,7 @@ def linked(tree, work):
     return Version("card", tree).link(work)
 
 
-def post(port, path, body=None, seconds=REQUEST_SECONDS):
+def post(port, path, body=None, seconds=60):
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method="POST")
     request.add_header("Content-Type", "application/json")
@@ -108,10 +112,10 @@ def post(port, path, body=None, seconds=REQUEST_SECONDS):
         return response.status, response.read()
 
 
-def ask(port, model, prompt, max_tokens):
+def ask(port, model, prompt, max_tokens, seconds):
     body = {"model": model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0, "ignore_eos": True}
     try:
-        status, said = post(port, "/v1/completions", body)
+        status, said = post(port, "/v1/completions", body, seconds)
         text = json.loads(said)["choices"][0]["text"]
         return {"status": status, "text_sha256": hashlib.sha256(text.encode()).hexdigest()}
     except (OSError, ValueError, KeyError, IndexError) as error:
@@ -159,7 +163,10 @@ def label(path, text):
 
 
 def drive(args, plan, said, port, facts):
-    """The serial requests, pass by pass, labelled s<pass>.<request>; for P then the load, all at once."""
+    """The serial requests, pass by pass, labelled s<pass>.<request>; for P then the load, all at once.
+
+    A label is changed only once the engine has had time to finish what the last request left running, so that every rank
+    of a model finds the same label at the same call: they have to agree on which calls run twice."""
     command = [part for word in plan["server"]["command"] for part in word.split("=", 1)]
     named = "--served-model-name" in command
     model = command[command.index("--served-model-name") + 1] if named else "default"
@@ -171,12 +178,15 @@ def drive(args, plan, said, port, facts):
         answers = []
         for index, prompt in enumerate(said["serial"]):
             label(window, f"s{number}.{index}")
-            answers.append(ask(port, model, prompt, said["max_tokens"]))
+            answers.append(ask(port, model, prompt, said["max_tokens"], plan["request_s"]))
+            time.sleep(plan["settle_s"])
         facts["passes"].append(answers)
     if args.arm == "P":
         label(window, "load")
         with ThreadPoolExecutor(said["concurrency"]) as pool:
-            facts["load"] = list(pool.map(lambda p: ask(port, model, p, said["max_tokens"]), said["load"]))
+            facts["load"] = list(
+                pool.map(lambda p: ask(port, model, p, said["max_tokens"], plan["request_s"]), said["load"])
+            )
 
 
 def main(argv=None):
@@ -187,7 +197,6 @@ def main(argv=None):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--group", required=True, type=int)
     parser.add_argument("--arm", required=True, choices=ARMS)
-    parser.add_argument("--image-env", type=Path)
     parser.add_argument("--port", type=int, default=30100)
     parser.add_argument("--python", default=sys.executable)
     args = parser.parse_args(argv)
@@ -204,10 +213,13 @@ def main(argv=None):
     probe = {
         "targets": group["targets"],
         "out": str(calls),
-        "digests": args.arm != "P",
+        "digests": args.arm in ("N", "F"),
         "limit": plan["limit"],
+        "window": str(args.out / "window"),
+        "shadow": None
+        if args.arm != "S"
+        else {"dir": str(args.out / "dumps"), "calls": plan["shadow_calls"], "ranks": plan["shadow_ranks"]},
     }
-    probe["window"] = str(args.out / "window")
     (args.out / "probe.json").write_text(json.dumps(probe))
     command = command_of(plan["server"]["command"], args.arm, args.weights, args.port, args.python)
     env = environment(args, plan, group, version_path, args.out / "probe.json")

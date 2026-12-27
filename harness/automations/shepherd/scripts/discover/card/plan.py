@@ -1,12 +1,14 @@
 """What the card check is to run, written before a card is asked for and not changed after.
 
     python3 -I plan.py --chain OUT --tree AKLR --reviewed FILE --out NEW_DIR [--measured DIR] [--concurrency N]
+        [--settle SECONDS] [--image-env config.json]
 
 ``OUT`` is what patch/chain.py wrote. A question goes on a card only with a patch that applies, changes the plugins
 and their tests alone, passed its tests, was found "taken" without a card with its numbers matching, has no number the
 question and the engine disagree on, and whose sha256 a reviewer put in ``FILE``, one a line. ``NEW_DIR`` gets plan.json, the patches
 and the requests: the machine needs it and the base checkout. ``--measured`` holds the schemas with measurements that
-the new kernels need to be served (benchmarks/README.md).
+the new kernels need to be served (benchmarks/README.md). ``--image-env`` is the config of the serving image, whose
+environment a server is given.
 """
 
 import argparse
@@ -154,6 +156,8 @@ def main(argv=None):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--measured", type=Path)
     parser.add_argument("--concurrency", type=int, default=48)
+    parser.add_argument("--settle", type=float, default=3.0)
+    parser.add_argument("--image-env", type=Path)
     args = parser.parse_args(argv)
     chain, tree = args.chain.resolve(), args.tree.resolve()
     base = read(chain / "summary.json")["base"]
@@ -178,6 +182,9 @@ def main(argv=None):
         shutil.copyfile(patch, out / "patches" / f"{name}.patch")
     if args.measured:
         shutil.copytree(args.measured, out / "measured")
+    if args.image_env:
+        given = dict(entry.split("=", 1) for entry in read(args.image_env)["config"]["Env"])
+        (out / "image_env.json").write_text(json.dumps(given, indent=1) + "\n")
     said = requests(args.concurrency)
     (out / "requests.json").write_text(json.dumps(said) + "\n")
     plan = {
@@ -190,6 +197,10 @@ def main(argv=None):
         "requests_sha256": sha256((out / "requests.json").read_bytes()),
         "passes": 2,
         "limit": 100,
+        "shadow_calls": 4,
+        "shadow_ranks": [0],
+        "settle_s": args.settle,
+        "request_s": 900,
         "ready_timeout_s": 3600,
     }
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")

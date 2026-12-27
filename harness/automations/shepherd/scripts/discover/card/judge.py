@@ -3,8 +3,9 @@
     python3 -I judge.py --plan DIR --runs DIR
 
 ``--runs`` holds one directory a server, g<group>-<arm>; judge.json is written there. A question ends as ``failed``,
-``undecided``, ``wired_native`` (AKLR was asked and handed the call back) or ``wired_numbers_unchecked`` (a kernel
-served: its numbers are not judged here). Nothing that could not be compared counts as passing.
+``undecided``, ``wired_native`` (AKLR was asked and handed the call back), ``wired_served`` (a kernel served, and no
+error of it is above the native one's) or ``wired_numbers_unchecked`` (a kernel served and arm S did not run). Nothing
+that could not be compared counts as passing.
 """
 
 import argparse
@@ -13,7 +14,7 @@ import sys
 from pathlib import Path
 
 FAILED, UNDECIDED, REFUSED = "failed", "undecided", "refused"
-UNSERVED, SERVED = "wired_native", "wired_numbers_unchecked"
+UNSERVED, UNCHECKED, SERVED = "wired_native", "wired_numbers_unchecked", "wired_served"
 
 
 class Run:
@@ -77,7 +78,7 @@ def wiring(run, target, contract):
     if not (asked := answers(run, target, contract)):
         return FAILED, f"not routed: the function ran and AKLR was never asked for {contract}"
     if any(a == "served" and m in ("dispatch", "serving") for m, a in asked):
-        return SERVED, "a AKLR kernel served calls"
+        return UNCHECKED, "a AKLR kernel served calls"
     return (
         UNSERVED,
         f"AKLR handed every call back: {', '.join(sorted({a for _, a in asked if a != 'served'}))}",
@@ -125,6 +126,54 @@ def equality(native, off, target, contract, alone):
     return None, f"{compared} calls bit for bit as unpatched, and the same answers"
 
 
+def above(sides, metric, output):
+    """Whether the kernel's error is above the native one's; a number that is missing counts as above."""
+    mine = sides["aklr"].get(metric, {}).get(output)
+    return mine is None or not mine <= sides["native"][metric][output]
+
+
+def shadowed(run, path, native, target):
+    """(outcome, why) of the calls arm S compared (shadow.py): every metric of every output, pooled over all of them,
+    with no margin. A metric above the native one's fails where every request that was compared has it above too; where
+    the requests disagree it is noise and nothing is decided."""
+    if fault := run.fault():
+        return UNDECIDED, f"arm S did not run: {fault}"
+    if raised := [line["raised"] for line in run.calls.get(target, []) if "raised" in line]:
+        return FAILED, f"with AKLR serving the call raised: {raised[0]}"
+    if run.texts(0) != native.texts(0):
+        return (
+            UNDECIDED,
+            "the compared run changed the answers: a second run of a call is not the engine's own",
+        )
+    file = path / "shadow.json"
+    entry = json.loads(file.read_text()).get(target) if file.is_file() else None
+    if not entry or not entry["compared"]:
+        why = (
+            entry["why_not"]
+            if entry
+            else "no served call was saved"
+            if file.is_file()
+            else "shadow.py did not run"
+        )
+        return UNDECIDED, f"no served call was compared: {why}"
+    if entry["past_bound"]:
+        return FAILED, f"past the contract's error bound: {entry['past_bound'][0]}"
+    total = entry["total"]
+    worse = [(m, o) for m, sizes in total["native"].items() for o in sizes if above(total, m, o)]
+    said = "; ".join(
+        f"{m} of {o}: {total['aklr'].get(m, {}).get(o)} over {total['native'][m][o]}" for m, o in worse
+    )
+    if any(all(above(one, m, o) for one in entry["requests"].values()) for m, o in worse):
+        return FAILED, f"less exact than the native op in every request: {said}"
+    if worse:
+        return UNDECIDED, f"above the native op's in sum, but not in every request: {said}"
+    if entry["unbounded"]:
+        return UNDECIDED, f"the contract's error bound could not be checked: {entry['unbounded'][0]}"
+    if entry["why_not"]:
+        return UNDECIDED, f"some served calls could not be compared: {entry['why_not']}"
+    return SERVED, f"{entry['compared']} calls compared: no error above the native op's"
+
+
 def judged(plan, runs, name, question):
     if question["refused"]:
         return REFUSED, question["refused"]
@@ -135,17 +184,20 @@ def judged(plan, runs, name, question):
     graphs, native, off = (Run(arms[arm]) for arm in ("P", "N", "F"))
     target, contract = question["target"], question["contract"]
     found = []
+    shadow = runs / f"g{number}-S"
     if fault := graphs.fault():
         # the same machine serves without the patch, so the fault is the patch's to answer for
         found.append((UNDECIDED if native.fault() else FAILED, f"the patched server did not run: {fault}"))
     else:
         found.append(wiring(graphs, target, contract))
+        if found[-1][0] == UNCHECKED and (shadow / "facts.json").is_file():
+            found[-1] = shadowed(Run(shadow), shadow, native, target)
         if graphs.facts["tracebacks"] > native.facts["tracebacks"]:
             found.append((FAILED, "the patched server logs tracebacks the unpatched one does not"))
     alone = len(plan["groups"][number]["questions"]) == 1
     found.append(equality(native, off, target, contract, alone))
     outcomes = [outcome for outcome, _ in found]
-    for outcome in (FAILED, UNDECIDED, UNSERVED, SERVED):
+    for outcome in (FAILED, UNDECIDED, UNSERVED, UNCHECKED, SERVED):
         if outcome in outcomes:
             return outcome, [why for _, why in found]
     raise AssertionError(outcomes)

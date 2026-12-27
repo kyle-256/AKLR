@@ -4,10 +4,16 @@ function, which contracts were asked inside it and what they answered, and, wher
 the tensors it was given and of what it handed back. It changes nothing that is computed.
 
 PS_CARD_PROBE names a JSON file: {"targets": ["module.Class.method", ...], "out": directory, "digests": bool,
-"window": a file, "limit": the calls of one function that are written down under one label}. The label is what the
+"window": a file, "limit": the calls of one function that are written down under one label, "shadow": null or {"dir": directory, "calls":
+the calls of one function compared under one label, "ranks": the ranks whose compared calls are saved}}. The label is what the
 window file holds when the call is made ("" while there is none: the server is starting), so that the driver can say
 which request a call belongs to. Each process writes calls-<pid>.jsonl into "out": first what it wrapped, then one
 line a call.
+
+With "shadow", a compared call of a sampled function runs twice on the same arguments: as it is, and with AKLR handing
+every call back. The engine gets the second result, so it goes on as it would without AKLR. What the kernel was given,
+what the function returned each time, what the kernel filled and the Point it served are saved for shadow.py to judge
+afterwards. Every rank runs a compared call twice, saved or not: a function with a collective in it needs them all to.
 """
 
 import ctypes
@@ -59,6 +65,46 @@ def digest(value):
     return held.hexdigest(), shapes
 
 
+def held(value):
+    """A copy of the tensors of ``value`` on the CPU, as a flat list in their order."""
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return [value.detach().to("cpu", copy=True)]
+    if isinstance(value, dict):
+        value = [value[key] for key in sorted(value, key=repr)]
+    if isinstance(value, (list, tuple)):
+        return [tensor for item in value for tensor in held(item)]
+    return []
+
+
+def snapshot(dispatcher, call, written):
+    """What a served kernel was given, and the Point that says how it is laid out. ``written``: the arguments it
+    writes into, as they were before."""
+    import torch
+
+    from aklr.core.contract.fastkey import FastKeyCodec
+
+    contract = dispatcher.contract
+    point = FastKeyCodec.from_contract(contract).to_point(dispatcher.table.lookup(call)[0])
+    args = {
+        name: value.detach().to("cpu", copy=True).contiguous() if isinstance(value, torch.Tensor) else value
+        for name, value in call.items()
+        if name not in contract.outputs
+    }
+    shapes = {
+        name: list(contract.dtype_storage_shape_of(name, point))
+        for name in contract.tensors()
+        if name in contract.outputs or isinstance(call.get(name), torch.Tensor)
+    }
+    return {
+        "contract": contract.contract_id,
+        "variant": point.layout_variant_name,
+        "args": args | written,
+        "shapes": shapes,
+    }
+
+
 def answer(method, result):
     """What the dispatcher answered: "served", or the reason it hands the call back for."""
     if type(result).__name__ == "FallbackReason":
@@ -81,6 +127,12 @@ class Recorder:
         self.counts = {}
         self.out = (None, None)  # (process id, file)
         self.wrapped = False
+        self.disabled = None  # the dispatcher's answer for a contract that is off
+        self.capture = None  # while a compared call runs with AKLR: what its served kernels were given
+        self.forced = (
+            False  # while it runs again: every question of the dispatcher is answered with ``disabled``
+        )
+        self.saved = 0
 
     def write(self, line):
         with self.lock:
@@ -113,15 +165,20 @@ class Recorder:
     def recording(self, name, function):
         @functools.wraps(function)
         def recorded(*args, **kwargs):
+            if self.forced:  # inside the second run of a compared call
+                return function(*args, **kwargs)
             window = self.window()
             number = self.next_call((window, name))
             if number >= self.config["limit"]:
                 return function(*args, **kwargs)
             line = {"target": name, "window": window, "n": number, "rank": rank(), "asked": []}
+            shadow = self.config.get("shadow")
+            if shadow and window.startswith("s") and number < shadow["calls"] and self.capture is None:
+                return self.shadowed(line, function, args, kwargs)
             if self.config["digests"]:
                 self.digested(line, "in", (args, kwargs))
-            held = self.calls.__dict__.setdefault("stack", [])
-            held.append(line)
+            stack = self.calls.__dict__.setdefault("stack", [])
+            stack.append(line)
             try:
                 result = function(*args, **kwargs)
                 if self.config["digests"]:
@@ -131,19 +188,72 @@ class Recorder:
                 line["raised"] = f"{type(error).__name__}: {error}"[:300]
                 raise
             finally:
-                held.pop()
+                stack.pop()
                 self.write(line)
 
         return recorded
 
+    def shadowed(self, line, function, args, kwargs):
+        stack = self.calls.__dict__.setdefault("stack", [])
+        stack.append(line)
+        self.capture, theirs = [], None
+        try:
+            theirs = held(function(*args, **kwargs))
+        except Exception as error:  # noqa: BLE001  the engine goes on with its own result below
+            line["raised"] = f"{type(error).__name__}: {error}"[:300]
+        finally:
+            captured, self.capture = self.capture, None
+            stack.pop()
+        self.forced = True
+        try:
+            result = function(*args, **kwargs)
+        finally:
+            self.forced = False
+        line["served"] = len(captured)
+        try:
+            if theirs is not None and len(captured) == 1 and line["rank"] in self.config["shadow"]["ranks"]:
+                line["saved"] = self.save(line, captured[0], theirs, held(result))
+        except Exception as error:  # noqa: BLE001
+            line["unsaved"] = f"{type(error).__name__}: {error}"[:300]
+        self.write(line)
+        return result
+
+    def save(self, line, given, theirs, native):
+        """One compared call as a file; a large tensor, as the weights every call passes, once by its content."""
+        import torch
+
+        directory = self.config["shadow"]["dir"]
+        os.makedirs(os.path.join(directory, "blobs"), exist_ok=True)
+        for name, value in given["args"].items():
+            if isinstance(value, torch.Tensor) and value.numel() * value.element_size() > 1 << 20:
+                key = digest(value)[0]
+                path = os.path.join(directory, "blobs", f"{key}.pt")
+                if not os.path.exists(path):
+                    torch.save(value, f"{path}.{os.getpid()}")
+                    os.replace(f"{path}.{os.getpid()}", path)
+                given["args"][name] = {"blob": key}
+        self.saved += 1
+        name = f"{os.getpid()}-{self.saved}.pt"
+        who = {key: line[key] for key in ("target", "window", "n", "rank")}
+        torch.save(given | who | {"aklr": theirs, "native": native}, os.path.join(directory, name))
+        return name
+
     def watching(self, method, real):
         @functools.wraps(real)
         def asked(dispatcher, call):
+            if self.forced:
+                return self.disabled
+            written = None
+            if self.capture is not None and method == "dispatch":
+                names = dispatcher.contract.mutable_inputs
+                written = {n: call[n].detach().to("cpu", copy=True) for n in names if n in call}
             result = real(dispatcher, call)
-            if held := self.calls.__dict__.get("stack"):
+            if written is not None and answer(method, result) == "served":
+                self.capture.append(snapshot(dispatcher, call, written) | {"filled": held(result)})
+            if stack := self.calls.__dict__.get("stack"):
                 said = [dispatcher.contract.contract_id, method, answer(method, result)]
-                if said not in held[-1]["asked"]:
-                    held[-1]["asked"].append(said)
+                if said not in stack[-1]["asked"]:
+                    stack[-1]["asked"].append(said)
             return result
 
         return asked
@@ -154,7 +264,8 @@ class Recorder:
         self.wrapped = True
         done, missing = [], {}
         try:
-            dispatcher = importlib.import_module(DISPATCHER).KernelDispatcher
+            module = importlib.import_module(DISPATCHER)
+            dispatcher, self.disabled = module.KernelDispatcher, module.FallbackReason.DISABLED
             for method in ASKS:
                 setattr(dispatcher, method, self.watching(method, getattr(dispatcher, method)))
         except Exception as error:  # noqa: BLE001
