@@ -6,6 +6,7 @@ stacks; and the checks a trace must pass to be given its stacks."""
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import types
 
 import pytest
 from workload import profile
@@ -396,6 +398,70 @@ def test_frames_running_at_the_start_last_as_long_as_the_recording(stacks):
     assert yielded[1] > recording.ended > called[1] and yielded[0] < called[0]
     assert ran[0] < yielded[0] and ran[1] > yielded[1]
     assert step[1] < called[0]
+
+
+def called_under(recording, run):
+    """(the name of each frame by its last word, the last word of the frame it is in) of what ran under ``run``."""
+    recording.start()
+    run()
+    recording.stop()
+    frames = recording.frames()
+    short = [name.rsplit(" ", 1)[-1] for _, _, name, *_ in frames]
+    return [
+        (short[i], short[above])
+        for i, (_, _, _, _, above, mine) in enumerate(frames)
+        if mine and above is not None
+    ]
+
+
+@pytest.mark.parametrize("arguments", [(), ((),)], ids=["plain", "empty"])
+def test_a_built_in_bound_to_an_object_does_not_close_the_frame_that_calls_it(stacks, arguments):
+    # as pybind11's methods are: CPython 3.12 tells a profile function that such a call returned, not that it began
+    pytest.importorskip("torch")
+    bound = types.MethodType(len, "abc")
+
+    def inner():
+        bound()
+        divmod(1, 1)
+
+    def refused():
+        types.MethodType(divmod, 1)(0)
+
+    def outer():
+        inner()
+        with contextlib.suppress(ZeroDivisionError):
+            refused()
+        abs(1)
+
+    under = called_under(stacks.Stacks(), outer)
+    assert ("divmod>", "inner") in under and ("abs>", "outer") in under and ("inner", "outer") in under
+    assert ("len>", "inner") in under
+
+
+def test_a_call_of_a_bound_built_in_with_starred_arguments_is_told_of_neither_way(stacks):
+    pytest.importorskip("torch")
+    bound = types.MethodType(len, "abc")
+
+    def outer():
+        bound(*())
+        divmod(1, 1)
+
+    under = called_under(stacks.Stacks(), outer)
+    assert ("divmod>", "outer") in under and ("len>", "outer") not in under
+    assert getattr(sys, "monitoring", None) is None or not any(
+        sys.monitoring.get_tool(i) == "ps_stacks" for i in range(6)
+    )
+
+
+def test_calls_and_returns_that_do_not_add_up_are_refused(stacks):
+    pytest.importorskip("torch")
+    recording = stacks.Stacks()
+
+    def outer():
+        recording.log.extend((0, None, None))  # a return that no frame made
+
+    with pytest.raises(stacks.StacksError, match="do not add up"):
+        called_under(recording, outer)
 
 
 @pytest.mark.parametrize("mode", ["", "inference_mode"])

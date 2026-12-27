@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The Python stacks of a recording, taken on the thread that records, by sys.setprofile, beside a profiler that takes
-none, and written into its trace as the python_function events torch's Python tracer would have written.
+"""The Python stacks of a recording, taken on the thread that records, by sys.setprofile (and, from CPython 3.12, a
+sys.monitoring callback for the calls that does not tell of), beside a profiler that takes none, and written into its trace as the python_function events torch's Python tracer would have written.
 
 Before torch 2.12 that tracer (with_stack=True) sets its hook on every thread of the process whenever a profiler starts
 and stops, by swapping itself into each thread's state, and a server's graph capture has faulted in PyEval_SetProfile
@@ -17,6 +17,7 @@ move of the frames keeps whole gets no frames at all."""
 from __future__ import annotations
 
 import bisect
+import dis
 import gzip
 import itertools
 import json
@@ -24,6 +25,7 @@ import statistics
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 MARK = "ps_stack_clock"
@@ -47,6 +49,13 @@ LAUNCHER = "<built-in function launch>"  # a built-in call that makes one launch
 _OF_THE_PROFILER = ("ps_stacks.py", "ps_graph_stacks.py", "ps_prefill_capture.py", "sitecustomize.py")
 STEP_NS = 20  # apart from one another the frames that were already running are made to begin and to end
 _MODULE = -1  # in the log, in place of a line: the entry is a module's call
+_C_END = -2  # in the log, in place of a line: a C function returned or raised
+# CPython 3.12 tells a profile function that a C function bound to an object, as pybind11's methods are, returned, but not
+# that it was called: a sys.monitoring callback hears the call, as torch's tracer does. A call with *args it tells of
+# neither way, and that one is left out.
+_BUILT_IN = (types.BuiltinFunctionType, types.MethodDescriptorType)
+_STARRED = dis.opmap.get("CALL_FUNCTION_EX")
+_TOOLS = (3, 4, 1, 0)  # sys.monitoring's tool ids, in the order one is taken; torch's profiler takes 2
 _RUNTIME = ("cuda_runtime", "cuda_driver")
 
 
@@ -59,6 +68,22 @@ def _module_call():
 
     module = getattr(getattr(torch, "nn", None), "Module", None)
     return getattr(vars(module).get("__call__"), "__code__", None) if module else None
+
+
+def _entry(frame, module_call):
+    """What a frame runs and its line: a module's call is the module."""
+    if frame.f_code is module_call:
+        return frame.f_locals.get("self"), _MODULE
+    return frame.f_code, frame.f_lineno
+
+
+def _stack(frame, module_call) -> list[tuple]:
+    """A thread's frames from ``frame`` out, outermost first."""
+    held = []
+    while frame is not None:
+        held.append(_entry(frame, module_call))
+        frame = frame.f_back
+    return held[::-1]
 
 
 def _of_the_profiler(what, line) -> bool:
@@ -94,6 +119,8 @@ class Stacks:
         self.others: list[list] = []  # the stacks other threads were in at the start, outermost first
         self.hook = None
         self.whole = 0  # how many of the outermost frames running at the start are not the profiler's own
+        self.tool: int | None = None  # the sys.monitoring tool id held while recording
+        self.real: list | None = None  # what the thread's frames were running when the recording stopped
         self.problem: str | None = None
         self.began = self.ended = 0
         self.trim = None
@@ -117,23 +144,11 @@ class Stacks:
                 f"this thread already has a profile function ({type(other).__module__}.{type(other).__qualname__})"
             )
         self._mark(0)
-        module_call = _module_call()
-
-        def entry(frame):
-            if frame.f_code is module_call:
-                return frame.f_locals.get("self"), _MODULE
-            return frame.f_code, frame.f_lineno
-
-        def stack(frame):
-            held = []
-            while frame is not None:
-                held.append(entry(frame))
-                frame = frame.f_back
-            return held[::-1]
+        module_call = self.module_call = _module_call()
 
         own = threading.get_ident()
-        self.others = [stack(frame) for ident, frame in sys._current_frames().items() if ident != own]
-        held = stack(sys._getframe(0))
+        self.others = [_stack(f, module_call) for ident, f in sys._current_frames().items() if ident != own]
+        held = _stack(sys._getframe(0), module_call)
         self.whole = len(held)
         while self.whole and _of_the_profiler(*held[self.whole - 1]):
             self.whole -= 1
@@ -153,25 +168,60 @@ class Stacks:
                         add((at, code, frame.f_lineno))
                 elif event == "c_call":
                     add((at, repr(arg), None))
-                else:  # return, c_return, c_exception
+                elif event == "return":
                     add((at, None, None))
+                else:  # c_return, c_exception
+                    add((at, None, _C_END))
             except Exception as error:  # noqa: BLE001
                 # what a profile function raises is raised in the code it watches: that code must not see it
                 self.problem = f"the recording failed: {type(error).__name__}: {error}"
                 sys.setprofile(None)
 
         self.hook = hook
+        self._hear_bound_calls(own, add, now)
         sys.setprofile(hook)
+
+    def _hear_bound_calls(self, own: int, add, now) -> None:
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is None:
+            return  # before 3.12 a profile function is told of every call of a C function
+        tool = next((at for at in _TOOLS if monitoring.get_tool(at) is None), None)
+        if tool is None:
+            raise StacksError("no sys.monitoring tool id is free to hear the calls of bound C functions with")
+
+        def called(code, offset, callee, argument):
+            try:
+                if (
+                    type(callee) is types.MethodType
+                    and isinstance(callee.__func__, _BUILT_IN)
+                    and code.co_code[offset] != _STARRED
+                    and threading.get_ident() == own
+                ):
+                    add((now(), repr(callee.__func__), None))
+            except Exception as error:  # noqa: BLE001
+                self.problem = f"the recording failed: {type(error).__name__}: {error}"
+
+        monitoring.use_tool_id(tool, "ps_stacks")
+        monitoring.register_callback(tool, monitoring.events.CALL, called)
+        monitoring.set_events(tool, monitoring.events.CALL)
+        self.tool = tool
 
     def stop(self) -> None:
         if self.hook is None:
             return
+        real = [what for what, _ in _stack(sys._getframe(0), self.module_call)]
         if sys.getprofile() is self.hook:
             sys.setprofile(None)
+            self.real = real
         else:
             self.problem = (
                 self.problem or "the thread's profile function was replaced while the recording ran"
             )
+        if self.tool is not None:
+            sys.monitoring.set_events(self.tool, 0)
+            sys.monitoring.register_callback(self.tool, sys.monitoring.events.CALL, None)
+            sys.monitoring.free_tool_id(self.tool)
+            self.tool = None
         self.ended = time.time_ns()
         self.hook = None
         self._mark(1)
@@ -198,9 +248,9 @@ class Stacks:
             return line not in (None, _MODULE) and what.co_filename == __file__
 
         out: list[list] = []
-        running: list[
-            tuple
-        ] = []  # (index in out, or None for one left out; whether all under it is left out too)
+        # (index in out, or None for one left out; whether all under it is left out too; whether it is a C function;
+        # what it runs)
+        running: list[tuple] = []
         # As torch's tracer writes them, a frame that was running at the start lasts as long as the recording, also
         # where it returns or yields before its end: what a reader of the trace nests by time stays under it.
         whole: list[int] = []  # their places in out, outermost first
@@ -208,10 +258,14 @@ class Stacks:
         times, whats, lines = self.log[0::3], self.log[1::3], self.log[2::3]
         for at, what, line in zip(times, whats, lines):
             if what is None:
-                if running:
-                    index = running.pop()[0]
+                # the end of a C function closes nothing but a C function, should one be told of as ending only; a
+                # Python frame's end closes those left on top of it too
+                while running and (line != _C_END or running[-1][2]):
+                    index, _, in_c, _ = running.pop()
                     if index is not None:
                         out[index][1] = at
+                    if line == _C_END or not in_c:
+                        break
                 continue
             if at < self.began:
                 found += 1
@@ -220,13 +274,20 @@ class Stacks:
             under = bool(running) and running[-1][1]
             if under or own(what, line):
                 # a call made while recording hides what it calls; a frame that was running at the start only itself
-                running.append((None, under or at >= self.began))
+                running.append((None, under or at >= self.began, line is None, what))
                 continue
-            above = next((index for index, _ in reversed(running) if index is not None), None)
+            above = next((index for index, *_ in reversed(running) if index is not None), None)
             name, module = named(what, line)
-            running.append((len(out), False))
+            running.append((len(out), False, line is None, what))
             out.append([at, None, name, module, above, True])
-        for depth, (index, _) in enumerate(running):
+        if self.real is not None:
+            left = [what for _, _, in_c, what in running if not in_c]
+            if len(left) != len(self.real) or any(a is not b for a, b in zip(left, self.real)):
+                raise StacksError(
+                    f"the recorded calls and returns do not add up: they leave {len(left)} Python frames running where "
+                    f"the thread was in {len(self.real)}, or other ones"
+                )
+        for depth, (index, *_) in enumerate(running):
             if index is not None:
                 out[index][1] = self.ended + STEP_NS * (len(running) - depth)
         for depth, index in enumerate(whole):  # past every other frame's end, the outermost the furthest

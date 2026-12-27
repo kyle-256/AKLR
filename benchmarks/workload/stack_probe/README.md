@@ -10,7 +10,8 @@ probe can go.
 `python3 -m workload profile` mounts it on the profiled SGLang server unless `--timing-only` or `--capture-stacks torch`
 is asked for. It changes no file of SGLang: in `runner_backend/capture_profile.py` it replaces the name `profile`, so
 that a profiler asked for stacks runs without them and the capturing thread records its own, by `sys.setprofile`
-(`ps_stacks.py`). They are written into the exported trace as the `python_function` events torch's tracer writes, under
+(`ps_stacks.py`), which from CPython 3.12 does not tell of a call of a C function bound to an object, as pybind11's
+methods are, only of its return: a `sys.monitoring` callback hears those calls, as torch's tracer does. They are written into the exported trace as the `python_function` events torch's tracer writes, under
 the same names, `nn.Module: Class_n` included.
 
 Every rank's process records its own captures. `manifest.json` says under `capture_stacks` how each capture's stacks
@@ -30,6 +31,9 @@ prefill window replayed, so a refused prefill recording of such a bucket fails t
 
 What differs from torch's tracer:
 
+- A dispatcher's call of an operator whose implementation is in Python is written, with the Python frames under it;
+  torch's tracer writes those frames without the built-in's own.
+- A C method that several classes share is named by the object it was called on; torch's names it by the first it saw.
 - Of the other threads only the stacks they were in when the recording began are written, not what they called later.
 - A frame that was running when the recording began lasts to its end, as torch writes it, also where it returns or
   yields earlier; only the profiler's own frames and the probes' end when they return. A reader that nests a trace's
@@ -43,7 +47,8 @@ What differs from torch's tracer:
   `calls_crossing` of `calls_checked` still cross there). Where no one move does, the marks' drift is wrong: a drift is
   fitted to stretches of the recording (`clock_shift_drift_ns`). The frames of `<built-in function launch>`, one launch
   each, are a second witness by name.
-- A trace is written without stacks when more than a few calls cross at every move and drift, when two moves apart do as
+- A trace is written without stacks when the calls and returns recorded do not leave the frames the thread was in when
+  the recording stopped, when more than a few calls cross at every move and drift, when two moves apart do as
   well, when the fitting moves lie beyond the marks' error, when the launches' own frames disagree with the move, or when
   a launch then sits in no recorded frame or in a frame its operator crosses.
 - A thread that already has a profile function keeps it: torch takes that capture's stacks, the manifest says why, and
