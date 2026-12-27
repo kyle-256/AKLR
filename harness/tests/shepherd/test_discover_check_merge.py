@@ -827,7 +827,8 @@ def test_the_values_that_differ_are_shown_to_a_person(tmp_path):
     line = merge.constants_line({"constants": held})
     assert "native only 1e-30 (`sgl/model.py:3`)" in line and "contract only 1e-10" in line
     assert "not compared" in merge.constants_line({"constants": {"status": "unchecked", "why": "no file"}})
-    assert merge.constants_line({"constants": {"status": "same"}}) is None
+    assert "does not show that the two sides agree" in merge.constants_line({"constants": {"status": "same"}})
+    assert merge.constants_line({}) is None
     joined, shown, heads = shown_for_people(tmp_path, {}, {"constants": held})
     assert heads["on hold"] == "1 questions, 30.0%" and line in shown
     assert f"- Held because: {merge.check.HOLDS['constants']}" in shown

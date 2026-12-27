@@ -1973,6 +1973,24 @@ def module_of(path):
     return ".".join(path.with_suffix("").parts).removesuffix(".__init__")
 
 
+def called_from(pack, answer):
+    """The names of what the sampled stacks show the function at ``call_site`` calling. None of them where one stack
+    through the function does not say."""
+    names = set()
+    for i in answer["covers"]:
+        for stack in pack.items[i].get("stacks", []):
+            frames = stack["frames"]
+            at = through(pack, answer["call_site"], stack)
+            if at is None:
+                continue
+            if at == 0:
+                return set()
+            said = str(frames[at - 1]["function"])
+            built_in = re.match(r"<built-in (?:method|function) ([\w.]+)", said)
+            names.add(last(built_in.group(1) if built_in else said))
+    return names
+
+
 def constants_of(pack, answer):
     """The small constants of the function at ``call_site`` and of the contract's reference (constants.py). A sample
     shows neither, so where they differ, or one side cannot be read, the two kernels have to be compared."""
@@ -1988,7 +2006,7 @@ def constants_of(pack, answer):
         package, path = pack.resolve(site["file"])
         module = module_of(path.resolve().relative_to(pack.roots[package].resolve()))
         roots = [pack.tree, *(root for name, root in pack.roots.items() if name != "aklr")]
-        return constants.compare(roots, module, site["line"], references)
+        return constants.compare(roots, module, site["line"], references, called_from(pack, answer))
     except Exception as error:  # whatever cannot be read leaves the two to be compared
         return {"status": "unchecked", "why": f"{type(error).__name__}: {error}"[:300]}
 

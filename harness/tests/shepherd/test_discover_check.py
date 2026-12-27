@@ -2741,3 +2741,146 @@ def test_every_listed_entry_of_a_run_carries_its_constants(tmp_path):
     got = World(tmp_path).one(DECLINED | told)
     assert got["verdict"] == "declined" and got["constants"]["status"] == "none"
     assert "constants" not in got["dispatch"]["holds"]
+
+
+def test_a_definition_is_read_however_deep_it_lies_and_whatever_way_reaches_it_first(tmp_path):
+    chain = "".join(f"def f{n}(x):\n    return f{n + 1}(x)\n\n\n" for n in range(8))
+    text = "def native(x):\n    return f6(x) + f0(x)\n\n\n" + chain + "def f8(x):\n    return x + 1e-12\n"
+    root = sides(tmp_path, reference_with("0.5"))
+    (root / "pack/chain.py").write_text(text)
+    got = constants.compare([root], "pack.chain", 2, [("pack.reference", "Reference")])
+    assert sorted(got["native"]) == ["1e-12"]
+
+
+BRANCHES = """import torch
+
+
+def project(x, w, mode):
+    if mode == "packed":
+        return packed(x, w)
+    if mode is not None:
+        if mode == "fp8":
+            return quantized(x, w)
+    return torch.matmul(x, w)
+
+
+def quantized(x, w):
+    return torch.matmul(x.clamp(min=1e-6), w)
+
+
+def packed(x, w):
+    return w.apply(x.clamp(min=1e-7))
+
+
+def either(x, w, small):
+    if small:
+        y = torch.mm(x, w)
+    else:
+        y = plain(x.clamp(min=1e-9), w)
+    return y
+
+
+def plain(x, w):
+    return x @ w
+
+
+def looped(x, w):
+    for one in x:
+        if one.any():
+            y = torch.mm(one, w)
+        else:
+            y = plain(one.clamp(min=1e-9), w)
+    return y
+
+
+def tried(x, w):
+    try:
+        if x.any():
+            return plain(x.clamp(min=1e-9), w)
+    except RuntimeError:
+        pass
+    return torch.mm(x, w)
+
+
+def carries_on(x, w):
+    if x.any():
+        x = x.clamp(min=1e-9)
+    return torch.mm(x, w)
+
+
+def early(x, w):
+    if x.ndim == 2:
+        return fused(x, w)
+    return plain(x.clamp(min=1e-9), w)
+
+
+def fused(x, w):
+    return torch.mm(x, w)
+
+
+def guarded(x, w):
+    try:
+        if x.ndim == 2:
+            return fused(x, w)
+    except RuntimeError:
+        pass
+    return plain(x.clamp(min=1e-9), w)
+"""
+
+
+@pytest.mark.parametrize(
+    "function, called, read, skipped",
+    [
+        ("project", ["matmul"], [], 2),
+        ("project", [], ["1e-06", "1e-07"], 0),
+        ("project", ["nowhere"], ["1e-06", "1e-07"], 0),
+        ("project", ["matmul", "nowhere"], ["1e-06", "1e-07"], 0),
+        ("project", ["matmul", "packed"], ["1e-06", "1e-07"], 0),
+        ("either", ["mm"], [], 1),
+        ("looped", ["mm"], ["1e-09"], 0),
+        ("tried", ["mm"], ["1e-09"], 0),
+        ("carries_on", ["mm"], ["1e-09"], 0),
+        ("early", ["fused"], [], 1),
+        ("guarded", ["fused"], ["1e-09"], 0),
+    ],
+)
+def test_only_a_branch_that_the_sampled_calls_cannot_have_taken_is_left_out(
+    tmp_path, function, called, read, skipped
+):
+    root = sides(tmp_path, "class Reference:\n    def reference(self, x):\n        return x\n")
+    (root / "pack/branches.py").write_text(BRANCHES)
+    got = constants.compare(
+        [root],
+        "pack.branches",
+        line_in(BRANCHES, f"def {function}("),
+        [("pack.reference", "Reference")],
+        called,
+    )
+    assert (sorted(got["native"]), len(got["not_run"])) == (read, skipped)
+
+
+@pytest.mark.parametrize(
+    "stacks, called",
+    [
+        ([(1, "<built-in method matmul of type object at 0x7f>")], {"matmul"}),
+        ([(1, "_fp8_matmul"), (1, "Module.forward"), (None, "unrelated")], {"_fp8_matmul", "forward"}),
+        ([(1, "matmul"), (0, "below the function")], set()),
+    ],
+)
+def test_what_the_function_called_is_read_off_the_stacks_through_it(monkeypatch, stacks, called):
+    frames = [{"at": at, "frames": [{"function": name}, {"function": "native"}]} for at, name in stacks]
+    pack = type("Pack", (), {"items": {"h1": {"stacks": frames}}})()
+    monkeypatch.setattr(check, "through", lambda pack, site, stack: stack["at"])
+    assert check.called_from(pack, {"covers": ["h1"], "call_site": {}}) == called
+
+
+@pytest.mark.parametrize(
+    "said, says",
+    [
+        ({"status": "none"}, "does not show that the two sides agree"),
+        ({"status": "same"}, "does not show that the two sides agree"),
+        ({"status": "none", "not_run": ["m.py:3-4"]}, "a route has to hand such calls back"),
+    ],
+)
+def test_that_no_constant_differs_is_not_said_as_agreement(said, says):
+    assert says in merge.constants_line({"constants": said})
