@@ -20,6 +20,8 @@ from pathlib import Path
 
 # the stage of a prefill window's step, and whose prefill graph it replays
 ROLES = {"EXTEND": "target", "DRAFT": "draft"}
+# the stages whose graphs the engine captures itself: a prefill window may hold their steps too
+DECODES = {"DECODE", "VERIFY"}
 STEP = re.compile(r"^step\[([A-Z_]+)(?:[^\]]*?\btoks=(\d+))?")
 NOTHING_SAID = "the probe left no status: it was not loaded, or nothing imported what it wraps"
 # the files made here
@@ -138,9 +140,10 @@ def captured_names(data: dict) -> list[str]:
     return [_name(e["args"]["kernel"]) for e in calls]
 
 
-def replays(data: dict) -> list[dict]:
+def replays(data: dict) -> tuple[list[dict], int]:
     """The prefill steps of a window's trace that launch graphs, and per launch the kernels it replayed: None where
-    they ran on several streams, which no capture can be matched to."""
+    they ran on several streams, which no capture can be matched to. With them, how many graphs replayed kernels in no
+    step of a known stage: what a prefill replayed is not known then."""
     steps, launched, kernels = [], [], collections.defaultdict(list)
     for e in data["traceEvents"]:
         cat = e.get("cat")
@@ -149,23 +152,23 @@ def replays(data: dict) -> list[dict]:
         elif cat in CALLS and "GraphLaunch" in e.get("name", ""):
             launched.append(e)
         elif cat == "user_annotation" and e.get("ph") == "X" and (step := STEP.match(e.get("name", ""))):
-            if step[1] in ROLES:
-                steps.append(
-                    (e["ts"], _end(e), step[1], None if step[2] is None else int(step[2]), _thread(e))
-                )
+            if step[1] in ROLES or step[1] in DECODES:
+                toks = None if step[2] is None else int(step[2])
+                steps.append((e["ts"], _end(e), step[1], toks, _thread(e)))
     steps.sort(key=lambda s: s[0])
     out = [{"stage": s[2], "toks": s[3], "launches": []} for s in steps]
+    stray = 0
     for call in sorted(launched, key=lambda e: e["ts"]):
+        ran = sorted(kernels.get((call.get("args") or {}).get("correlation"), []), key=lambda k: k["ts"])
+        ran = [k for k in ran if not k["name"].startswith("__amd_")]
+        streams = {(k.get("args") or {}).get("stream") for k in ran}
         for at, (low, high, _, _, thread) in enumerate(steps):
             if thread == _thread(call) and low <= call["ts"] < high:
-                ran = sorted(
-                    kernels.get((call.get("args") or {}).get("correlation"), []), key=lambda k: k["ts"]
-                )
-                ran = [k for k in ran if not k["name"].startswith("__amd_")]
-                streams = {(k.get("args") or {}).get("stream") for k in ran}
                 out[at]["launches"].append(None if len(streams) > 1 else [_name(k["name"]) for k in ran])
                 break
-    return [step for step in out if step["launches"]]
+        else:
+            stray += bool(ran)
+    return [step for step in out if step["launches"] and step["stage"] in ROLES], stray
 
 
 def _segment_name(raw: str, at: int) -> str:
@@ -174,28 +177,32 @@ def _segment_name(raw: str, at: int) -> str:
 
 
 class _Rank:
-    """One rank's buckets: what its process tried to record, and the files made of those its steps replayed."""
+    """One rank's buckets: what the engine captures, what was traced, and the files made of those its steps
+    replayed."""
 
     def __init__(self, rank: int, said: list[dict], raw: Path, out: Path, problems: list[str]):
         self.rank, self.raw, self.out, self.problems = rank, raw, out, problems
-        self.attempted, self.captures = collections.defaultdict(set), collections.defaultdict(list)
+        self.sizes, self.captures = collections.defaultdict(set), collections.defaultdict(list)
         for process in said:
-            for tag in process.get("attempted", []):
-                if tag["rank"] == rank:
-                    self.attempted[tag["role"]].add(tag["size"])
+            for role, sizes in process.get("buckets", {}).items():
+                self.sizes[role].update(sizes)
             for one in process.get("captures", []):
                 if one["rank"] == rank:
                     self.captures[one["role"], one["size"]].append({**one, "pid": process["pid"]})
         self.buckets: dict[tuple[str, int], dict] = {}
 
     def bucket(self, role: str, toks: int) -> dict | None:
-        """The files of the bucket a step of ``toks`` tokens replays: the smallest one tried that holds them."""
-        size = min((size for size in self.attempted[role] if size >= toks), default=None)
+        """The files of the bucket a step of ``toks`` tokens replays: as SGLang pads, the smallest it captures that
+        holds them."""
+        size = min((size for size in self.sizes[role] if size >= toks), default=None)
         where = f"rank {self.rank}: the {role} bucket"
         if size is None:
-            self._once(
-                f"{where} of a step of {toks} tokens was never recorded (the largest tried is smaller)"
+            why = (
+                "it is larger than the engine's largest"
+                if self.sizes[role]
+                else "the engine's sizes are not known"
             )
+            self._once(f"{where} of a step of {toks} tokens cannot be told: {why}")
             return None
         if (role, size) not in self.buckets:
             self.buckets[role, size] = self._make(role, size, f"{where} {size}")
@@ -286,8 +293,12 @@ def make(raw: Path, windows: dict[int, Path], out: Path) -> dict:
     }
     keep: set[str] = set()
     for rank, trace in sorted(windows.items()):
-        steps = replays(read(trace))
-        if not any(launch is None or launch for step in steps for launch in step["launches"]):
+        steps, stray = replays(read(trace))
+        if stray:
+            problems.append(
+                f"rank {rank}: {stray} graph replays of the prefill window are in no step of a known stage"
+            )
+        elif not any(launch is None or launch for step in steps for launch in step["launches"]):
             continue
         record["status"] = "captured"
         if not said and NOTHING_SAID not in problems:
@@ -336,6 +347,11 @@ def make(raw: Path, windows: dict[int, Path], out: Path) -> dict:
         keep |= {one["file"] for role, size in held.buckets for one in held.captures[role, size]}
     if problems and record["status"] == "captured":
         record["status"] = "failed"
+        problems += [
+            f"the probe of pid {one['pid']} said: {line}"
+            for one in record["processes"]
+            for line in one["problems"]
+        ]
         for file in raw.glob("*.json.gz") if raw.is_dir() else []:
             if file.name not in keep:
                 file.unlink()

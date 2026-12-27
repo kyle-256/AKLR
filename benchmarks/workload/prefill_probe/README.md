@@ -26,7 +26,9 @@ A graph that launched nothing gets no file and is counted. `manifest.json` has t
 `prefill_graph_captures`: the probe's account of each process, and per rank the steps, the graphs they launched and the
 files. The profile fails, with the reason there, when a graph replayed in a prefill step has no capture of the same
 kernels: the probe was not loaded, a class it wraps is not there, a replayed bucket was not traced (also for the
-budget), or its trace holds another number of recordings than the graphs it recorded. The raw traces of the replayed
+budget), or its trace holds another number of recordings than the graphs it recorded. It also fails when a graph replays
+kernels in the prefill window outside every step of a known stage. These captures do not stand for the engine's own: a
+profile whose engine wrote no capture of its graphs fails as before. The raw traces of the replayed
 buckets are then left in `prefill_capture_raw/`; otherwise that directory is removed.
 
 Only the breakable backend is traced. A prefill step that replays the graphs of another backend fails the profile

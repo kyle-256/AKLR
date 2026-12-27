@@ -415,7 +415,9 @@ def run(
         for trace in manifest["traces"]
         if not STEPS[trace["phase"]] & set(trace["steps"])
     ]
-    if not (timing_only or manifest["graph_captures"]):
+    # the engine's own: the prefill graphs' captures made here would otherwise stand for a decode's that is not there
+    engines = [made for made in manifest["graph_captures"] if not prefill_graphs.OURS.search(made["file"])]
+    if not (timing_only or engines):
         problems.append("no trace of the CUDA graphs' capture")
     problems += unusable + stacks.get("missing", [])
     if prefill is not None and prefill["status"] == "failed":

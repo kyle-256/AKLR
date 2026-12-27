@@ -80,6 +80,7 @@ class PrefillCudaGraphRunner:
     def __init__(self, draft=False, breakable=True):
         self.model_runner = SimpleNamespace(is_draft_worker=draft)
         self.breakable = breakable
+        self.capture_num_tokens = [16, 32]
 
     def capture_one_shape(self, size, *, prefix_num_chunks=0, graphs=(("gemm", "norm"), (), ("sample",)), fail=False):
         if self.breakable:
@@ -171,9 +172,7 @@ def test_every_bucket_of_both_models_is_traced_under_a_name_of_its_own(tmp_path,
         "PrefillCudaGraphRunner_num_tokens_16_rank3.json.gz",
         "PrefillCudaGraphRunner_num_tokens_32_rank3.json.gz",
     ]
-    assert [(t["role"], t["size"]) for t in said["attempted"]] == [
-        (c["role"], c["size"]) for c in said["captures"]
-    ]
+    assert said["buckets"] == {"target": [16, 32], "draft": [16, 32]}
 
 
 def test_the_profiler_starts_once_before_the_first_bucket_and_once_per_bucket(tmp_path, serve):
@@ -200,7 +199,7 @@ def test_what_cannot_be_traced_is_said_and_the_engine_captures_as_ever(serve, en
     found, (said,) = serve(f"{IMPORT}r = Runner()\nassert {call} == 32", **env)
     assert found.returncode == 0, found.stderr
     assert problem in said["problems"][0] and not said["captures"]
-    assert [t["size"] for t in said["attempted"]] == [32]
+    assert said["buckets"] == {"target": [16, 32]}
 
 
 def test_a_failed_capture_fails_as_before_and_leaves_no_trace(serve):
@@ -388,13 +387,33 @@ def test_replays_are_read_per_prefill_step_as_the_gpu_ran_them():
     data["traceEvents"][1]["args"]["stream"] = 7
     two = next(e for e in data["traceEvents"] if e.get("name") == "c.kd")
     data["traceEvents"].append({**two, "args": {**two["args"], "stream": 8}})
-    assert prefill_graphs.replays(data) == [
-        {"stage": "EXTEND", "toks": 8, "launches": [["a"], []]},
-        {"stage": "DRAFT", "toks": None, "launches": [None]},
+    assert prefill_graphs.replays(data) == (
+        [
+            {"stage": "EXTEND", "toks": 8, "launches": [["a"], []]},
+            {"stage": "DRAFT", "toks": None, "launches": [None]},
+        ],
+        0,
+    )
+
+
+@pytest.mark.parametrize("step", [None, "PREFILL", "another thread"])
+def test_a_replay_in_no_step_of_a_known_stage_is_not_passed_over(tmp_path, step):
+    window = steps(("EXTEND" if step in (None, "another thread") else step, 20, GRAPHS))
+    said = window["traceEvents"][-1]
+    if step is None:
+        window["traceEvents"].remove(said)
+    if step == "another thread":
+        said["tid"] = 2
+    assert prefill_graphs.replays(window) == ([], 2)
+    record = made(tmp_path, window, problems=["the bucket 16 cannot be told"])
+    assert record["status"] == "failed"
+    assert record["problems"] == [
+        "rank 0: 2 graph replays of the prefill window are in no step of a known stage",
+        "the probe of pid 7 said: the bucket 16 cannot be told",
     ]
 
 
-def made(tmp_path, window, traced=(("target", 32),), attempted=None, raw=None, rank=0, **said):
+def made(tmp_path, window, traced=(("target", 32),), sizes=None, raw=None, rank=0, **said):
     """The record of a run whose probe traced ``traced`` buckets of ``GRAPHS``."""
     directory = tmp_path / "raw"
     captures = []
@@ -406,11 +425,12 @@ def made(tmp_path, window, traced=(("target", 32),), attempted=None, raw=None, r
         captures.append(
             {"role": role, "runner": 0, "size": size, "chunks": 0, "rank": rank, "file": name, "segments": 3}
         )
-    tried = attempted if attempted is not None else traced
+    if sizes is None:
+        sizes = {role: [size for r, size in traced if r == role] for role, _ in traced}
     status = {
         "pid": 7,
         "patched": ["both"],
-        "attempted": [{"role": r, "size": s, "rank": rank} for r, s in tried],
+        "buckets": sizes,
         "captures": captures,
         **said,
     }
@@ -427,11 +447,15 @@ def made(tmp_path, window, traced=(("target", 32),), attempted=None, raw=None, r
         # the bucket the step replays was not traced: a larger one that was does not stand in for it
         (
             steps(("EXTEND", 20, GRAPHS)),
-            {"traced": [("target", 64)], "attempted": [("target", 64), ("target", 32)]},
+            {"traced": [("target", 64)], "sizes": {"target": [32, 64]}},
             "the target bucket 32 has no trace",
         ),
-        (steps(("EXTEND", 40, GRAPHS)), {}, "was never recorded"),
-        (steps(("DRAFT", 20, GRAPHS)), {}, "the draft bucket of a step of 20 tokens was never recorded"),
+        (steps(("EXTEND", 40, GRAPHS)), {}, "it is larger than the engine's largest"),
+        (
+            steps(("DRAFT", 20, GRAPHS)),
+            {},
+            "draft bucket of a step of 20 tokens cannot be told: the engine's sizes",
+        ),
         (steps(("EXTEND", None, GRAPHS)), {}, "does not say its tokens"),
         (
             steps(("EXTEND", 20, [["gemm"], ["sample"]])),

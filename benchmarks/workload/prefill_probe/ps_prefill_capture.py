@@ -37,7 +37,7 @@ class Probe:
             "spent_s": {},  # by role, each held to budget_s
             "patched": [],
             "problems": [],
-            "attempted": [],  # every bucket the engine captured, traced or not: a step replays one of these
+            "buckets": {},  # by role, the sizes the engine's runners capture: a step replays the smallest that holds it
             "captures": [],
             "skipped": [],
         }
@@ -75,6 +75,9 @@ def _tag(probe: Probe, runner, size: int, chunks: int) -> dict:
     from sglang.srt.runtime_context import get_parallel
 
     role, index = probe.role_of(runner)
+    probe.said["buckets"][role] = sorted(
+        {*probe.said["buckets"].get(role, ()), *map(int, runner.capture_num_tokens)}
+    )
     return {
         "role": role,
         "runner": index,
@@ -179,9 +182,7 @@ def patch_runner(probe: Probe, module) -> None:
         except Exception as error:  # noqa: BLE001
             probe.problem(f"the bucket {size} cannot be told: {type(error).__name__}: {error}")
             tag = None
-        if tag is not None:
-            probe.said["attempted"].append({name: tag[name] for name in ("role", "size", "chunks", "rank")})
-            probe.write()
+        probe.write()
         _current.tag = tag
         try:
             result = original(self, size, *args, **kwargs)

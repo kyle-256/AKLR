@@ -659,6 +659,24 @@ def test_the_time_of_the_prefill_graphs_traces_is_the_commands(tmp_path, version
     assert host.servers[0]["env"]["PS_PREFILL_CAPTURE_BUDGET_S"] == "45"
 
 
+def test_the_prefill_graphs_captures_do_not_stand_for_the_engines(tmp_path, versions, host, monkeypatch):
+    """The engine's decode captures are all missing and the files made of the prefill graphs are there. The profile
+    fails, which stops a sample before its baseline."""
+    host.set_client(point_s=30)
+
+    def only_the_prefill_graphs(raw, windows, folder):
+        for file in folder.glob("*.json.gz"):
+            file.unlink()
+        (folder / "PrefillCudaGraphRunner_num_tokens_32_seg000_rank0.json.gz").write_bytes(b"made here")
+        return {"status": "captured", "problems": []}
+
+    monkeypatch.setattr(prefill_graphs, "make", only_the_prefill_graphs)
+    code, results = run(tmp_path, "profile", "--version", versions["new"])
+    assert (code, results["outcome"]) == (cli.EXIT_CODES["failed"], "failed")
+    # (the stack probe's account also says that no rank wrote a capture)
+    assert results["error"].split("; ")[0] == "no trace of the CUDA graphs' capture"
+
+
 def test_a_profile_takes_one_version_and_one_concurrency(versions, tmp_path, capsys):
     args = [
         "profile",
