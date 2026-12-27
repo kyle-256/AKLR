@@ -328,6 +328,11 @@ commit of the run. The command is read from that branch too, so it works once th
   machine lets none be mounted (a container that masks `/proc`, or a security profile that forbids mounting) it has no
   `/proc` but the list of processors; `run_record.json` says which it was (`sandbox`, `own_proc`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
   may run code.
+- A sandbox that is ended from outside, by its time limit or by the job's death, leaves processes without a parent. A
+  reaper above each sandbox (`reaper.py`) collects them, so that a runner whose first process collects nothing does not
+  fill up with them and their kernel keys. Where the job itself is killed, the reaper and the watcher (`watch.py`) are
+  left to the runner's first process; they hold no key of the sandbox. A sandbox that cannot be set up is said so, with
+  the reason, in the run's record.
 - **The job's own programs run apart**: the evidence pack, the contract index, the merge, the confirmation, the ranking
   and the overview reach no network, get nothing of the job's environment, read what they are given and write a directory
   of their own. **Admission of a new sample does not**: it reads the sample's traces on the runner, unconfined.
@@ -351,7 +356,7 @@ commit of the run. The command is read from that branch too, so it works once th
 | `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |
 | `reply.py` | what a run may say outside its runner |
 | `run.py`, `review.py`, `review_task.md`, `agents.py` | the analysis, the review and the second round |
-| `sandbox.py`, `netns.py`, `userns.py`, `watch.py`, `endpoint.py`, `budget.json` | where the agents and the job's programs run, and what a run may spend |
+| `sandbox.py`, `netns.py`, `userns.py`, `reaper.py`, `watch.py`, `endpoint.py`, `budget.json` | where the agents and the job's programs run, and what a run may spend |
 | `evidence/`, `campaign/check/`, `campaign/rank/` | the evidence pack, the checker and the ranking |
 
 Where a directory is missing, the programs say which and stop.

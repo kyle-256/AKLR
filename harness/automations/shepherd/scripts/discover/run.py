@@ -340,6 +340,14 @@ def replayed(recorded, phase, logs, prompts):
     return out
 
 
+def unanswered(ran, missing):
+    """What to stop with where the groups ``missing`` of ``ran`` left no answer."""
+    said = f"no answer of {', '.join(missing)}"
+    if why := sorted({ran[group]["not_started"] for group in missing if ran[group].get("not_started")}):
+        return Stopped(f"{said}: the sandbox did not start", "; ".join(why))
+    return Stopped(said)
+
+
 def keep(records, directory, name):
     """Write each agent's answer and record below the output; returns the records without the answers' bytes."""
     kept = {}
@@ -695,7 +703,7 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
         missing = [g for g, r in ran.items() if not answered(r)]
         step("analysis", agents=keep(ran, out / "answers", ANSWERS), no_answer=missing)
         if missing:
-            raise Stopped(f"no answer of {', '.join(missing)}")
+            raise unanswered(ran, missing)
         code, said = merge(stage, out, pack.prompts)
         step("check", exit=code, said=said[-600:])
         if code:

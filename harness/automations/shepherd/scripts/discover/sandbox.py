@@ -14,6 +14,7 @@ kernel/sandbox.py confines a coding agent and the kernels it wrote; this differs
   let one be mounted it has no /proc but the list of processors, and a command that needs more does not run;
 - it starts from an environment built here, not from the job's with names taken out;
 - it does not outlive the run: it takes the run's death as its own, and watch.py stands by for what that misses;
+- what is left of one that is ended from outside stays with its reaper (reaper.py), not with the machine;
 - the inputs are given read-only and no clone of the code is made.
 
 One of the job's own programs (apart) differs in this: it stays the job's user, to read what the job was given (where
@@ -45,6 +46,8 @@ OWN_PROC = ("--mount", "--mount-proc")
 MAPPING = ("--user", "--map-root-user")
 HERE = Path(__file__).resolve().parent
 LANDLOCK = HERE.parent / "kernel" / "landlock.py"
+# how long a sandbox has to end once its reaper is told to, before the reaper is killed too
+GRACE = 30
 # more than any program of the job's hands back: a sample's pack is some hundreds of files and some 100 MB
 MADE_FILES, MADE_BYTES = 100_000, 4 << 30
 
@@ -164,6 +167,22 @@ def own_proc():
     return subprocess.run(tried, capture_output=True, timeout=60).returncode == 0
 
 
+def reaped(command):
+    """``command`` below a reaper (reaper.py), which collects what is left of it."""
+    return [sys.executable, "-I", HERE / "reaper.py", os.getpid(), *command]
+
+
+def end(process):
+    """End the sandbox of the reaper ``process``. The reaper kills it and collects what it leaves; one that does not end
+    is killed, and the sandbox takes its death as its own."""
+    process.terminate()
+    try:
+        process.wait(timeout=GRACE)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
 def prefixes():
     """Where the interpreter is, where the system directories do not hold it."""
     return [p for p in (sys.prefix, sys.base_prefix) if not p.startswith(SYSTEM)]
@@ -186,7 +205,7 @@ def argv(stage, directory, socket_path, command):
         PORT,
     ]
     confined = [":".join(readable), directory, *command]
-    return [str(a) for a in (*as_user(), *namespaces, "--", *launcher, *confined)]
+    return [str(a) for a in reaped([*as_user(), *namespaces, "--", *launcher, *confined])]
 
 
 def run(stage, directory, socket_path, command, env, stdin_text, stdout_path, seconds):
@@ -209,8 +228,7 @@ def run(stage, directory, socket_path, command, env, stdin_text, stdout_path, se
         try:
             process.communicate(stdin_text, timeout=seconds)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            end(process)
             return 124
         finally:
             if process.poll() is not None:  # one still running is the watcher's to end
@@ -282,7 +300,9 @@ def job_argv(place, reads, command):
         namespaces = [sys.executable, "-I", HERE / "userns.py", *(n for n in namespaces if n not in MAPPING)]
     launcher = [sys.executable, "-I", HERE / "netns.py", LANDLOCK, "", PORT]
     confined = [":".join(readable), place, *command]
-    return [str(a) for a in ("setpriv", "--pdeathsig", "KILL", *namespaces, "--", *launcher, *confined)]
+    return [
+        str(a) for a in reaped(["setpriv", "--pdeathsig", "KILL", *namespaces, "--", *launcher, *confined])
+    ]
 
 
 def publish(made, target):
@@ -337,7 +357,7 @@ def apart(command, reads, target, seconds, env=()):
         try:
             said, complained = process.communicate(timeout=seconds)
         except BaseException:
-            os.killpg(process.pid, signal.SIGKILL)
+            end(process)
             process.communicate()
             raise
         # The program may write anywhere below ``place``: with a link where made/ was, publish would copy what it leads

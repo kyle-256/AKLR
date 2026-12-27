@@ -32,6 +32,8 @@ import sys
 import threading
 
 PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 22, 2
+# how a launch that could not confine its command ends, and how the line that says why begins
+NOT_STARTED, SAID = 97, "sandbox not started: "
 AUDIT_ARCH_X86_64, X32_SYSCALL = 0xC000003E, 0x40000000
 NR_SOCKET, NR_SOCKETPAIR, NR_IO_URING_SETUP = 41, 53, 425
 # chmod, fchmod, chown, fchown, lchown, utime, the six of extended attributes, utimes, fchownat, futimesat, fchmodat,
@@ -119,7 +121,12 @@ def leave_keyrings(libc):
     if libc.syscall(ctypes.c_long(KEYRINGS[2]), *arguments) < 0:
         # where the calls are refused or the kernel has no keys, there is nothing this process can reach by them
         if (code := ctypes.get_errno()) not in (errno.EPERM, errno.ENOSYS):
-            raise OSError(code, "no new session keyring could be joined")
+            full = (
+                ": the user holds as many kernel keys as it may (/proc/key-users)"
+                if code == errno.EDQUOT
+                else ""
+            )
+            raise OSError(code, f"no new session keyring could be joined{full}")
 
 
 def cover_key_lists(libc):
@@ -175,18 +182,23 @@ def main(landlock_file, socket_path, port, readable, writable, *command):
     spec = importlib.util.spec_from_file_location("landlock", landlock_file)
     landlock = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(landlock)
-    leave_keyrings(landlock.libc)
-    readable = readable.split(":")
-    if os.readlink("/proc/self") == str(os.getpid()):  # this /proc is the namespace's own (sandbox.own_proc)
-        cover_key_lists(landlock.libc)
-    if socket_path:
-        subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
-        server = socket.create_server(("127.0.0.1", int(port)))
-        start_relay(server, socket_path)
-        server.close()
-    files = [path for path in readable if os.path.isfile(path)]
-    landlock.confine(readable, writable, DEVICES, (*PROC_FILES, *files))
-    only_ip_sockets(landlock.libc)
+    try:
+        leave_keyrings(landlock.libc)
+        readable = readable.split(":")
+        # this /proc is the namespace's own (sandbox.own_proc)
+        if os.readlink("/proc/self") == str(os.getpid()):
+            cover_key_lists(landlock.libc)
+        if socket_path:
+            subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+            server = socket.create_server(("127.0.0.1", int(port)))
+            start_relay(server, socket_path)
+            server.close()
+        files = [path for path in readable if os.path.isfile(path)]
+        landlock.confine(readable, writable, DEVICES, (*PROC_FILES, *files))
+        only_ip_sockets(landlock.libc)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"{SAID}{error}", file=sys.stderr, flush=True)
+        sys.exit(NOT_STARTED)
     # Without the handlers' clean-up: the namespace ends with this process.
     os._exit(landlock.run(list(command)))
 

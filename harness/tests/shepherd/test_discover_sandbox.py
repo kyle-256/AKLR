@@ -495,16 +495,22 @@ def test_the_watcher_ends_what_is_still_open_when_its_input_closes(tmp_path):
     directory = tmp_path / "stage"
     directory.mkdir()
     still, ended = (subprocess.Popen(["sleep", "600"], start_new_session=True) for _ in range(2))
+    ignores = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(flush=True)"
+    stays = [sys.executable, "-c", f"{ignores}; time.sleep(600)"]
+    stubborn = subprocess.Popen(stays, stdout=subprocess.PIPE, start_new_session=True)
     try:
+        stubborn.stdout.readline()
         command = [sys.executable, "-I", str(sandbox.HERE / "watch.py"), str(directory)]
-        said = f"+{still.pid}\n+{ended.pid}\n-{ended.pid}\n"
+        said = f"+{still.pid}\n+{stubborn.pid}\n+{ended.pid}\n-{ended.pid}\n"
         subprocess.run(command, input=said, text=True, check=True, timeout=60)
-        assert still.wait(30) == -signal.SIGKILL
+        # told to end first, so that a reaper can collect its sandbox; killed where that is not enough
+        assert still.wait(30) == -signal.SIGTERM and stubborn.wait(30) == -signal.SIGKILL
         assert ended.poll() is None and not directory.exists()
     finally:
-        for process in (still, ended):
+        for process in (still, ended, stubborn):
             process.kill()
             process.wait()
+        stubborn.stdout.close()
 
 
 def test_the_calls_on_a_files_mode_owner_times_and_attributes_change_nothing(agent):
