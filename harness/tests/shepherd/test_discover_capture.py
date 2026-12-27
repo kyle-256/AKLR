@@ -1987,7 +1987,7 @@ def said_graphs(backend="full", **said):
     return f"[t] server_args={held!r}"
 
 
-def graph_profile(root, names, log, refused=(), arguments=None):
+def graph_profile(root, names, log, refused=(), arguments=None, unchecked=None):
     listed = [{"file": f"traces/graph_capture_profile/{name}_rank0.json.gz"} for name in names]
     moved = [{"file": f"{name}_rank0.json.gz"} for name in refused]
     write(
@@ -1995,7 +1995,7 @@ def graph_profile(root, names, log, refused=(), arguments=None):
     )
     stated = said_graphs() if arguments is None else arguments
     write(root / "server/server.log", "\n".join([stated, *log]) + "\n")
-    return capture.unlike_graphs(root)
+    return capture.unlike_graphs(root, unchecked)
 
 
 SPECULATIVE = ("target verify", "draft decode", "draft extend")
@@ -2110,6 +2110,45 @@ def test_a_draft_extend_that_lists_no_batch_size_is_held_to_its_traces(tmp_path,
     assert graph_profile(tmp_path, extend, log) == []
     (wrong,) = graph_profile(tmp_path, ["DecodeCudaGraphRunner_bs_1"], log)
     assert "the draft extend graphs" in wrong and "no trace of one" in wrong
+
+
+@pytest.mark.parametrize("other", ["draft decode", "draft verify"])
+@pytest.mark.parametrize(
+    "said",
+    [("Capture draft extend CUDA graph", " step=1,"), ("Capture single-CG draft extend", "")],
+)
+def test_a_draft_extend_is_held_to_the_batch_sizes_the_draft_drafts_at(tmp_path, said, other):
+    kind, step = said
+    lines = [f"[t] {kind} begin.{step} avail mem=1.00 GB", f"[t] {kind} end.{step} elapsed=1.00 s"]
+    log = graph_log(other, extra=lines)
+    draft = [f"EAGLEDraftCudaGraphRunner_bs_{size}" for size in (1, 2)]
+    extend = [f"MultiLayerEagleDraftExtendCudaGraphRunner_bs_{size}" for size in (1, 2)]
+    assert graph_profile(tmp_path, draft + extend, log) == []
+    (wrong,) = graph_profile(tmp_path, draft + extend[:1], log)
+    assert "draft extend graphs" in wrong and "[2]" in wrong
+    assert graph_profile(tmp_path, draft + extend[:1], log, refused=extend[1:]) == []
+
+
+def test_graphs_no_line_gives_the_batch_sizes_of_are_said_to_be_unchecked(tmp_path):
+    lines = [
+        "[t] Capture single-CG draft extend begin. avail mem=1.00 GB",
+        "[t] Capture single-CG draft extend end.",
+    ]
+    extend = ["MultiLayerEagleDraftExtendCudaGraphRunner_bs_1"]
+    target = [f"DecodeCudaGraphRunner_bs_{size}" for size in (1, 2)]
+    unchecked = []
+    assert (
+        graph_profile(tmp_path, target + extend, graph_log("target verify", extra=lines), unchecked=unchecked)
+        == []
+    )
+    assert unchecked == [
+        "the batch sizes of the draft extend graphs are not checked: the server's log lists none"
+    ]
+    draft = [f"EAGLEDraftCudaGraphRunner_bs_{size}" for size in (1, 2)]
+    log = graph_log("target verify", "draft decode", extra=lines)
+    unchecked = []
+    assert graph_profile(tmp_path, target + draft + extend, log, unchecked=unchecked) != []
+    assert unchecked == []  # the draft's sizes are listed: the extend is held to them
 
 
 def test_the_traces_names_say_there_are_two_graphs_where_the_log_does_not(tmp_path):

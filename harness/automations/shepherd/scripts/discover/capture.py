@@ -120,6 +120,9 @@ GRAPH_RUNNERS = {
 # The kinds whose lines list the batch sizes captured: without the list their traces cannot be held to it. A draft of
 # several layers captures its extend step by step, or as one graph, and lists no batch size then.
 SIZED_GRAPHS = {"target decode", "target verify", "draft decode", "draft verify", "draft extend"}
+# A draft extends at the batch sizes it drafts at, whether or not the lines of its extend list them: the sizes these
+# kinds list are due of it too.
+SIZED_AS = {"draft extend": ("draft decode", "draft verify")}
 UNTRACED_GRAPHS = {"target prefill", "draft prefill"}
 # With this line the target's decode graphs are two at every batch size, their traces named for which. So are those of
 # any kind of which one trace is named for either.
@@ -743,13 +746,14 @@ def replays_graphs(said):
         raise ValueError("the server's arguments do not say whether it captures graphs") from error
 
 
-def unlike_graphs(profile):
+def unlike_graphs(profile, unchecked=None):
     """What keeps the graph capture traces of the SGLang profile ``profile`` from being those of the graphs its server
     captured. A server whose arguments say it replays decode steps from graphs has to have traces of their capture; each
     kind its log names has to be there, at each batch size the log lists; and both attention graphs where the log or a
     trace's name says there are two. What cannot be read is refused. That the ranks have the same ones is
     ``unlike_ranks``'s; this finds what all of them lack. A capture the profile moved aside for want of its stacks
-    (``capture_stacks.refused``) is not lacked."""
+    (``capture_stacks.refused``) is not lacked. What could not be held to a list of batch sizes, the log giving none,
+    is added to ``unchecked``."""
     manifest = json.loads((profile / "manifest.json").read_text())
     log = profile / "server/server.log"
     try:
@@ -799,6 +803,11 @@ def unlike_graphs(profile):
             )
             continue
         moved = {one for one in refused if re.fullmatch(GRAPH_RUNNERS[what], one[0])}
+        due = sizes.get(what, set()).union(*(sizes.get(other, set()) for other in SIZED_AS.get(what, ())))
+        if unchecked is not None and not due and what not in SIZED_GRAPHS & listing:
+            unchecked.append(
+                f"the batch sizes of the {what} graphs are not checked: the server's log lists none"
+            )
         # which of the two a trace is named for, if either, comes first in what is behind its batch size
         named = {(variant or "").split("_")[0] for _, variant, _ in mine | moved}
         two = (dual and what.startswith("target ")) or bool(named & set(DUAL_GRAPHS[1]))
@@ -808,12 +817,12 @@ def unlike_graphs(profile):
                 for _, variant, size in mine | moved
                 if kind is None or (variant or "").split("_")[0] == kind
             }
-            if lacked := sorted(sizes.get(what, set()) - held):
+            if lacked := sorted(due - held):
                 which = f"{kind} {what}" if kind else what
                 wrong.append(
                     f"no trace of the {which} graphs at the batch sizes {lacked} the server says it captured"
                 )
-        if beyond := sorted({size for _, _, size in mine} - sizes[what] if what in sizes else ()):
+        if beyond := sorted({size for _, _, size in mine} - due if due else ()):
             wrong.append(
                 f"traces of {what} graphs at the batch sizes {beyond}, which the server does not name"
             )
@@ -1255,7 +1264,7 @@ def copy_files(source, target, only=None):
                 raise ValueError(f"{path.relative_to(source)} is neither a file nor a directory")
 
 
-def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None):
+def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None, unchecked=()):
     """Write <out>/baseline and then <out>/capture, each whole or not at all."""
     capture, baseline = out / "capture.partial", out / "baseline.partial"
     for partial in (capture, baseline):
@@ -1265,6 +1274,7 @@ def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None):
     manifest = json.loads((capture / "manifest.json").read_text())
     added = {"aiter": aiter, "launch": launch, "tracelens_commit": tracelens}
     added |= {"warm_cache": warm} if warm else {}
+    added |= {"graphs_unchecked": list(unchecked)} if unchecked else {}
     if draft := launch.get("reported_arguments", {}).get("draft_config"):
         data = Path(draft["file"]).read_bytes()
         if hashlib.sha256(data).hexdigest() != draft["sha256"]:
@@ -1618,11 +1628,13 @@ def sample(run, plan, args, work):
             wrong += unlike or unlike_ranks(work / "profile", ranks, plan["gpus"] // replicas)
         except (OSError, ValueError, KeyError, TypeError) as error:
             wrong.append(f"the traces and route records cannot be held to the ranks: {error}")
+    unchecked = []
     if framework == "sglang":  # before the baseline: a profile that lacks a graph is not worth its time
         try:
-            wrong += unlike_graphs(work / "profile")
+            wrong += unlike_graphs(work / "profile", unchecked)
         except (OSError, ValueError, KeyError, TypeError) as error:
             wrong.append(f"the graph captures cannot be held to the server's log: {error}")
+        run.said["warnings"] += unchecked
     # an AITER without the plugin interface is sampled only where the request says that the image's is meant
     aiter |= served | {"stack_commit": stack_commit, "stated": request.get("aiter_stack") == "image"}
     if not wrong and not served["interface"] and not (aiter["source"] == "image" and aiter["stated"]):
@@ -1654,7 +1666,8 @@ def sample(run, plan, args, work):
 
     run.step("assemble")
     warm = run.warm and run.warm.count()
-    assemble(work, run.out, framework, aiter, launch, plan["commit"], run.said["tracelens_commit"], warm)
+    tracelens = run.said["tracelens_commit"]
+    assemble(work, run.out, framework, aiter, launch, plan["commit"], tracelens, warm, unchecked)
     run.done(ok=True)
 
 

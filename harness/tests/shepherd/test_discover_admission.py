@@ -1012,6 +1012,16 @@ def test_a_complete_sample_passes_all_seven(either):
 
 
 @needs_parts
+def test_what_the_sampling_could_not_check_of_the_graphs_is_recorded(sample):
+    manifest = sample / "capture/manifest.json"
+    said = ["the batch sizes of the draft extend graphs are not checked: the server's log lists none"]
+    manifest.write_text(json.dumps(json.loads(manifest.read_text()) | {"graphs_unchecked": said}))
+    code, document, failed, rows = admit(sample)
+    assert (code, failed) == (0, set()), {name: rows[name]["why"] for name in failed}
+    assert document["recorded"]["graphs_unchecked"] == said
+
+
+@needs_parts
 def test_an_image_aiter_without_a_commit_of_its_own_is_taken_at_the_dependency_checks(sample):
     """A package in an image may name no commit; the dependency checks list the image's, and the record says so."""
     of_the_image(sample)
