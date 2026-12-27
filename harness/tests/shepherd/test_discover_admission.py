@@ -454,7 +454,11 @@ def build(framework, out):
         (point / "client.log").write_text("done\n")
         (folder / "server.log").write_text(arguments(framework, False, 30001) + server_lines(framework, rate))
     plan = {"workload": workload, "concurrency": concurrency, "commit": commit, "aiter_stack": "stack"}
-    write_json(out / "plan.json", plan | {"framework": {"name": framework}})
+    cards = sum(
+        bool(said.get("model_process"))
+        for said in check.stated_processes(admission.evidence()[0].load(capture))
+    )
+    write_json(out / "plan.json", plan | {"framework": {"name": framework}, "gpus": cards})
     return out
 
 
@@ -697,6 +701,37 @@ def no_record_of_one_process(out):
     sorted(out.glob("capture/route_attrs/route_attrs.*.json"))[-1].unlink()
 
 
+def model_record(change):
+    """The runtime record of one process that ran the model."""
+
+    def apply(out):
+        def last(document):
+            change([said for said in document["processes"] if said.get("model_process")][-1])
+
+        edit(out / "capture/server/preflight/runtime_check.json", last)
+
+    return apply
+
+
+def model_process_gone(out):
+    def drop(document):
+        models = [said for said in document["processes"] if said.get("model_process")]
+        document["processes"].remove(models[-1])
+
+    edit(out / "capture/server/preflight/runtime_check.json", drop)
+
+
+def route_without(key):
+    return one_record(lambda r: r["routes"][0].update({key: ""}))
+
+
+def aiter_path(value):
+    def apply(out):
+        edit(out / "capture/manifest.json", lambda m: m["aiter"].update(path=value))
+
+    return apply
+
+
 NOT_FINISHED_OR_NOT_RECORDED = [
     (outcome_is("failed"), "sample_present", "ended 'failed'"),
     (outcome_is("measured"), "sample_present", "ended 'measured'"),
@@ -709,6 +744,17 @@ NOT_FINISHED_OR_NOT_RECORDED = [
     (one_record(lambda r: r.pop("errors")), "route_record", "does not list its errors"),
     (one_record(lambda r: r.update(errors="no tool")), "route_record", "does not list its errors"),
     (one_record(lambda r: r.pop("pid")), "route_record", "is not of the process"),
+    (route_without("function"), "route_record", "without its kind, file or function"),
+    (route_without("file"), "route_record", "without its kind, file or function"),
+    (model_process_gone, "capture_check", "ranks, and"),
+    (model_record(lambda r: r.update(model_process=False)), "capture_check", "ranks, and"),
+    (model_record(lambda r: r.pop("imports")), "capture_check", "does not say where it loaded"),
+    (model_record(lambda r: r["imports"].pop("aklr")), "capture_check", "where it loaded aklr"),
+    (model_record(lambda r: r["plugin"].update(registered=False)), "capture_check", "plugin is registered"),
+    (model_record(lambda r: r.pop("plugin")), "capture_check", "plugin is registered"),
+    (model_record(lambda r: r["env"].pop("AKLR_DISABLE")), "capture_check", "AKLR_DISABLE is 0"),
+    (aiter_path(123), "capture_check", "where the AITER was imported from"),
+    (one_record(lambda r: r.pop("rank")), "route_record", "says no rank"),
 ]
 
 
@@ -721,6 +767,48 @@ def test_a_run_that_did_not_finish_or_record_is_kept_out(request, tmp_path, fram
     change(out)
     code, _, failed, rows = admit(out)
     assert code == 3 and failed == {failing} and why in rows[failing]["why"]
+
+
+@needs_parts
+@pytest.mark.parametrize("framework", ["sglang", "vllm"])
+@pytest.mark.parametrize("value", [0, -1.0, float("nan"), True, "7.5"])
+def test_a_time_no_token_can_take_gives_no_step_time(request, tmp_path, framework, value):
+    built = request.getfixturevalue("complete" if framework == "sglang" else "complete_vllm")
+    out = Path(shutil.copytree(built, tmp_path / "out", symlinks=True))
+    first = sorted(out.glob("baseline/repetitions/1-A/*/*/result.json"))[0]
+    edit(first, lambda r: r.update(median_itl_ms=value))
+    code, _, failed, _ = admit(out)
+    assert code == 3 and "step_time" in failed
+
+
+@needs_parts
+@pytest.mark.parametrize("framework", ["sglang", "vllm"])
+def test_of_several_cards_a_process_without_a_rank_cannot_be_verified(request, tmp_path, framework):
+    built = request.getfixturevalue("complete" if framework == "sglang" else "complete_vllm")
+    out = Path(shutil.copytree(built, tmp_path / "out", symlinks=True))
+    assert json.loads((out / "plan.json").read_text())["gpus"] > 1
+    model_record(lambda r: r.pop("rank"))(out)
+    code, _, failed, rows = admit(out)
+    assert code == 3 and failed == {"capture_check", "route_record"}
+    assert all("says no rank" in rows[name]["why"] for name in failed)
+
+
+@needs_parts
+@pytest.mark.parametrize("cards", [None, 0, "8"])
+def test_a_plan_that_does_not_say_its_cards_cannot_be_verified(complete, tmp_path, cards):
+    out = Path(shutil.copytree(complete, tmp_path / "out", symlinks=True))
+    edit(out / "plan.json", lambda plan: plan.update(gpus=cards))
+    code, _, failed, rows = admit(out)
+    assert code == 3 and failed == {"capture_check", "route_record"}
+    assert all("how many cards" in rows[name]["why"] for name in failed)
+
+
+@needs_parts
+def test_an_option_the_logs_cannot_prove_has_to_be_listed(complete_vllm, tmp_path):
+    out = Path(shutil.copytree(complete_vllm, tmp_path / "out", symlinks=True))
+    edit(out / "capture/manifest.json", lambda m: m["launch"]["reported_arguments"].pop("unproven"))
+    code, _, failed, rows = admit(out)
+    assert code == 3 and failed == {"baseline_present"} and "as unproven" in rows["baseline_present"]["why"]
 
 
 @needs_parts
