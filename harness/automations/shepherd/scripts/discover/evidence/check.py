@@ -97,8 +97,28 @@ def commit_of(tree):
 # ------------------------------------------------------------------------------------------------------- the recipe
 
 
-def recipe_of(tree, workload_id):
-    """What the tree's benchmarks define for a workload id, or a sentence saying why they do not."""
+def registered_point(root, model, target, framework):
+    """What a sample holds of the registration of a model e2e.yaml does not have (discover/capture.py): its record, a
+    sentence saying why it cannot be used, or None where the sample holds none."""
+    record = root / "registered/record.json"
+    if not record.is_file():
+        return None
+    said = json.loads(record.read_text())
+    listed = root / "manifest.json"
+    named = (json.loads(listed.read_text()).get("registered") or {}) if listed.is_file() else {}
+    text = json.dumps(said, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    if named.get("sha256") != hashlib.sha256(text.encode()).hexdigest():
+        return "the sample's registered/record.json is not the one its manifest names"
+    if (said["model"]["id"], said["target"]["id"], said["framework"]["id"]) != (model, target, framework):
+        return f"the sample registers {said['model']['id']}, not {model}/{target}/{framework}"
+    if json.loads((root / "registered/recipe.json").read_text()) != said["recipe"]:
+        return "the sample's registered/recipe.json is not the registration's recipe"
+    return said
+
+
+def recipe_of(tree, workload_id, root=None):
+    """What the tree's benchmarks define for a workload id, or a sentence saying why they do not. ``root``: the
+    sample's folder, which holds the definition of a model that was registered by the runner."""
     import yaml
 
     parts = str(workload_id).split("/")
@@ -109,9 +129,16 @@ def recipe_of(tree, workload_id):
     config = yaml.safe_load((at / "e2e.yaml").read_text())
     defined = (config.get("models") or {}).get(model)
     workload = next((w for w in config.get("workloads") or [] if w.get("id") == name), None)
+    # a model of e2e.yaml is read from the tree alone: a registration adds models, it changes none
+    registered = registered_point(root, model, target, framework) if root and not defined else None
+    if isinstance(registered, str):
+        return registered
+    defined = defined or registered
     if not defined or not workload:
         return f"{at}/e2e.yaml defines no model {model} or no workload {name}"
     recipe = at / "recipes" / defined["family"] / target / framework / f"serving.{model}.json"
+    if registered:
+        recipe = root / "registered/recipe.json"
     if not recipe.is_file():
         return f"the tree has no recipe {recipe.relative_to(tree)}"
     said = json.loads(recipe.read_text())
@@ -123,7 +150,7 @@ def recipe_of(tree, workload_id):
         "isl": workload["isl"],
         "osl": workload["osl"],
         "concurrency": defined["concurrency"],
-        "file": str(recipe.relative_to(tree)),
+        "file": str(recipe if registered else recipe.relative_to(tree)),
     }
 
 
@@ -1118,7 +1145,9 @@ def run(folder, tree, roots, phases=None, aiter_stack="stack", regression=False)
                 f"give the directory that holds {name}/",
             )
 
-    recipe = recipe_of(tree, sample.workload) if sample.workload else "the sample names no workload"
+    recipe = (
+        recipe_of(tree, sample.workload, sample.root) if sample.workload else "the sample names no workload"
+    )
     if isinstance(recipe, str):
         report.add(
             "recipe", recipe, "record the workload id the server was started for (the worker's manifest does)"
