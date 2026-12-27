@@ -97,66 +97,80 @@ def named(asked, from_recipe: list[dict]) -> list[dict]:
     ]
 
 
-def data_bytes(path: Path) -> int:
-    """The bytes of tensors a safetensors file holds. ValueError when its size is not what its header promises; only
-    the header is read."""
+def safetensors_held(path: Path) -> tuple[int, list[str]]:
+    """(the bytes of tensors a safetensors file holds, their names). ValueError when its size is not what its header
+    promises; only the header is read."""
     size = path.stat().st_size
     with path.open("rb") as file:
         length = int.from_bytes(file.read(8), "little")
         if not 0 < length <= min(HEADER_BYTES, size - 8):
             raise ValueError("its header does not fit the file")
         header = json.loads(file.read(length))
-    ends = [tensor["data_offsets"][1] for name, tensor in header.items() if name != "__metadata__"]
+    names = [name for name in header if name != "__metadata__"]
+    ends = [header[name]["data_offsets"][1] for name in names]
     if not ends:
         raise ValueError("it holds no tensor")
     if 8 + length + max(ends) != size:
         raise ValueError(f"{size} bytes, its header promises {8 + length + max(ends)}")
-    return max(ends)
+    return max(ends), names
 
 
-def file_problem(path: Path) -> tuple[str | None, int]:
-    """(why a weight file cannot be taken as there, the bytes of tensors its header promises)."""
+def file_problem(path: Path) -> tuple[str | None, int, list[str] | None]:
+    """(why a weight file cannot be taken as there, the bytes of tensors its header promises, their names); no names
+    where the file has no header read here."""
     if not path.is_file():
-        return f"{path.name} is not there", 0
+        return f"{path.name} is not there", 0, None
     try:
         if path.stat().st_size == 0:
-            return f"{path.name} is empty", 0
-        return None, data_bytes(path) if path.suffix == ".safetensors" else 0
+            return f"{path.name} is empty", 0, None
+        return (None, *(safetensors_held(path) if path.suffix == ".safetensors" else (0, None)))
     except UNREADABLE as error:
-        return f"{path.name} cannot be taken as whole ({error})", 0
+        return f"{path.name} cannot be taken as whole ({error})", 0, None
 
 
-def index_problems(path: Path, index: Path) -> list[str]:
-    """What the shards an index names lack."""
+def index_problems(path: Path, index: Path, notes: list[str]) -> list[str]:
+    """What the shards an index names lack: a shard that is not whole, a tensor its shard does not hold, a tensor of a
+    shard that the index does not put there. `notes` is told of a total_size that is not what the shards' tensors come
+    to. That is no lack: exporters write other things there (the sizes of the files, headers and all, or the figure of
+    another model) beside weights that are whole."""
     try:
         held = json.loads(index.read_text())
-        shards = sorted({str(shard) for shard in held["weight_map"].values()})
+        named = {str(tensor): str(shard) for tensor, shard in held["weight_map"].items()}
         total = (held.get("metadata") or {}).get("total_size")
         total = None if total is None else int(total)
     except UNREADABLE:
         return [f"{index.name} cannot be read"]
+    shards = sorted(set(named.values()))
     if not shards:
         return [f"{index.name} names no shard"]
-    lacking, data = [], 0
+    lacking, data, holds = [], 0, {}  # holds: shard -> the names in its header
     for shard in shards:
         if Path(shard).is_absolute() or ".." in Path(shard).parts:
             lacking.append(f"{shard} is outside the snapshot")
             continue
-        problem, size = file_problem(path / shard)
+        problem, size, names = file_problem(path / shard)
         lacking += [problem] if problem else []
         data += size
-    if (
-        not lacking
-        and total is not None
-        and all(s.endswith(".safetensors") for s in shards)
-        and total != data
-    ):
-        lacking.append(f"{index.name} says {total} bytes of tensors, the shards hold {data}")
+        if names is not None:
+            holds[shard] = set(names)
+    if lacking:
+        return lacking
+    absent = sorted(t for t, shard in named.items() if shard in holds and t not in holds[shard])
+    if absent:
+        which = f"such as {absent[0]} of {named[absent[0]]}"
+        lacking.append(f"{index.name} names {len(absent)} tensor(s) that their shard does not hold, {which}")
+    unnamed = sorted((t, shard) for shard, names in holds.items() for t in names if named.get(t) != shard)
+    if unnamed:
+        which = f"such as {unnamed[0][0]} of {unnamed[0][1]}"
+        lacking.append(f"{index.name} does not put {len(unnamed)} tensor(s) where a shard has them, {which}")
+    if not lacking and total is not None and len(holds) == len(shards) and total != data:
+        notes.append(f"{index.name} says total_size {total} where the tensors come to {data} bytes")
     return lacking
 
 
-def missing_files(path: Path) -> list[str]:
-    """What a snapshot lacks to be loaded, as far as names, sizes and headers show."""
+def missing_files(path: Path, notes: list[str]) -> list[str]:
+    """What a snapshot lacks to be loaded, as far as names, sizes and headers show; `notes` is told what is odd and
+    no lack."""
     config = next((path / n for n in ("config.json", "params.json") if (path / n).is_file()), None)
     try:
         lacking = [] if config and isinstance(json.loads(config.read_text()), dict) else ["config.json"]
@@ -165,7 +179,7 @@ def missing_files(path: Path) -> list[str]:
     lacking += [f"{f.name} is an unfinished download" for f in sorted(path.glob("*.incomplete"))]
     indexes = sorted(path.glob("*.index.json"))
     if indexes:
-        gaps = [index_problems(path, index) for index in indexes]
+        gaps = [index_problems(path, index, notes) for index in indexes]
         return lacking + (gaps[0] if all(gaps) else [])  # one complete set of shards is enough
     files = sorted(f for suffix in WEIGHT_SUFFIXES for f in path.glob(f"*{suffix}"))
     if not files:
@@ -270,7 +284,8 @@ def look(weight: dict, hub: Path | None, accepted: set) -> dict:
         except (RuntimeError, OSError) as error:
             return entry | {"status": "missing", "why": str(error)}
         entry["resolved"] = path.name
-    lacking = missing_files(path)
+    notes: list[str] = []
+    lacking = missing_files(path, notes)
     if not local:  # huggingface_hub leaves this beside a blob it has not finished
         blobs = sorted(path.parent.parent.glob("blobs/*.incomplete"))
         lacking += [f"blobs/{f.name} is an unfinished download" for f in blobs]
@@ -285,6 +300,7 @@ def look(weight: dict, hub: Path | None, accepted: set) -> dict:
     said = f"{'directory' if local else 'snapshot'} {path.name[:12]}"
     if not local and not revision:
         said += ", no pinned revision: this is what the server takes now"
+    said += "".join(f", {note}" for note in notes)
     said += f", license {card['license']}" if card["license"] else ", the cache names no license"
     if repo not in accepted:
         if card["gated"]:
