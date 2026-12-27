@@ -27,7 +27,8 @@ A graph that launched nothing gets no file and is counted. `manifest.json` has t
 files. The profile fails, with the reason there, when a graph replayed in a prefill step has no capture of the same
 kernels: the probe was not loaded, a class it wraps is not there, a replayed bucket was not traced (also for the
 budget), or its trace holds another number of recordings than the graphs it recorded. It also fails when a graph replays
-kernels in the prefill window outside every step of a known stage. These captures do not stand for the engine's own: a
+kernels in the prefill window outside every step and no capture the engine wrote has those kernels: the draft's graphs
+of a decode that fell into the window replay under annotations of their own, and are accounted for by theirs. These captures do not stand for the engine's own: a
 profile whose engine wrote no capture of its graphs fails as before. The raw traces of the replayed
 buckets are then left in `prefill_capture_raw/`; otherwise that directory is removed.
 

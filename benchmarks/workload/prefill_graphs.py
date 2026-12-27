@@ -140,10 +140,10 @@ def captured_names(data: dict) -> list[str]:
     return [_name(e["args"]["kernel"]) for e in calls]
 
 
-def replays(data: dict) -> tuple[list[dict], int]:
+def replays(data: dict) -> tuple[list[dict], list[tuple[str, ...] | None]]:
     """The prefill steps of a window's trace that launch graphs, and per launch the kernels it replayed: None where
-    they ran on several streams, which no capture can be matched to. With them, how many graphs replayed kernels in no
-    step of a known stage: what a prefill replayed is not known then."""
+    they ran on several streams, which no capture can be matched to. With them, the kernels of each graph replayed in
+    no step: the draft's graphs replay under other annotations than a step's."""
     steps, launched, kernels = [], [], collections.defaultdict(list)
     for e in data["traceEvents"]:
         cat = e.get("cat")
@@ -157,7 +157,7 @@ def replays(data: dict) -> tuple[list[dict], int]:
                 steps.append((e["ts"], _end(e), step[1], toks, _thread(e)))
     steps.sort(key=lambda s: s[0])
     out = [{"stage": s[2], "toks": s[3], "launches": []} for s in steps]
-    stray = 0
+    outside = []
     for call in sorted(launched, key=lambda e: e["ts"]):
         ran = sorted(kernels.get((call.get("args") or {}).get("correlation"), []), key=lambda k: k["ts"])
         ran = [k for k in ran if not k["name"].startswith("__amd_")]
@@ -167,8 +167,9 @@ def replays(data: dict) -> tuple[list[dict], int]:
                 out[at]["launches"].append(None if len(streams) > 1 else [_name(k["name"]) for k in ran])
                 break
         else:
-            stray += bool(ran)
-    return [step for step in out if step["launches"] and step["stage"] in ROLES], stray
+            if ran:
+                outside.append(None if len(streams) > 1 else tuple(_name(k["name"]) for k in ran))
+    return [step for step in out if step["launches"] and step["stage"] in ROLES], outside
 
 
 def _segment_name(raw: str, at: int) -> str:
@@ -267,6 +268,19 @@ def _engines_own(out: Path) -> set[tuple[str, ...]]:
     return found
 
 
+def _unaccounted(out: Path, outside: list[tuple[str, ...] | None]) -> int:
+    """How many of the replays in no step are the kernels of no capture the engine wrote. Those made here do not count:
+    they would account for a prefill graph whose step was not told."""
+    left = collections.Counter(outside)
+    # the smallest first: the draft's captures, which most of these replays are of, are small beside the decode's
+    for file in sorted(out.glob("*.json.gz"), key=lambda f: f.stat().st_size):
+        if not any(kernels is not None for kernels in left):
+            break
+        if not OURS.search(file.name):
+            left.pop(tuple(captured_names(read(file))), None)
+    return sum(left.values())
+
+
 def make(raw: Path, windows: dict[int, Path], out: Path) -> dict:
     """Write to ``out`` the captures of the prefill graphs that ``windows`` (rank to prefill window trace) replayed,
     from the probe's directory ``raw``. Returns the manifest's record; its ``problems`` are why a replay of a prefill
@@ -293,10 +307,12 @@ def make(raw: Path, windows: dict[int, Path], out: Path) -> dict:
     }
     keep: set[str] = set()
     for rank, trace in sorted(windows.items()):
-        steps, stray = replays(read(trace))
-        if stray:
+        steps, outside = replays(read(trace))
+        unknown = _unaccounted(out, outside)
+        if unknown:
             problems.append(
-                f"rank {rank}: {stray} graph replays of the prefill window are in no step of a known stage"
+                f"rank {rank}: {unknown} graph replays of the prefill window are in no step and match no capture the "
+                "engine wrote"
             )
         elif not any(launch is None or launch for step in steps for launch in step["launches"]):
             continue

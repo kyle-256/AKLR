@@ -392,7 +392,7 @@ def test_replays_are_read_per_prefill_step_as_the_gpu_ran_them():
             {"stage": "EXTEND", "toks": 8, "launches": [["a"], []]},
             {"stage": "DRAFT", "toks": None, "launches": [None]},
         ],
-        0,
+        [],
     )
 
 
@@ -404,12 +404,65 @@ def test_a_replay_in_no_step_of_a_known_stage_is_not_passed_over(tmp_path, step)
         window["traceEvents"].remove(said)
     if step == "another thread":
         said["tid"] = 2
-    assert prefill_graphs.replays(window) == ([], 2)
+    assert prefill_graphs.replays(window) == ([], [("gemm", "norm"), ("sample",)])
     record = made(tmp_path, window, problems=["the bucket 16 cannot be told"])
     assert record["status"] == "failed"
     assert record["problems"] == [
-        "rank 0: 2 graph replays of the prefill window are in no step of a known stage",
+        "rank 0: 2 graph replays of the prefill window are in no step and match no capture the engine wrote",
         "the probe of pid 7 said: the bucket 16 cannot be told",
+    ]
+
+
+def engine_capture(tmp_path, name, *kernels):
+    """A capture the engine wrote itself: one graph's launches."""
+    calls = [
+        call("hipModuleLaunchKernel", at, kernel=f"{k}.kd", correlation=at) for at, k in enumerate(kernels, 1)
+    ]
+    write(tmp_path / "captures" / name, {"traceEvents": calls})
+
+
+def and_a_decode(window, *graphs):
+    """``window`` and a round of decode behind it, its draft's graphs under annotations that are no steps."""
+    last = max(e["ts"] for e in window["traceEvents"]) + 100
+    for at, kernels in enumerate(graphs):
+        ts, correlation = last + 10 * at, 900 + at
+        window["traceEvents"].append(span("user_annotation", "draft_extend" if at else "draft", ts - 1, 3))
+        window["traceEvents"].append(call("hipGraphLaunch", ts, correlation=correlation))
+        window["traceEvents"] += [
+            {
+                "cat": "kernel",
+                "name": f"{k}.kd",
+                "ts": ts + 0.1 * n,
+                "args": {"correlation": correlation, "stream": 7},
+            }
+            for n, k in enumerate(kernels)
+        ]
+    return window
+
+
+def test_the_drafts_graphs_of_a_decode_in_the_window_are_the_engines_to_capture(tmp_path):
+    engine_capture(tmp_path, "EAGLEDraftCudaGraphRunner_bs_48_rank0.json.gz", "embed", "attend")
+    engine_capture(tmp_path, "EAGLEDraftExtendCudaGraphRunner_bs_48_rank0.json.gz", "extend")
+    record = made(tmp_path, and_a_decode(steps(("EXTEND", 20, GRAPHS)), ["embed", "attend"], ["extend"]))
+    assert (record["status"], record["problems"]) == ("captured", [])
+
+
+@pytest.mark.parametrize(
+    "unheld",
+    [
+        ["embed", "other"],  # of no capture at all
+        [
+            "gemm",
+            "norm",
+        ],  # of a prefill graph's capture, made here: a step that was not told must not pass by it
+    ],
+)
+def test_a_replay_in_no_step_that_the_engine_did_not_capture_fails(tmp_path, unheld):
+    engine_capture(tmp_path, "EAGLEDraftCudaGraphRunner_bs_48_rank0.json.gz", "embed", "attend")
+    record = made(tmp_path, and_a_decode(steps(("EXTEND", 20, GRAPHS)), ["embed", "attend"], unheld))
+    assert record["status"] == "failed"
+    assert record["problems"] == [
+        "rank 0: 1 graph replays of the prefill window are in no step and match no capture the engine wrote"
     ]
 
 
