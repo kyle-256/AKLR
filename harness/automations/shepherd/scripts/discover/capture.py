@@ -1,7 +1,7 @@
 """Sample a workload on the machine the provider gave: what a runner names as ``programs.capture``.
 
     python3 -m discover.capture <plan.json> <out> --tree <AKLR checkout> --request <preflight_request.json>
-        [--tracelens <TraceLens checkout>] [--grant <file>]
+        [--tracelens <TraceLens checkout>] [--grant <file>] [--warm-cache <directory>]
 
 It runs in the plan's image and calls the tree's own commands: the dependency preflight, scripts/install_aklr.sh, then
 `python3 -m workload profile` (traces, with its probes) and `python3 -m workload measure --repeats 2` (step times, with
@@ -21,6 +21,11 @@ AKLR_EXECUTION_FILE says what the image is (benchmarks/utils/image.py); where it
 registry, which needs skopeo. --grant is the workload owner's file of permitted overrides
 (benchmarks/workload/README.md): a vLLM recipe that does not run eager cannot be profiled without it. It is never made
 here.
+
+--warm-cache is a directory that later samplings reach too: kernels and AITER modules an earlier one built are put into
+the cache directory both servers are given, and what this one builds is saved there (discover.warm_cache says what may
+be taken). capture_run.json and capture/manifest.json say under "warm_cache" what was restored, hit and built. Nothing of
+it fails a sampling.
 """
 
 import argparse
@@ -44,6 +49,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
+from discover import warm_cache
 from discover.new_sample import RESOLVE
 
 PLAN_SCHEMA = "discover-new-sample-plan/1"
@@ -1137,7 +1143,7 @@ def copy_files(source, target, only=None):
                 raise ValueError(f"{path.relative_to(source)} is neither a file nor a directory")
 
 
-def assemble(work, out, framework, aiter, launch, commit, tracelens):
+def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None):
     """Write <out>/baseline and then <out>/capture, each whole or not at all."""
     capture, baseline = out / "capture.partial", out / "baseline.partial"
     for partial in (capture, baseline):
@@ -1146,6 +1152,7 @@ def assemble(work, out, framework, aiter, launch, commit, tracelens):
     copy_files(work / "baseline", baseline, only=("results.json", "repetitions"))
     manifest = json.loads((capture / "manifest.json").read_text())
     added = {"aiter": aiter, "launch": launch, "tracelens_commit": tracelens}
+    added |= {"warm_cache": warm} if warm else {}
     if draft := launch.get("reported_arguments", {}).get("draft_config"):
         data = Path(draft["file"]).read_bytes()
         if hashlib.sha256(data).hexdigest() != draft["sha256"]:
@@ -1261,6 +1268,7 @@ class Run:
         self.said |= {"commit": plan["commit"], "image": plan["image"], "steps": [], "warnings": []}
         self.said["failed"] = None
         self.began = None
+        self.warm = None
 
     def save(self):
         write_json(self.out / "capture_run.json", self.said)
@@ -1433,6 +1441,14 @@ def sample(run, plan, args, work):
     run.said["installed"], run.said["aiter"] = installed, aiter
     if wrong:
         raise Stopped("install", "; ".join(wrong))
+    if (
+        args.warm_cache
+    ):  # before anything serves, so that the profiled server and the measured ones find the same
+        served_env = env | said["recipe"]["launch"].get("env", {})
+        identity = warm_cache.identify(tree, plan["image"], aiter["commit"], installed["versions"])
+        jit = warm_cache.modules_directories(served_env, installed[AITER]["file"])
+        run.warm = warm_cache.Warm(args.warm_cache.resolve(), tree, cache, jit, identity)
+        run.said["warm_cache"] = run.warm.restore()
 
     version = work / "version.json"
     write_json(version, {"checkout": str(tree), "new_kernels": [], "overrides": overrides})
@@ -1518,8 +1534,23 @@ def sample(run, plan, args, work):
         raise Stopped("launch", f"the profiled server and the measured ones {'; and '.join(why)}")
 
     run.step("assemble")
-    assemble(work, run.out, framework, aiter, launch, plan["commit"], run.said["tracelens_commit"])
+    warm = run.warm and run.warm.count()
+    assemble(work, run.out, framework, aiter, launch, plan["commit"], run.said["tracelens_commit"], warm)
     run.done(ok=True)
+
+
+def save_built(run, plan, whole):
+    """Save what was built for a later sampling. ``whole``: every server ended on its own; AITER's modules are saved
+    only then. The run ends as it would without this."""
+    if run.warm is None:
+        return
+    made_by = {
+        "aklr_commit": plan["commit"],
+        "workload": plan["workload"],
+        "concurrency": plan["concurrency"],
+    }
+    run.warm.save(with_modules=whole, made_by=made_by)
+    run.save()
 
 
 def interrupted(_signal, _frame):
@@ -1536,6 +1567,7 @@ def main(argv=None):
     parser.add_argument("--request", required=True, type=Path, help="the preflight's request for this sample")
     parser.add_argument("--tracelens", type=Path, help=f"default: a clone at {TRACELENS_COMMIT[:12]}")
     parser.add_argument("--grant", type=Path, help="what the workload's owner allows to override")
+    parser.add_argument("--warm-cache", type=Path, help="kept kernels and modules, restored and saved")
     args = parser.parse_args(argv)
     out = args.out.resolve()
     try:
@@ -1555,6 +1587,7 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="aklr-capture-", ignore_cleanup_errors=True) as work:
         try:
             sample(run, plan, args, Path(work).resolve())
+            save_built(run, plan, whole=True)
             return 0
         except Stopped as stopped:
             step, why, server = stopped.step, stopped.why, stopped.server
@@ -1574,6 +1607,7 @@ def main(argv=None):
         if left:
             run.said["warnings"] += left
             run.save()
+        save_built(run, plan, whole=False)  # what was compiled by then is as good as after a whole run
         print(f"capture stopped at {step}: {why}", file=sys.stderr)
         return EXIT[step]
 

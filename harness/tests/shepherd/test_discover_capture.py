@@ -321,6 +321,7 @@ class Sampling:
         # what the server of a failing command leaves in its log
         self.last_words = "the server's last words\n"
         self.tamper = {}  # what is done to a command's output after it ended
+        self.warm = None  # where what was built is kept between runs
         self._stand_ins()
         self.plan = self._plan()
 
@@ -498,6 +499,7 @@ class Sampling:
         }
         asked = write(self.out / "preflight_request.json", json.dumps(asked | request))
         argv = [plan, self.out, "--tree", self.tree, "--request", asked, "--tracelens", self.tracelens]
+        argv += ["--warm-cache", self.warm] if self.warm else []
         return capture.main([str(word) for word in argv])
 
     def said(self):
@@ -2334,3 +2336,57 @@ def test_a_trace_that_does_not_unpack_is_named(tmp_path, damage):
     # what the sample catches, so that it stops in order and keeps what it has
     with pytest.raises(ValueError, match="one.trace.json.gz does not unpack"):
         capture.trace_process(file)
+
+
+# a tree's jit_cache.py as far as a sampling asks it: what this run is, and where an entry says otherwise
+SAME_BUILD = """
+def here(aiter_commit=None, image=None):
+    build = {"hipcc": "AMD clang version 1", "python": "3.12", "torch": "2.0", "rocm": "1"}
+    return build | {"aiter_commit": aiter_commit, "image": image}
+
+
+def other_build(label, identity):
+    return [f"another {name}" for name, value in identity.items() if label.get(name) not in (None, value)]
+"""
+
+
+@pytest.fixture
+def warming(sampling, tmp_path):
+    """A sampling with a store, whose profiled server compiles one library into the cache it was given."""
+    write(sampling.tree / "benchmarks/workload/jit_cache.py", SAME_BUILD)
+    git(sampling.tree, "add", "-A")
+    git(sampling.tree, "commit", "-qm", "compare builds")
+    sampling.plan["commit"] = git(sampling.tree, "rev-parse", "HEAD")
+    triton = "Metadata-Version: 2.1\nName: triton\nVersion: 3.8.0\n"
+    write(sampling.site / "triton-3.8.0.dist-info/METADATA", triton)
+    sampling.warm = tmp_path / "store"
+    serving = sampling._call
+
+    def building(real, argv, log, env, cwd, seconds):
+        if argv[1:5] == ["-B", "-m", "workload", "profile"]:
+            write(Path(env["TRITON_CACHE_DIR"]).parent / "aklr-kernels/hip/aklr_hip_0/0/built", "")
+        return serving(real, argv, log, env, cwd, seconds)
+
+    sampling._call = building
+    return sampling
+
+
+@needs_187
+def test_what_a_run_built_is_restored_to_the_next(warming, tmp_path):
+    assert warming.run() == 0
+    first = warming.said()["warm_cache"]
+    assert first["used"] is None and first["saved"]["entries"]["aklr-kernels/hip"] == 1
+    warming.out = tmp_path / "again"
+    assert warming.run() == 0
+    second = warming.said()["warm_cache"]
+    assert second["used"] == first["saved"]["entry"] and second["restored"]["aklr-kernels/hip"] == 1
+    sample = json.loads((warming.out / "capture/manifest.json").read_text())["warm_cache"]
+    assert (sample["used"], sample["built"]["aklr-kernels/hip"]) == (second["used"], 0)
+    assert second["not_saved"] == "nothing was built that was not restored"
+
+
+@needs_187
+def test_a_run_that_stops_still_saves_what_was_built(warming):
+    warming.fail = "measure"
+    stops(warming, "baseline", "exit code 1")
+    assert warming.said()["warm_cache"]["saved"]["entries"]["aklr-kernels/hip"] == 1

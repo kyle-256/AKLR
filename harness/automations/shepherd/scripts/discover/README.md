@@ -230,6 +230,14 @@ stages, is not sampled: replicas repeat the ranks, and their graph captures and 
 other's file names. On one card nothing of this is asked. `capture_run.json` lists what each model process said under
 `model_processes`.
 
+With `--warm-cache <directory>`, a directory later samplings reach too, what an earlier one compiled is put into the
+cache directory before a server starts, and what this one compiles is saved there (`warm_cache.py`). An entry is used
+only where its manifest names the run's image, AITER commit and toolchain. It may be of another AKLR commit: HIP
+extensions are named by their sources, and FlyDSL's and Triton's own caches are taken only where every kernel the entry
+was built from is in the tree unchanged. `capture_run.json` and the sample's `manifest.json` say under `warm_cache`
+which entry was used or why none, and what was restored, hit, built and saved. The directory is trusted as the tree is:
+what it holds is loaded. None of this fails a sampling.
+
 A run that stops keeps what it had sampled in `unpassed/`, with the step and the reason in `unpassed/stopped.json`; it
 is no sample, and past 2 GiB for each card of the run (so up to 16 GiB under `<out>` on eight cards) the logs and
 results alone are kept. The program stops, naming the step in
@@ -360,6 +368,7 @@ commit of the run. The command is read from that branch too, so it works once th
 | `intake.py`, `job.py`, `publish.py` | the steps of the workflow |
 | `new_sample.py`, `registry.py`, `verdicts.py`, `weights_first.py` | taking a new sample, keeping it, and what it has to show |
 | `capture.py` | sampling on the machine |
+| `warm_cache.py` | what one sampling compiled, kept for the next |
 | `admission.py`, `gates.py` | holding a new sample to its checks, the two against its baseline among them |
 | `provider.py`, `fake_machine.py`, `standins/` | the machine a sample is taken on, and what rehearses it |
 | `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |
