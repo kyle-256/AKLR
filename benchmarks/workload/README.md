@@ -66,7 +66,7 @@ Beside `traces/` and `manifest.json`, `prefill_reference.json` holds the client'
 
 ## SGLang profile options
 
-The default captures stacks, shapes and graph traces. Choose additional evidence for a diagnostic run.
+The default captures stacks, shapes and graph traces. Choose additional evidence for a diagnostic run. SGLang writes no trace of the capture of its breakable prefill graphs; [prefill_probe](prefill_probe/README.md) records it for every profile but `--timing-only`, which makes the server start later.
 
 | Option | Effect |
 | --- | --- |

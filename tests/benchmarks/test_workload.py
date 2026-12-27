@@ -17,7 +17,7 @@ import pytest
 from e2e_perf import model_config
 from e2e_perf.runtime import switches
 from workload import __main__ as cli
-from workload import definition, measure, profile, profile_vllm, served, version
+from workload import definition, measure, prefill_graphs, profile, profile_vllm, served, version
 
 from tests.benchmarks import fake_serving
 
@@ -455,8 +455,9 @@ def test_a_profile_captures_both_phases_of_every_rank_under_load(
     assert server["env"]["TRACELENS_SHAPE_DISCOVERY"] == "1"
     assert server["env"]["PS_PROCESS_RECORD_DIR"] == str(tmp_path / "out/processes")
     assert server["env"]["PS_CAPTURE_STACKS_DIR"] == str(tmp_path / "out/capture_stacks")
-    # the probes' sitecustomize first: each runs the next, the shape tool's last
-    hooks = (profile.ROUTE_PROBE, profile.PROCESS_RECORD, profile.STACK_PROBE, tool)
+    assert server["env"]["PS_PREFILL_CAPTURE_DIR"] == str(tmp_path / "out/prefill_capture_raw")
+    # our probes' sitecustomize first: each runs the next, the shape tool's last
+    hooks = (profile.ROUTE_PROBE, profile.PROCESS_RECORD, profile.STACK_PROBE, profile.PREFILL_PROBE, tool)
     assert server["env"]["PYTHONPATH"].startswith(":".join(map(str, hooks)) + ":")
     prefill, stop, decode, _ = host.posts
     assert (prefill["path"], stop["path"]) == ("/start_profile", "/stop_profile")
@@ -510,9 +511,10 @@ def test_a_profile_asks_the_server_for_nothing_new_unless_told_to(tmp_path, vers
     assert results["capture"]["env"] == {
         "SGLANG_TORCH_PROFILER_DIR": traces,
         "SGLANG_GRAPH_BATCH_CAPTURE": "1",
+        "PS_PREFILL_CAPTURE_DIR": str(tmp_path / "out/prefill_capture_raw"),
         "TRACELENS_SHAPE_DISCOVERY": "1",
         "PS_CAPTURE_STACKS_DIR": str(tmp_path / "out/capture_stacks"),
-        "PYTHONPATH": f"{profile.STACK_PROBE}:{tool}",
+        "PYTHONPATH": f"{profile.STACK_PROBE}:{profile.PREFILL_PROBE}:{tool}",
     }
     assert results["capture"]["arguments"] == ["--enable-profile-cuda-graph"]
     assert results["capture"]["request"] == {
@@ -529,6 +531,7 @@ def test_a_profile_asks_the_server_for_nothing_new_unless_told_to(tmp_path, vers
     assert str(profile.PROCESS_RECORD) not in server["env"]["PYTHONPATH"]
     manifest = json.loads((tmp_path / "out/manifest.json").read_text())
     assert "sources" not in manifest and manifest["switches"]["AKLR_AITER_PLUGIN"] == "1"
+    assert manifest["prefill_graph_captures"]["status"] == "not needed"
     assert not (tmp_path / "out/sources").exists() and not (tmp_path / "out/sources.json").exists()
 
 
@@ -540,6 +543,8 @@ def test_only_a_profile_that_asks_mounts_the_route_probe(tmp_path, versions, hos
         assert not {"PS_ROUTE_ATTRS_DIR", "PS_PROCESS_RECORD_DIR"} & set(server["env"])
         assert str(profile.ROUTE_PROBE) not in server["env"].get("PYTHONPATH", "")
         assert str(profile.PROCESS_RECORD) not in server["env"].get("PYTHONPATH", "")
+        assert str(profile.PREFILL_PROBE) not in server["env"].get("PYTHONPATH", "")
+        assert "PS_PREFILL_CAPTURE_DIR" not in server["env"]
 
 
 def test_a_profile_fails_when_one_process_says_nothing_of_its_captures(tmp_path, versions, host):
@@ -600,6 +605,11 @@ def test_a_profile_of_the_steps_times_alone_leaves_off_what_slows_the_engine(tmp
     assert not probes & set(server["env"])
     assert str(profile.ROUTE_PROBE) not in server["env"].get("PYTHONPATH", "")
     assert results["capture"]["arguments"] in ([], ())
+    # nothing is added to the server whose steps are only timed: not the prefill graphs' probe either
+    assert results["capture"]["env"] == {"SGLANG_TORCH_PROFILER_DIR": str(tmp_path / "out/traces")}
+    assert "PS_PREFILL_CAPTURE_DIR" not in server["env"]
+    assert str(profile.PREFILL_PROBE) not in server["env"]["PYTHONPATH"]
+    assert "prefill_graph_captures" not in json.loads((tmp_path / "out/manifest.json").read_text())
     for window in (host.posts[0], host.posts[2]):
         body = window["body"]
         assert (body["with_stack"], body["record_shapes"]) == (False, False)
@@ -626,6 +636,19 @@ def test_a_profile_that_missed_the_load_or_the_gpu_fails(
     code, results = run(tmp_path, "profile", "--version", versions["old"])
     assert (code, results["outcome"]) == (cli.EXIT_CODES["failed"], "failed")
     assert message in results["error"]
+
+
+def test_a_prefill_graph_without_a_capture_fails_the_profile_and_says_why(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    host.server_options.update({"replay": True})
+    code, results = run(tmp_path, "profile", "--version", versions["new"])
+    assert (code, results["outcome"]) == (cli.EXIT_CODES["failed"], "failed")
+    assert f"prefill graph capture: {prefill_graphs.NOTHING_SAID}" in results["error"]
+    record = json.loads((tmp_path / "out/manifest.json").read_text())["prefill_graph_captures"]
+    assert record["status"] == "failed"
+    assert any(
+        "graph replays of EXTEND steps (1 kernels) have no capture" in line for line in record["problems"]
+    )
 
 
 def test_a_profile_takes_one_version_and_one_concurrency(versions, tmp_path, capsys):

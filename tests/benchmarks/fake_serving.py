@@ -115,11 +115,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/start_profile":
             step = "EXTEND" if body["profile_id"] == "prefill" else "DECODE"
             for rank in range(4):
-                events = [f'"cat": "user_annotation", "name": "step[{{step}} bs=48]"'] * body["num_steps"]
-                events += ['"cat": "kernel", "name": "gemm"'] * options.get("kernels", 3)
+                events = [{{"cat": "user_annotation", "name": f"step[{{step}} bs=48]"}}] * body["num_steps"]
+                events += [{{"cat": "kernel", "name": "gemm"}}] * options.get("kernels", 3)
+                if options.get("replay") and step == "EXTEND":
+                    # a step that replays a graph of one kernel
+                    at = {{"ph": "X", "pid": 1, "tid": 1, "ts": 0, "dur": 100}}
+                    events += [
+                        {{**at, "cat": "user_annotation", "name": "step[EXTEND bs=1 toks=100]"}},
+                        {{**at, "cat": "cuda_runtime", "name": "hipGraphLaunch", "args": {{"correlation": 7}}}},
+                        {{"cat": "kernel", "name": "gemm.kd", "ts": 1, "args": {{"correlation": 7}}}},
+                    ]
                 path = Path(body["output_dir"], f"{{body['profile_id']}}-TP-{{rank}}.trace.json.gz")
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(gzip.compress("\\n".join(events).encode()))
+                text = '{{"traceEvents": [\\n' + ",\\n".join(map(json.dumps, events)) + "\\n]}}"
+                path.write_bytes(gzip.compress(text.encode()))
         # As SGLang answers when num_steps has already ended the profile.
         self.answer(500 if self.path == "/stop_profile" else 200, {{}})
 

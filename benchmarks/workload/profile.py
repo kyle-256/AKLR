@@ -12,6 +12,10 @@ in processes/ what each of its processes says it loaded (process_record/).
 
 vLLM is captured in another way: profile_vllm.py.
 
+SGLang writes no trace of the capture of its breakable prefill graphs: prefill_probe/, mounted on this server unless
+only times are asked for, records it, and prefill_graphs.py makes from it the captures of the buckets the prefill
+window replayed.
+
 Each phase has a window of its own, because one short window can hold a single phase only. How much of the workload's time
 a phase takes follows from the measurement without the profiler. SGLang's own `profile_by_stage` is not used: a prefill
 that ends before its number of steps overwrites the trace of the decode.
@@ -40,6 +44,7 @@ from e2e_perf.runtime import Server, await_ready, client_target, dry_run
 from utils.files import utc_now, write_json
 from utils.server import start_server, stop
 
+from workload import prefill_graphs
 from workload.definition import Refused
 from workload.refused_captures import set_aside
 from workload.session import Session
@@ -77,6 +82,8 @@ ROUTE_PROBE = Path(__file__).resolve().parent / "route_probe"
 PROCESS_RECORD = Path(__file__).resolve().parent / "process_record"
 # Records the Python stacks of the graphs' capture on the capturing thread (stack_probe/README.md).
 STACK_PROBE = Path(__file__).resolve().parent / "stack_probe"
+# Traces the capture of the breakable prefill graphs (prefill_probe/README.md): for every profile with stacks.
+PREFILL_PROBE = Path(__file__).resolve().parent / "prefill_probe"
 
 
 def check_request(
@@ -278,6 +285,17 @@ def stacks_account(out: Path, captures: list[Path], asked: str, ranks: range) ->
     }
 
 
+def _prefill_graphs(out: Path, windows: dict[int, Path]) -> dict:
+    """The captures of the replayed prefill graphs, into the folder of the other graphs' (prefill_graphs.py). Traces
+    that cannot be read are a reason to fail, never to stop before the manifest is written."""
+    try:
+        return prefill_graphs.make(
+            out / "prefill_capture_raw", windows, out / "traces" / "graph_capture_profile"
+        )
+    except Exception as error:  # noqa: BLE001
+        return {"status": "failed", "problems": [f"{type(error).__name__}: {error}"]}
+
+
 def run(
     session: Session,
     tracelens: Path | None,
@@ -312,6 +330,9 @@ def run(
     if capture_stacks == "thread" and not timing_only:
         env["PS_CAPTURE_STACKS_DIR"] = str(out / "capture_stacks")
         hooks.append(STACK_PROBE)
+    if not timing_only:
+        env["PS_PREFILL_CAPTURE_DIR"] = str(out / "prefill_capture_raw")
+        hooks.append(PREFILL_PROBE)
     if tracelens is not None:
         env["TRACELENS_SHAPE_DISCOVERY"] = "1"
         hooks.append(tracelens / SHAPE_TOOL)
@@ -351,9 +372,13 @@ def run(
             ranks = range(plan["recipe"]["gpus"])
             windows = [_capture(phase, server, conc, ranks, capture) for phase in WINDOWS]
             is_load_held = load.poll() is None
+    prefill = None
+    if not timing_only:
+        prefill = _prefill_graphs(out, {rank: _trace_file(traces, "prefill", rank) for rank in ranks})
     stacks, unusable = {}, []
     if not timing_only:
         made = sorted((traces / "graph_capture_profile").glob("*.json.gz"))
+        made = [file for file in made if not prefill_graphs.OURS.search(file.name)]
         stacks = stacks_account(out, made, capture_stacks, ranks)
         # before anything lists the captures: one that was refused its stacks is moved out of their folder
         replays = {(phase, rank): _trace_file(traces, phase, rank) for phase in WINDOWS for rank in ranks}
@@ -374,6 +399,8 @@ def run(
     }
     if stacks:
         manifest["capture_stacks"] = stacks
+    if prefill is not None:
+        manifest["prefill_graph_captures"] = prefill
     if keep_sources:
         manifest["sources"] = _keep_sources(served, plan["framework"]["id"], out)
     write_json(out / "manifest.json", manifest)
@@ -386,6 +413,8 @@ def run(
     if not (timing_only or manifest["graph_captures"]):
         problems.append("no trace of the CUDA graphs' capture")
     problems += unusable + stacks.get("missing", [])
+    if prefill is not None and prefill["status"] == "failed":
+        problems += [f"prefill graph capture: {problem}" for problem in prefill["problems"]]
     if not is_load_held:
         problems.append("the client ended before the windows did")
     session.results["error"] = "; ".join(problems) or None
