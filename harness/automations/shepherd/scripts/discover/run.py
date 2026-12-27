@@ -726,8 +726,10 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
             command += ["--about", str(out / "about.json"), "--tree", str(args.tree)]
             compared = [str(args.compared.resolve())] if args.compared else []
             command += ["--compared", *compared] if compared else []
+            verified = [str(args.verified.resolve())] if args.verified else []
+            command += ["--verified", *verified] if verified else []
             reads = [stage.inputs, args.rank.resolve().parent, out / "reviewed.json", out / "about.json"]
-            reads += [args.tree, *sandbox.git_places(args.tree), *compared]
+            reads += [args.tree, *sandbox.git_places(args.tree), *compared, *verified]
             done = run_apart(lambda made: [*command, "--out", str(made)], reads, out / "rank", 1800)
             step("rank", exit=done.returncode, said=(done.stdout + done.stderr)[-600:])
             if done.returncode:
@@ -763,6 +765,11 @@ def arguments(argv):
     parser.add_argument("--prompts", help="the prompts' directory, where it is not the pack's")
     parser.add_argument("--rank", type=Path, help="rank.py --pack --merged --out --about --tree")
     parser.add_argument("--compared", type=Path, help="the errors of both kernels, for the ranking")
+    parser.add_argument(
+        "--verified",
+        type=Path,
+        help="what a person read in both sources, for the ranking only: no job that answers gets it",
+    )
     parser.add_argument("--overview", type=Path, help="overview.py --out phase=ranked.json ...")
     parser.add_argument("--about", type=Path, help="JSON: more of what the report says it is of")
     parser.add_argument("--nature", default="assisted", choices=NATURES)
