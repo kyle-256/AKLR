@@ -20,8 +20,9 @@ MINIMUM_ABI = 3
 EVERY_RIGHT = (1 << 15) - 1
 # Execute, read files and list directories.
 READ = 0b1101
-# What applies to a single file of them: write, read and truncate it.
-FILE = 1 << 1 | 1 << 2 | 1 << 14
+READ_FILE = 1 << 2
+# What applies to a single device file: write, read and truncate it.
+DEVICE = 1 << 1 | READ_FILE | 1 << 14
 
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -30,16 +31,18 @@ def syscall(number, *arguments):
     return libc.syscall(number, *(ctypes.c_long(a) if isinstance(a, int) else a for a in arguments))
 
 
-def confine(readable, writable, devices=None):
+def confine(readable, writable, devices=None, files=()):
     """Confine this process and those it starts, for good. ``devices``: where given, the files below /dev that may be
-    read and written, and nothing else there; without it all of /dev may be, as a coding agent's tests need."""
+    read and written, and nothing else there; without it all of /dev may be, as a coding agent's tests need.
+    ``files``: single files that may be read besides what is below ``readable``."""
     if syscall(CREATE_RULESET, 0, 0, 1) < MINIMUM_ABI:
         raise OSError(f"this kernel has no Landlock of ABI {MINIMUM_ABI} or later")
     handled = struct.pack("Q", EVERY_RIGHT)
     ruleset = syscall(CREATE_RULESET, handled, len(handled), 0)
     allowed = {path: READ for path in readable if os.path.isdir(path)}
+    allowed |= {path: READ_FILE for path in files if os.path.isfile(path)}
     allowed |= {writable: EVERY_RIGHT}
-    allowed |= {"/dev": EVERY_RIGHT} if devices is None else dict.fromkeys(devices, FILE)
+    allowed |= {"/dev": EVERY_RIGHT} if devices is None else dict.fromkeys(devices, DEVICE)
     for path, rights in allowed.items():
         rule = struct.pack("=Qi", rights, os.open(path, os.O_PATH))
         if syscall(ADD_RULE, ruleset, 1, rule, 0):
