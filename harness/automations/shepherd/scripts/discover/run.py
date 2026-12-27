@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -237,8 +238,30 @@ def index_contracts(stage):
 def quiet_environment():
     """The job's environment without what names a key, for the programs this runs outside the sandbox."""
     secret = ("KEY", "TOKEN", "SECRET", "PASSW", "ANTHROPIC_", "MODEL_")
-    kept = {k: v for k, v in os.environ.items() if not any(s in k for s in secret)}
+    # git takes settings from variables too. Their names belong together (dropping some by name leaves git unable to
+    # run), and a header with a token is set this way: they go as a whole, and safe_directories() is told anew.
+    settings = re.compile(r"GIT_CONFIG_(COUNT|PARAMETERS|(KEY|VALUE)_\d+)")
+    kept = {k: v for k, v in os.environ.items() if not (settings.fullmatch(k) or any(s in k for s in secret))}
+    kept |= safe_directories()
     return kept | {"PYTHONDONTWRITEBYTECODE": "1", "HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": ""}
+
+
+def safe_directories():
+    """The variables that tell git which checkouts the job lets it read (``safe.directory``), numbered anew; none where
+    the job names none."""
+    count = os.environ.get("GIT_CONFIG_COUNT", "")
+    # no pair lies beyond the number of variables there are, whatever the count says
+    numbers = range(min(int(count), len(os.environ)) if count.isdigit() else 0)
+    held = [
+        os.environ[f"GIT_CONFIG_VALUE_{n}"]
+        for n in numbers
+        if os.environ.get(f"GIT_CONFIG_KEY_{n}", "").lower() == "safe.directory"
+        and f"GIT_CONFIG_VALUE_{n}" in os.environ
+    ]
+    said = {"GIT_CONFIG_COUNT": str(len(held))} if held else {}
+    for n, value in enumerate(held):
+        said |= {f"GIT_CONFIG_KEY_{n}": "safe.directory", f"GIT_CONFIG_VALUE_{n}": value}
+    return said
 
 
 def model_socket(stage, budget):
