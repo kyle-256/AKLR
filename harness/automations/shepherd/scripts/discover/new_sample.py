@@ -395,6 +395,8 @@ def take(target, config, out, listed):
     if isinstance(answer, dict) and answer.get("stand_in") and not plan["stand_in"]:
         fault = (["stand-in"], "the preflight says it is a stand-in")
     hold_to("preflight", ran, fault)
+    if unfit := verdicts.interface_stop(answer, plan, request["aiter_stack"]):
+        raise Stop("preflight", *unfit)
     look = answer["weights"]["status"] in verdicts.WEIGHTS_UNSEEN
     if look and "weights" not in settings["programs"]:
         public = (

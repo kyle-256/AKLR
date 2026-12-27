@@ -149,6 +149,29 @@ def preflight_fault(said, request_sha256, plan, accepted=()):
     return refused(missing, problems, "what its document says as a whole")
 
 
+def interface_stop(said, plan, stated):
+    """``(sentence, detail)`` where no machine is to be asked for over the AITER's interfaces, or None. ``said`` is the
+    preflight's document, which preflight_fault has passed; ``stated`` the AITER the request names, or None.
+
+    A sample of an AITER that AKLR cannot plug into is kept only where the request says that the image's AITER is meant,
+    and the sampling can tell that only after the server has run. The preflight's check "interface" says it before a
+    machine is asked for: it has to be there once, with an ``ok`` that is true or false. The preflight's verdict does
+    not count it, and it also fails where the AITER can be plugged into and one path does not fit: there too the request
+    says which AITER is meant. Only a false ``ok`` can be meant: a check that says neither is a stop."""
+    rows = [row for row in said["checks"] if isinstance(row, dict) and row.get("id") == "interface"]
+    if len(rows) != 1 or type(rows[0].get("ok")) is not bool:
+        silent = "The dependency preflight does not say whether the interfaces of the AITER fit"
+        return f"{silent}, so no machine was asked for.", f"its checks interface: {shown(rows)}"
+    if rows[0]["ok"] or plan["aiter_stack"] != "image" or stated == "image":
+        return None
+    sentence = (
+        "The dependency preflight says that not every path's interface fits the image's AITER, which this recipe serves "
+        "on, and the request does not say that this AITER is meant, so no machine was asked for. To sample it as it is, "
+        "add `aiter_stack: image` to the request."
+    )
+    return sentence, shown(rows[0].get("why"))
+
+
 def admission_fault(said, sums_sha256, step_time_sha256):
     """Why admission's record does not admit the sample, or None. The two sums are of the sample's list of sums and of
     its step_time.json (None where there is none)."""
