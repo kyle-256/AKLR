@@ -26,7 +26,15 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install pytest pyyaml
-      - run: python -m pytest -v harness/tests/shepherd
+      # The sandboxes under test run in a user namespace, and this image's AppArmor grants an ordinary user's namespace
+      # nothing. The machine is thrown away after the job.
+      - run: sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
+      # A sandbox test skips on a machine that cannot start one. Here that would leave the sandboxes untested.
+      - name: Test the scripts, with every sandbox started
+        shell: bash
+        run: |
+          python -m pytest -v -rs harness/tests/shepherd | tee "$RUNNER_TEMP/shepherd-tests.log"
+          ! grep -E 'no sandbox on this machine|the sandbox does not work on this machine' "$RUNNER_TEMP/shepherd-tests.log"
       - run: node --test harness/tests/shepherd/*.test.cjs
   # The checker's cases that bind a call import AKLR's contracts, and those import torch.
   binding-tests:
@@ -41,6 +49,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install pytest pyyaml numpy -r requirements/lint.txt
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      # The offline issue path below runs the job's own programs apart, in a user namespace, as the tests job does.
+      - run: sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: python -m pytest -v harness/automations/shepherd/scripts/discover/campaign/check
       # The standalone checker works before the sampling and orchestration changes land.
       # When present, both suites load AKLR routes and contracts in fresh Python processes.
