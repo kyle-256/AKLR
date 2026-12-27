@@ -7,7 +7,8 @@ kernel/sandbox.py confines a coding agent and the kernels it wrote; this differs
   and /dev/null can be opened where it belongs to nobody and a user namespace would not reach it;
 - it has a network namespace of its own with loopback only, and can make no unix socket (netns.py): the model, a
   unix socket (endpoint.py), is reached through a relay on that loopback;
-- it cannot use the kernel's keyrings;
+- it cannot use the kernel's keyrings; where the job is root, the one it is given is counted against root, not against
+  its user (netns.py);
 - of /dev it has only the null and random devices, and it has an IPC namespace of its own: it shares no memory or
   message queue with the machine's processes;
 - of /etc it reads a few named files (SYSTEM), and of /sys nothing;
@@ -214,16 +215,12 @@ def argv(stage, directory, socket_path, command):
     readable += ["/proc"] if mounted else []
     namespaces = [*NAMESPACES, *(OWN_PROC if mounted else ())]
     # -I: nothing the agent wrote is on the launcher's path while it is not confined yet.
-    launcher = [
-        sys.executable,
-        "-I",
-        stage.tools / "netns.py",
-        stage.tools / "landlock.py",
-        socket_path,
-        PORT,
-    ]
-    confined = [":".join(readable), directory, *command]
-    return [str(a) for a in reaped([*as_user(), *namespaces, "--", *launcher, *confined])]
+    started = [*as_user(), *namespaces, "--", sys.executable, "-I", stage.tools / "netns.py"]
+    if os.getuid() == 0:
+        # the session keyring is joined as root, before the change of user (netns.py)
+        started = [sys.executable, "-I", HERE / "netns.py", "--new-keyring", len(started), *started]
+    confined = [stage.tools / "landlock.py", socket_path, PORT, ":".join(readable), directory, *command]
+    return [str(a) for a in reaped([*started, *confined])]
 
 
 def run(stage, directory, socket_path, command, env, stdin_text, stdout_path, seconds):

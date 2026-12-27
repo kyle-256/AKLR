@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -93,9 +94,11 @@ def keys(user):
     return held.get(user, 0)
 
 
-def user_of(kind):
-    """Whose keys a sandbox of this kind holds: an agent's is another user where the job is root."""
-    return sandbox.NOBODY if kind == "agent" and os.getuid() == 0 else os.getuid()
+def held_before(kind):
+    """The keys of those a sandbox of this kind could count against: the job's user, and the agents' where that is
+    another."""
+    users = {os.getuid(), sandbox.NOBODY if kind == "agent" and os.getuid() == 0 else os.getuid()}
+    return {user: keys(user) for user in users}
 
 
 def until(holds, what, seconds=60):
@@ -106,9 +109,10 @@ def until(holds, what, seconds=60):
     return held
 
 
-def no_more_keys(user, before):
-    if before is not None:  # the kernel takes a key back a moment after its last holder is gone
-        until(lambda: keys(user) <= before, f"kernel keys of user {user} were left behind", 30)
+def no_more_keys(before):
+    for user, held in before.items():
+        if held is not None:  # the kernel takes a key back a moment after its last holder is gone
+            until(lambda u=user, h=held: keys(u) <= h, f"kernel keys of user {user} were left behind", 30)
 
 
 def processes():
@@ -138,16 +142,16 @@ def spied(place, *asked):
     "seconds, limit, code", [("0", "60", 0), ("600", "3", 3)], ids=["ends by itself", "past its limit"]
 )
 def test_a_sandbox_leaves_nothing_behind(place, kind, seconds, limit, code):
-    before = keys(user_of(kind))
+    before = held_before(kind)
     spy, saw, _ = spied(place, kind, seconds, limit)
     assert spy.wait(120) == 0
     assert json.loads(saw.read_text()) == {"code": code, "orphans": []}
-    no_more_keys(user_of(kind), before)
+    no_more_keys(before)
 
 
 @pytest.mark.parametrize("kind", ["program", "agent"])
 def test_a_job_killed_outright_leaves_no_process_of_its_sandbox(place, kind):
-    before, mark = keys(user_of(kind)), f"600.{os.getpid()}{len(kind)}"
+    before, mark = held_before(kind), f"600.{os.getpid()}{len(kind)}"
     spy, saw, ran = spied(place, kind, mark, "600")
     try:
         until(
@@ -165,7 +169,7 @@ def test_a_job_killed_outright_leaves_no_process_of_its_sandbox(place, kind):
     said = json.loads(saw.read_text())
     assert said["code"] == -signal.SIGKILL and set(said["orphans"]) <= beside
     assert not any(mark in words for _, _, words in processes())
-    no_more_keys(user_of(kind), before)
+    no_more_keys(before)
 
 
 def test_a_full_quota_of_keys_is_said_to_be_one():
@@ -178,14 +182,156 @@ def test_a_full_quota_of_keys_is_said_to_be_one():
         netns.leave_keyrings(Full())
 
 
+# argv: the scripts, a case, landlock.py, what may be read and what written
+TOLD = """
+import ctypes, sys
+sys.path.insert(0, sys.argv[1])
+from discover import netns
+libc = ctypes.CDLL(None, use_errno=True)
+
+def call(number, *given):
+    return libc.syscall(ctypes.c_long(number), *(ctypes.c_long(a) if isinstance(a, int) else a for a in given))
+
+case = sys.argv[2]
+starters = call(250, 0, -3, 0)
+joined = netns.leave_keyrings(libc)
+if case == "a named one":
+    joined = call(250, 1, b"aklr-test-named")
+if case == "one with a key" and call(248, b"user", b"aklr-test-planted", b"x", 1, -3) < 0:
+    sys.exit("no key could be planted")
+told = {"another number": joined + 1, "the starter's": starters}.get(case, joined)
+if case == "the one joined":  # the rest of main() needs the namespaces, which the agents' sandboxes here have
+    netns.own_keyring(libc, told)
+    sys.exit(print("ran"))
+netns.main(sys.argv[3], "", "1", sys.argv[4], sys.argv[5], "echo", "ran", keyring=told)
+"""
+
+
+@pytest.mark.parametrize(
+    "case, why",
+    [
+        ("the one joined", None),
+        ("another number", "is not the one joined for this sandbox"),
+        ("the starter's", "is not the one joined for this sandbox"),
+        ("one with a key", "holds a key"),
+        ("a named one", "is not an anonymous one"),
+    ],
+)
+def test_a_sandbox_told_of_a_keyring_starts_with_that_one_alone(tmp_path, case, why):
+    command = [sys.executable, "-I", "-c", TOLD, str(SCRIPTS), case, str(sandbox.LANDLOCK)]
+    command += [":".join([*sandbox.SYSTEM, *sandbox.prefixes()]), str(tmp_path)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if why is None:
+        assert (done.returncode, done.stdout) == (0, "ran\n"), done.stderr
+    else:
+        assert (done.returncode, done.stdout) == (netns.NOT_STARTED, ""), done.stderr
+        assert netns.SAID in done.stderr and why in done.stderr
+
+
+def before_the_change_of_user(joining):
+    """netns.py's first step, with ``joining`` as what joins the keyring; it is to run ``echo ran``."""
+    code = (
+        "import errno, sys\n"
+        f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "from discover import netns\n"
+        f"{joining}\n"
+        "netns.join_then_run(1, ['echo', 'ran'])\n"
+    )
+    return subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("number, said", [(123, "--keyring=123 ran\n"), (None, "ran\n")])
+def test_the_step_before_the_change_of_user_tells_the_number_it_joined(number, said):
+    done = before_the_change_of_user(f"netns.leave_keyrings = lambda libc: {number}")
+    assert (done.returncode, done.stdout) == (0, said), done.stderr
+
+
+def test_the_step_before_the_change_of_user_says_why_it_stopped():
+    done = before_the_change_of_user(
+        "def full(libc):\n    raise OSError(errno.EDQUOT, 'no new session keyring could be joined')\n"
+        "netns.leave_keyrings = full"
+    )
+    assert (done.returncode, done.stdout) == (netns.NOT_STARTED, ""), done.stderr
+    assert done.stderr.startswith(netns.SAID) and "no new session keyring could be joined" in done.stderr
+
+
+# argv: a user's id. Takes every kernel key that user may hold and keeps them until its input ends; says why no more.
+TAKES = """
+import ctypes, os, sys
+user = int(sys.argv[1])
+os.setgroups([])
+os.setgid(user)
+os.setuid(user)
+libc = ctypes.CDLL(None, use_errno=True)
+into_its_own, taken = ctypes.c_long(-2), 0
+while libc.syscall(ctypes.c_long(248), b"user", b"aklr-test-%d" % taken, b"x", ctypes.c_long(1), into_its_own) > 0:
+    taken += 1
+print(ctypes.get_errno(), flush=True)
+sys.stdin.read()
+"""
+
+
+@pytest.mark.skipif(os.getuid() != 0, reason="only a job that is root has another user for its agents")
+def test_agents_start_where_their_user_holds_every_key_it_may(place, monkeypatch):
+    held = {0: keys(0)}
+    if held[0] is None:
+        pytest.skip("the kernel's count of keys cannot be read")
+    listed = {int(line.split(":")[0]) for line in Path("/proc/key-users").read_text().split("\n") if line}
+    # a user nothing else runs as, so that the machine's "nobody" is left alone
+    user = next(n for n in range(64000 + os.getpid() % 1000, 65500) if n not in listed)
+    monkeypatch.setattr(sandbox, "NOBODY", user)
+    stage, taker = sandbox.Stage(place), None
+    os.chmod(place, 0o755)
+
+    def one(name):
+        directory = stage.add_agent(name)
+        log, env = stage.root / f"{name}.log", sandbox.environment(stage, directory)
+        code = sandbox.run(stage, directory, stage.root / "no.sock", ["true"], env, "", log, 60)
+        return code, log.read_text()
+
+    try:
+        launcher = stage.tools / "netns.py"
+        text, line = launcher.read_text(), "own_keyring(landlock.libc, keyring)\n"
+        assert text.count(line) == 1
+        # it also says which session keyring it has when the check has passed
+        shows = "print('keyring', landlock.libc.syscall(*map(ctypes.c_long, (250, 0, -3, 0))), flush=True)\n"
+        launcher.write_text(text.replace(line, f"{line}        {shows}"))
+        code, out = one("first")
+        if code:
+            pytest.skip(f"no agent's sandbox on this machine: {out[-300:]}")
+        until(lambda: keys(user) == 0, "the first sandbox's keys were left behind", 30)
+        taker = subprocess.Popen(
+            [sys.executable, "-I", "-c", TAKES, str(user)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        if (why := taker.stdout.readline().strip()) != str(errno.EDQUOT):
+            pytest.skip(f"the keys of a user could not be used up: error {why}")
+        full = keys(user)
+        with ThreadPoolExecutor(8) as pool:
+            ran = list(pool.map(one, [f"g{n}" for n in range(8)]))
+        assert [code for code, _ in ran] == [0] * 8, ran
+        joined = {int(out.split()[1]) for _, out in ran}
+        starters = ctypes.CDLL(None).syscall(*map(ctypes.c_long, (250, 0, -3, 0)))
+        assert len(joined) == 8 and starters not in joined and keys(user) == full
+    finally:
+        stage.remove()
+        if taker:
+            taker.stdin.close()
+            taker.wait(30)
+    until(lambda: keys(user) == 0, "the keys taken for the test were left behind", 30)
+    no_more_keys(held)
+
+
 def test_an_agent_whose_sandbox_did_not_start_says_why(tmp_path):
     stage = sandbox.Stage()
     try:
         launcher = stage.tools / "netns.py"
         text = launcher.read_text()
-        assert text.count("leave_keyrings(landlock.libc)\n") == 1
+        assert text.count("own_keyring(landlock.libc, keyring)\n") == 1
         fails = "raise OSError(errno.EDQUOT, 'no new session keyring could be joined')\n"
-        launcher.write_text(text.replace("leave_keyrings(landlock.libc)\n", fails))
+        launcher.write_text(text.replace("own_keyring(landlock.libc, keyring)\n", fails))
         socket_path = stage.root / "no.sock"
         ran = agents.run_agents(
             stage, {"g2": "a task"}, socket_path, tmp_path, "answers.json", 60, client=("true",)
