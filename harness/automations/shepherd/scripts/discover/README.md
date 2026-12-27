@@ -153,6 +153,13 @@ checkout the server is built from, the directory of the kept samples, a provider
 programs: the dependency preflight, the sampling and admission. The list of `DISCOVER_SAMPLES` has to be writable by the
 job.
 
+**What they see of the job's environment.** The provider of machines is called inside the job's own process and sees all
+of it, so an SSH agent or a proxy with a password works for asking for a machine, looking at it and stopping it. A program
+the job starts on the runner itself (preflight, admission, the checks and the ranking) gets none of the variables that
+name a key, a token or a password or that sign in (`SSH_AUTH_SOCK`, `GIT_SSH_COMMAND`, `*_AUTH` and the like), and no
+user name or password in the address of a proxy or a package index: give such a program its credentials in files. What
+`capture` and `weights` see on the machine is for the provider to decide.
+
 The run plans from the recipe in the tree and uses a kept sample where there is one. Otherwise it runs the preflight,
 asks for one machine, samples on it, stops it and looks that it is gone, runs admission, keeps the sample read-only and
 analyses it. A step that does not pass ends the run: nothing is kept of a sample that admission turned down, and no part

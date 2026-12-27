@@ -250,14 +250,43 @@ def other_aiter(stage):
 
 
 def quiet_environment():
-    """The job's environment without what names a key, for the programs this runs outside the sandbox."""
-    secret = ("KEY", "TOKEN", "SECRET", "PASSW", "ANTHROPIC_", "MODEL_")
+    """The job's environment for the programs this runs outside the sandbox: nothing that names a key or signs in, and
+    no user name or password in the address of a proxy or a package index."""
     # git takes settings from variables too. Their names belong together (dropping some by name leaves git unable to
     # run), and a header with a token is set this way: they go as a whole, and safe_directories() is told anew.
     settings = re.compile(r"GIT_CONFIG_(COUNT|PARAMETERS|(KEY|VALUE)_\d+)")
-    kept = {k: v for k, v in os.environ.items() if not (settings.fullmatch(k) or any(s in k for s in secret))}
+    kept = {
+        k: without_userinfo(k, v)
+        for k, v in os.environ.items()
+        if not (settings.fullmatch(k) or is_secret(k))
+    }
     kept |= safe_directories()
     return kept | {"PYTHONDONTWRITEBYTECODE": "1", "HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": ""}
+
+
+# a variable whose name has one of these, in whatever case, is not passed on
+SECRET = ("KEY", "TOKEN", "SECRET", "PASSW", "ANTHROPIC_", "MODEL_", "ASKPASS")
+# words of ordinary names that only look like one of those
+ORDINARY = re.compile(r"KEYBOARD|KEYMAP|KEYTIMEOUT|KEYWORD|MONKEY|TOKENIZER|MAX_(?:[A-Z]+_)*TOKENS$")
+# these give a program a way to sign in, under names with none of the words above; so does any name ending in _AUTH
+SIGN_IN = ("SSH_AUTH_SOCK", "DOCKER_AUTH_CONFIG", "GIT_SSH_COMMAND", "MYSQL_PWD")
+# the user name and password of an address: in any value, and in a proxy's also where it has no scheme
+USERINFO = re.compile(r"(?i)\b((?:https?|ftp|socks[45]?[ah]?)://)[^/\s?#]*@")
+PROXY_USERINFO = re.compile(r"^((?:[A-Za-z][A-Za-z0-9+.-]*://)?).*@")
+
+
+def is_secret(name):
+    """Whether the variable of this name is kept from those programs."""
+    upper = name.upper()
+    return (
+        upper in SIGN_IN or upper.endswith("_AUTH") or any(word in ORDINARY.sub("", upper) for word in SECRET)
+    )
+
+
+def without_userinfo(name, value):
+    """``value`` with no user name and password in an address of it; the rest of the address as it was. A proxy's
+    variable holds one address, so there everything up to the last ``@`` goes."""
+    return (PROXY_USERINFO if name.upper().endswith("_PROXY") else USERINFO).sub(r"\1", value)
 
 
 def safe_directories():
