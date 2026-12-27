@@ -229,11 +229,14 @@ not read. This needs a process record that states rank and cards. A plan with da
 stages, is not sampled: replicas repeat the ranks, and their graph captures and those of pipeline stages take each
 other's file names. On one card nothing of this is asked. `capture_run.json` lists what each model process said under
 `model_processes`.
-What every rank lacks alike is found against the server's log, for SGLang, on any number of cards: each kind of graph
-the server says it captured (`Capture ... CUDA graph begin` and `end`) has to have a trace of its capture at every
-batch size the server names, the dense and the sparse ones where it says it captures both. A capture the profile moved
-aside for want of its stacks is not lacked, and prefill graphs, whose capture SGLang does not trace, are not asked for.
-A profile that lacks a graph stops the run at `versions`, before the baseline.
+What every rank lacks alike is found against the server's arguments and log, for SGLang, on any number of cards. A
+server whose arguments say it replays decode steps from graphs has to have traces of their capture. Each kind of graph
+its log says it captured (`Capture ... CUDA graph begin` and `end`, in either case, and `Capture single-CG draft extend`)
+has to have a trace at every batch size the log lists, and both attention graphs where the log or a trace's name says
+there are two. What cannot be read is refused: the arguments, a kind the check does not know, a kind whose batch sizes
+should be listed and are not (the extend of a draft of several layers lists none). A capture moved aside for want of its stacks is not lacked, and prefill graphs, whose
+capture SGLang does not trace, are not asked for. A profile that fails this stops the run at `versions`, before the
+baseline.
 
 With `--warm-cache <directory>`, a directory later samplings reach too, what an earlier one compiled is put into the
 cache directory before a server starts, and what this one compiles is saved there (`warm_cache.py`). An entry is used

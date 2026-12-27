@@ -104,18 +104,26 @@ GRAPH_OF_RANK = re.compile(
 GRAPH_NAME = re.compile(r"(?P<runner>\w+?)_bs_(?P<size>\d+)(?:_(?P<variant>\w+?))??_rank\d+\.")
 # The lines in which an SGLang server says that it captures graphs, and the runners whose capture traces are then due.
 # Its prefill graphs have no trace of their capture.
-GRAPHS_SAID = re.compile(r"\bCapture (?P<what>[\w ]+?) CUDA graph (?P<edge>begin|end)\.(?P<rest>.*)")
+GRAPHS_SAID = re.compile(
+    r"\bCapture (?:(?P<what>[\w -]+?) CUDA graph|single-CG (?P<whole>draft extend)) (?P<edge>begin|end)\.(?P<rest>.*)",
+    re.IGNORECASE,
+)
 GRAPH_RUNNERS = {
     "target decode": r"DecodeCudaGraphRunner",
     "target verify": r"DecodeCudaGraphRunner",
     "draft decode": r"(?!\w*Extend)\w*(Draft|MTP)\w*CudaGraphRunner",
     "draft verify": r"(?!\w*Extend)\w*(Draft|MTP)\w*CudaGraphRunner",
     "draft extend": r"\w*DraftExtend\w*CudaGraphRunner",
-    "UNO tree draft": r"Uno\w*CudaGraphRunner",
+    "uno tree draft": r"Uno\w*CudaGraphRunner",
+    "frozen-kv mtp draft": r"FrozenKVMTPCudaGraphRunner",
 }
+# The kinds whose lines list the batch sizes captured: without the list their traces cannot be held to it. A draft of
+# several layers captures its extend step by step, or as one graph, and lists no batch size then.
+SIZED_GRAPHS = {"target decode", "target verify", "draft decode", "draft verify", "draft extend"}
 UNTRACED_GRAPHS = {"target prefill", "draft prefill"}
-# with this line the target's decode graphs are two at every batch size, their traces named for which
-DUAL_GRAPHS = ("DSA dual-graph enabled: capturing dense", ("dense", "sparse"))
+# With this line the target's decode graphs are two at every batch size, their traces named for which. So are those of
+# any kind of which one trace is named for either.
+DUAL_GRAPHS = ("dsa dual-graph enabled: capturing dense", ("dense", "sparse"))
 # the field of each engine's statement of its arguments that says how many data-parallel replicas it runs
 REPLICAS = {"sglang": "dp_size", "vllm": "data_parallel_size"}
 # The line in which each engine's server says its arguments, and the only ones in which the profiled server and a
@@ -724,12 +732,30 @@ def unlike_ranks(profile, ranks, world):
     return wrong
 
 
+def replays_graphs(said):
+    """Whether an SGLang server that states the arguments ``said`` captures decode steps as graphs to replay."""
+    if "True" in (said.get("disable_cuda_graph"), said.get("disable_decode_cuda_graph")):
+        return False
+    try:
+        decode = arguments_of(arguments_of(said["cuda_graph_config"])["decode"])
+        return decode["backend"].strip("'\"") != "disabled"
+    except (KeyError, ValueError) as error:
+        raise ValueError("the server's arguments do not say whether it captures graphs") from error
+
+
 def unlike_graphs(profile):
     """What keeps the graph capture traces of the SGLang profile ``profile`` from being those of the graphs its server
-    says it captured: each kind it names has to be there, at each batch size it gives. That the ranks have the same ones
-    is ``unlike_ranks``'s; this finds what all of them lack. A capture the profile moved aside for want of its stacks
+    captured. A server whose arguments say it replays decode steps from graphs has to have traces of their capture; each
+    kind its log names has to be there, at each batch size the log lists; and both attention graphs where the log or a
+    trace's name says there are two. What cannot be read is refused. That the ranks have the same ones is
+    ``unlike_ranks``'s; this finds what all of them lack. A capture the profile moved aside for want of its stacks
     (``capture_stacks.refused``) is not lacked."""
     manifest = json.loads((profile / "manifest.json").read_text())
+    log = profile / "server/server.log"
+    try:
+        replays = replays_graphs(said_arguments(log, REPORTED["sglang"][0]))
+    except ValueError as error:
+        return [str(error)]
 
     def parsed(files):
         found = (GRAPH_NAME.match(Path(file).name) for file in files)
@@ -737,39 +763,53 @@ def unlike_graphs(profile):
 
     captured = parsed(one["file"] for one in manifest.get("graph_captures") or [])
     refused = parsed(one["file"] for one in (manifest.get("capture_stacks") or {}).get("refused") or [])
-    begun, ended, sizes, dual = set(), set(), {}, False
-    with open(profile / "server/server.log", errors="replace") as log:
-        for line in log:
-            dual = dual or DUAL_GRAPHS[0] in line
+    begun, ended, listing, sizes, dual = set(), set(), set(), {}, False
+    with open(log, errors="replace") as lines:
+        for line in lines:
+            dual = dual or DUAL_GRAPHS[0] in line.lower()
             if said := GRAPHS_SAID.search(line):
-                (begun if said["edge"] == "begin" else ended).add(said["what"])
-                if listed := re.search(r"\bbs=\[([\d, ]*)\]", said["rest"]):
-                    sizes.setdefault(said["what"], set()).update(
-                        int(size) for size in re.findall(r"\d+", listed[1])
-                    )
-    if not begun | ended:
-        return [
-            "the server says nothing of the graphs it captured, so the traces of them cannot be held to it"
-        ] * bool(captured)
+                what = (said["what"] or said["whole"]).lower()
+                (begun if said["edge"].lower() == "begin" else ended).add(what)
+                if said["whole"] is None and "step=" not in said["rest"]:
+                    listing.add(what)
+                if listed := re.search(r"\bbs=\[([\d, ]+)\]", said["rest"]):
+                    sizes.setdefault(what, set()).update(int(size) for size in re.findall(r"\d+", listed[1]))
     wrong = []
+    if replays and not captured | refused:
+        wrong.append(
+            "the server's arguments say it replays decode steps from graphs, and the profile holds no trace of the "
+            "capture of one"
+        )
+    if captured and not begun | ended:
+        wrong.append(
+            "the server says nothing of the graphs it captured, so the traces of them cannot be held to it"
+        )
     for what in sorted((begun | ended) - UNTRACED_GRAPHS):
         if what not in GRAPH_RUNNERS:
             wrong.append(f"the server says it captured the {what} graphs, which this check does not know")
             continue
         if what not in ended:
             wrong.append(f"the server began to capture the {what} graphs and does not say it ended")
+        if what in SIZED_GRAPHS & listing and not sizes.get(what):
+            wrong.append(f"the batch sizes of the {what} graphs cannot be read from what the server says")
         mine = {one for one in captured if re.fullmatch(GRAPH_RUNNERS[what], one[0])}
         if not mine:
             wrong.append(
                 f"the server says it captured the {what} graphs, and the profile holds no trace of one"
             )
             continue
-        moved = {size for runner, _, size in refused if re.fullmatch(GRAPH_RUNNERS[what], runner)}
-        variants = DUAL_GRAPHS[1] if dual and what.startswith("target ") else (None,)
-        for variant in variants:
-            held = {size for _, one, size in mine if variant is None or (one or "").split("_")[0] == variant}
-            if lacked := sorted(sizes.get(what, set()) - held - moved):
-                which = f"{variant} {what}" if variant else what
+        moved = {one for one in refused if re.fullmatch(GRAPH_RUNNERS[what], one[0])}
+        # which of the two a trace is named for, if either, comes first in what is behind its batch size
+        named = {(variant or "").split("_")[0] for _, variant, _ in mine | moved}
+        two = (dual and what.startswith("target ")) or bool(named & set(DUAL_GRAPHS[1]))
+        for kind in DUAL_GRAPHS[1] if two else (None,):
+            held = {
+                size
+                for _, variant, size in mine | moved
+                if kind is None or (variant or "").split("_")[0] == kind
+            }
+            if lacked := sorted(sizes.get(what, set()) - held):
+                which = f"{kind} {what}" if kind else what
                 wrong.append(
                     f"no trace of the {which} graphs at the batch sizes {lacked} the server says it captured"
                 )

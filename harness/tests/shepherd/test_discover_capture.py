@@ -267,7 +267,11 @@ def stated(command):
         for name, words in vars(parser.parse_args(words)).items()
         if words is not None
     }
-    said = {"tp_size": 1, "chunked_prefill_size": 8192, "cuda_graph_config": {"decode": [1, 2]}}
+    said = {
+        "tp_size": 1,
+        "chunked_prefill_size": 8192,
+        "cuda_graph_config": {"decode": {"backend": "full", "bs": [1, 2]}},
+    }
     said |= {
         name: True if not words else words[0] if len(words) == 1 else words for name, words in given.items()
     }
@@ -1977,13 +1981,20 @@ def graph_log(*captured, extra=()):
     return [*lines, *extra]
 
 
-def graph_profile(root, names, log, refused=()):
+def said_graphs(backend="full", **said):
+    """The statement of an SGLang server's arguments, as far as its graphs go."""
+    held = {"cuda_graph_config": {"decode": {"backend": backend, "bs": [1, 2]}}} | said
+    return f"[t] server_args={held!r}"
+
+
+def graph_profile(root, names, log, refused=(), arguments=None):
     listed = [{"file": f"traces/graph_capture_profile/{name}_rank0.json.gz"} for name in names]
     moved = [{"file": f"{name}_rank0.json.gz"} for name in refused]
     write(
         root / "manifest.json", json.dumps({"graph_captures": listed, "capture_stacks": {"refused": moved}})
     )
-    write(root / "server/server.log", "\n".join(log) + "\n")
+    stated = said_graphs() if arguments is None else arguments
+    write(root / "server/server.log", "\n".join([stated, *log]) + "\n")
     return capture.unlike_graphs(root)
 
 
@@ -2044,8 +2055,74 @@ def test_graph_traces_that_cannot_be_held_to_the_server_are_said(tmp_path, names
     assert any(match in one for one in wrong), wrong
 
 
-def test_a_server_that_captured_no_graph_owes_none(tmp_path):
-    assert graph_profile(tmp_path, [], ["[t] ready"]) == []
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        said_graphs("disabled"),
+        said_graphs(disable_decode_cuda_graph=True),
+        said_graphs(disable_cuda_graph=True),
+    ],
+)
+def test_a_server_that_replays_no_graph_owes_none(tmp_path, arguments):
+    assert graph_profile(tmp_path, [], ["[t] ready"], arguments=arguments) == []
+
+
+def test_a_server_that_replays_graphs_owes_traces_whatever_its_log_says(tmp_path):
+    (wrong,) = graph_profile(tmp_path, [], ["[t] ready"])
+    assert "holds no trace of the capture of one" in wrong
+
+
+@pytest.mark.parametrize(
+    "arguments, match",
+    [
+        ("[t] ready", "does not say the server's arguments"),
+        ("[t] server_args={'tp_size': 1}", "do not say whether it captures graphs"),
+        (said_graphs().replace("'backend'", "'engine'"), "do not say whether it captures graphs"),
+    ],
+)
+def test_arguments_that_do_not_say_whether_graphs_are_captured_are_refused(tmp_path, arguments, match):
+    (wrong,) = graph_profile(tmp_path, WHOLE, graph_log(*SPECULATIVE), arguments=arguments)
+    assert match in wrong
+
+
+@pytest.mark.parametrize(
+    "what, said",
+    [
+        ("frozen-kv mtp draft", "Capture Frozen-KV MTP draft cuda graph"),
+        ("draft extend", "Capture single-CG draft extend"),
+    ],
+)
+def test_a_kind_said_in_other_words_of_the_engine_is_held_too(tmp_path, what, said):
+    target = ["DecodeCudaGraphRunner_bs_1", "DecodeCudaGraphRunner_bs_2"]
+    log = graph_log("target verify", extra=[f"[t] {said} begin.", f"[t] {said} end."])
+    wrong = graph_profile(tmp_path, target, log)
+    assert any(f"captured the {what} graphs" in one and "no trace of one" in one for one in wrong), wrong
+
+
+@pytest.mark.parametrize(
+    "said",
+    [("Capture draft extend CUDA graph", " step=1,"), ("Capture single-CG draft extend", "")],
+)
+def test_a_draft_extend_that_lists_no_batch_size_is_held_to_its_traces(tmp_path, said):
+    kind, step = said
+    log = [f"[t] {kind} begin.{step} avail mem=1.00 GB", f"[t] {kind} end.{step} elapsed=1.00 s"]
+    extend = ["MultiLayerEagleDraftExtendCudaGraphRunner_bs_1"]
+    assert graph_profile(tmp_path, extend, log) == []
+    (wrong,) = graph_profile(tmp_path, ["DecodeCudaGraphRunner_bs_1"], log)
+    assert "the draft extend graphs" in wrong and "no trace of one" in wrong
+
+
+def test_the_traces_names_say_there_are_two_graphs_where_the_log_does_not(tmp_path):
+    dense = [f"DecodeCudaGraphRunner_bs_{size}_dense" for size in (1, 2)]
+    (wrong,) = graph_profile(tmp_path, dense, graph_log("target verify"))
+    assert "sparse target verify" in wrong and "[1, 2]" in wrong
+
+
+@pytest.mark.parametrize("listed", ["bs=(1, 2)", "batch_sizes=[1, 2]", "bs=[1, 2, ...]", "bs=[]"])
+def test_batch_sizes_that_cannot_be_read_are_refused(tmp_path, listed):
+    log = [line.replace("bs=[1, 2]", listed) for line in graph_log("target verify")]
+    wrong = graph_profile(tmp_path, ["DecodeCudaGraphRunner_bs_1"], log)
+    assert any("batch sizes of the target verify graphs cannot be read" in one for one in wrong), wrong
 
 
 @needs_187
