@@ -400,6 +400,7 @@ class Sampling:
         out = Path(argv[argv.index("--out") + 1])
         if command == "profile":
             self._records(out, Path(argv[argv.index("--work") + 1]))
+            self._says_its_graphs(out)
         for found in out.glob(
             "repetitions/*/*/c*/result.json"
         ):  # as the real client, which also says what it asked
@@ -409,6 +410,16 @@ class Sampling:
         if command in self.tamper:
             self.tamper[command](out)
         return code
+
+    def _says_its_graphs(self, out):
+        """What an SGLang server writes of the graphs it captured: those the stand-in wrote traces of."""
+        names = [file.name for file in out.glob("traces/graph_capture_profile/*.json*")]
+        if sizes := sorted({int(found[1]) for name in names if (found := re.search(r"_bs_(\d+)_", name))}):
+            with open(out / "server/server.log", "a") as lines:
+                lines.write(
+                    "[t] Capture target decode CUDA graph begin. backend=full, num_tokens_per_req=1\n"
+                )
+                lines.write(f"[t] Capture target decode CUDA graph end. bs={sizes}, elapsed=1.00 s\n")
 
     def _says_its_arguments(self, command, out):
         """The line an SGLang server writes at its start, in the log of each server of the command."""
@@ -1950,6 +1961,103 @@ def on_cards(sampling, changes, more=None):
 def stopped_over_ranks(sampling, match):
     assert sampling.run() == capture.EXIT["versions"], sampling.said()["failed"]
     assert match in sampling.said()["failed"]["why"], sampling.said()["failed"]["why"]
+
+
+def graph_log(*captured, extra=()):
+    """The lines of an SGLang server that captured the graphs ``captured`` names, each with the batch sizes 1 and 2."""
+    lines = [
+        "[t] Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8], avail mem=1.00 GB",
+        "[t] Capture target prefill CUDA graph end. elapsed=1.00 s, avail mem=1.00 GB.",
+    ]
+    for what in captured:
+        # the target's sizes are said at the end, a draft's at the beginning
+        begin, end = ("", "bs=[1, 2], ") if what.startswith("target ") else (", bs=[1, 2]", "")
+        lines.append(f"[t] Capture {what} CUDA graph begin. backend=full{begin}, avail mem=1.00 GB")
+        lines.append(f"[t] Capture {what} CUDA graph end. {end}elapsed=1.00 s, avail mem=1.00 GB.")
+    return [*lines, *extra]
+
+
+def graph_profile(root, names, log, refused=()):
+    listed = [{"file": f"traces/graph_capture_profile/{name}_rank0.json.gz"} for name in names]
+    moved = [{"file": f"{name}_rank0.json.gz"} for name in refused]
+    write(
+        root / "manifest.json", json.dumps({"graph_captures": listed, "capture_stacks": {"refused": moved}})
+    )
+    write(root / "server/server.log", "\n".join(log) + "\n")
+    return capture.unlike_graphs(root)
+
+
+SPECULATIVE = ("target verify", "draft decode", "draft extend")
+RUNNERS = ("DecodeCudaGraphRunner", "EAGLEDraftCudaGraphRunner", "EAGLEDraftExtendCudaGraphRunner")
+WHOLE = [f"{runner}_bs_{size}" for runner in RUNNERS for size in (1, 2)]
+
+
+def test_the_graphs_a_server_says_it_captured_are_all_there(tmp_path):
+    assert graph_profile(tmp_path, WHOLE, graph_log(*SPECULATIVE)) == []
+    plain = ["DecodeCudaGraphRunner_bs_1", "DecodeCudaGraphRunner_bs_2"]
+    assert graph_profile(tmp_path, plain, graph_log("target decode")) == []
+
+
+@pytest.mark.parametrize("what, runner", list(zip(SPECULATIVE, RUNNERS)))
+def test_a_whole_kind_of_graph_that_is_not_there_is_found(tmp_path, what, runner):
+    names = [name for name in WHOLE if not name.startswith(runner + "_")]
+    (wrong,) = graph_profile(tmp_path, names, graph_log(*SPECULATIVE))
+    assert f"the {what} graphs" in wrong and "no trace of one" in wrong
+
+
+def test_a_batch_size_that_is_not_there_is_found_unless_the_profile_moved_it_aside(tmp_path):
+    lacked = "EAGLEDraftCudaGraphRunner_bs_2"
+    names = [name for name in WHOLE if name != lacked]
+    (wrong,) = graph_profile(tmp_path, names, graph_log(*SPECULATIVE))
+    assert "draft decode" in wrong and "[2]" in wrong
+    assert graph_profile(tmp_path, names, graph_log(*SPECULATIVE), refused=[lacked]) == []
+
+
+def test_a_kind_all_of_which_was_moved_aside_is_lacked(tmp_path):
+    moved = [name for name in WHOLE if name.startswith("EAGLEDraftExtend")]
+    names = [name for name in WHOLE if name not in moved]
+    (wrong,) = graph_profile(tmp_path, names, graph_log(*SPECULATIVE), refused=moved)
+    assert "draft extend" in wrong
+
+
+def test_each_of_the_two_decode_graphs_has_to_be_there(tmp_path):
+    dual = graph_log(
+        "target verify", extra=["[t] [dense-decode] DSA dual-graph enabled: capturing dense + sparse"]
+    )
+    both = [f"DecodeCudaGraphRunner_bs_{size}_{kind}" for size in (1, 2) for kind in ("dense", "sparse")]
+    assert graph_profile(tmp_path, both, dual) == []
+    (wrong,) = graph_profile(tmp_path, [name for name in both if "sparse" not in name], dual)
+    assert "sparse target verify" in wrong and "[1, 2]" in wrong
+
+
+@pytest.mark.parametrize(
+    "names, log, match",
+    [
+        ([*WHOLE, "DecodeCudaGraphRunner_bs_3"], graph_log(*SPECULATIVE), "the server does not name"),
+        (WHOLE, ["[t] ready"], "says nothing of the graphs"),
+        (WHOLE, graph_log(*SPECULATIVE, "tree draft"), "does not know"),
+        (WHOLE, graph_log(*SPECULATIVE)[:-1], "does not say it ended"),
+    ],
+)
+def test_graph_traces_that_cannot_be_held_to_the_server_are_said(tmp_path, names, log, match):
+    wrong = graph_profile(tmp_path, names, log)
+    assert any(match in one for one in wrong), wrong
+
+
+def test_a_server_that_captured_no_graph_owes_none(tmp_path):
+    assert graph_profile(tmp_path, [], ["[t] ready"]) == []
+
+
+@needs_187
+def test_a_profile_without_a_graph_its_server_captured_stops_before_the_baseline(sampling):
+    def lose(out):
+        manifest = json.loads((out / "manifest.json").read_text())
+        (out / "manifest.json").write_text(json.dumps(manifest | {"graph_captures": []}))
+
+    sampling.tamper["profile"] = lose
+    assert sampling.run() == capture.EXIT["versions"], sampling.said()["failed"]
+    assert "the target decode graphs" in sampling.said()["failed"]["why"]
+    assert "measure" not in [command for command, *_ in sampling.ran]
 
 
 def without_process(out, rank):

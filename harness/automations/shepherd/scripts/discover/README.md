@@ -229,6 +229,11 @@ not read. This needs a process record that states rank and cards. A plan with da
 stages, is not sampled: replicas repeat the ranks, and their graph captures and those of pipeline stages take each
 other's file names. On one card nothing of this is asked. `capture_run.json` lists what each model process said under
 `model_processes`.
+What every rank lacks alike is found against the server's log, for SGLang, on any number of cards: each kind of graph
+the server says it captured (`Capture ... CUDA graph begin` and `end`) has to have a trace of its capture at every
+batch size the server names, the dense and the sparse ones where it says it captures both. A capture the profile moved
+aside for want of its stacks is not lacked, and prefill graphs, whose capture SGLang does not trace, are not asked for.
+A profile that lacks a graph stops the run at `versions`, before the baseline.
 
 With `--warm-cache <directory>`, a directory later samplings reach too, what an earlier one compiled is put into the
 cache directory before a server starts, and what this one compiles is saved there (`warm_cache.py`). An entry is used

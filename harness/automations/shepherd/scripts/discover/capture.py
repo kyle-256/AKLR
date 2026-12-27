@@ -100,6 +100,22 @@ TRACE_PID = re.compile(
 GRAPH_OF_RANK = re.compile(
     r"_rank\d+(?=\.)"
 )  # taken off a graph capture's name to tell the graphs apart, no more
+# <runner>_bs_<batch size>[_<variant>..]_rank<n>.json[.gz], the trace of the capture of one SGLang graph
+GRAPH_NAME = re.compile(r"(?P<runner>\w+?)_bs_(?P<size>\d+)(?:_(?P<variant>\w+?))??_rank\d+\.")
+# The lines in which an SGLang server says that it captures graphs, and the runners whose capture traces are then due.
+# Its prefill graphs have no trace of their capture.
+GRAPHS_SAID = re.compile(r"\bCapture (?P<what>[\w ]+?) CUDA graph (?P<edge>begin|end)\.(?P<rest>.*)")
+GRAPH_RUNNERS = {
+    "target decode": r"DecodeCudaGraphRunner",
+    "target verify": r"DecodeCudaGraphRunner",
+    "draft decode": r"(?!\w*Extend)\w*(Draft|MTP)\w*CudaGraphRunner",
+    "draft verify": r"(?!\w*Extend)\w*(Draft|MTP)\w*CudaGraphRunner",
+    "draft extend": r"\w*DraftExtend\w*CudaGraphRunner",
+    "UNO tree draft": r"Uno\w*CudaGraphRunner",
+}
+UNTRACED_GRAPHS = {"target prefill", "draft prefill"}
+# with this line the target's decode graphs are two at every batch size, their traces named for which
+DUAL_GRAPHS = ("DSA dual-graph enabled: capturing dense", ("dense", "sparse"))
 # the field of each engine's statement of its arguments that says how many data-parallel replicas it runs
 REPLICAS = {"sglang": "dp_size", "vllm": "data_parallel_size"}
 # The line in which each engine's server says its arguments, and the only ones in which the profiled server and a
@@ -705,6 +721,62 @@ def unlike_ranks(profile, ranks, world):
         pid, rank = route.get("pid"), route.get("rank")
         if type(rank) is int and rank != ranks[pid]:
             wrong.append(f"the route record of pid {pid} says rank {rank}, its process record {ranks[pid]}")
+    return wrong
+
+
+def unlike_graphs(profile):
+    """What keeps the graph capture traces of the SGLang profile ``profile`` from being those of the graphs its server
+    says it captured: each kind it names has to be there, at each batch size it gives. That the ranks have the same ones
+    is ``unlike_ranks``'s; this finds what all of them lack. A capture the profile moved aside for want of its stacks
+    (``capture_stacks.refused``) is not lacked."""
+    manifest = json.loads((profile / "manifest.json").read_text())
+
+    def parsed(files):
+        found = (GRAPH_NAME.match(Path(file).name) for file in files)
+        return {(name["runner"], name["variant"], int(name["size"])) for name in found if name}
+
+    captured = parsed(one["file"] for one in manifest.get("graph_captures") or [])
+    refused = parsed(one["file"] for one in (manifest.get("capture_stacks") or {}).get("refused") or [])
+    begun, ended, sizes, dual = set(), set(), {}, False
+    with open(profile / "server/server.log", errors="replace") as log:
+        for line in log:
+            dual = dual or DUAL_GRAPHS[0] in line
+            if said := GRAPHS_SAID.search(line):
+                (begun if said["edge"] == "begin" else ended).add(said["what"])
+                if listed := re.search(r"\bbs=\[([\d, ]*)\]", said["rest"]):
+                    sizes.setdefault(said["what"], set()).update(
+                        int(size) for size in re.findall(r"\d+", listed[1])
+                    )
+    if not begun | ended:
+        return [
+            "the server says nothing of the graphs it captured, so the traces of them cannot be held to it"
+        ] * bool(captured)
+    wrong = []
+    for what in sorted((begun | ended) - UNTRACED_GRAPHS):
+        if what not in GRAPH_RUNNERS:
+            wrong.append(f"the server says it captured the {what} graphs, which this check does not know")
+            continue
+        if what not in ended:
+            wrong.append(f"the server began to capture the {what} graphs and does not say it ended")
+        mine = {one for one in captured if re.fullmatch(GRAPH_RUNNERS[what], one[0])}
+        if not mine:
+            wrong.append(
+                f"the server says it captured the {what} graphs, and the profile holds no trace of one"
+            )
+            continue
+        moved = {size for runner, _, size in refused if re.fullmatch(GRAPH_RUNNERS[what], runner)}
+        variants = DUAL_GRAPHS[1] if dual and what.startswith("target ") else (None,)
+        for variant in variants:
+            held = {size for _, one, size in mine if variant is None or (one or "").split("_")[0] == variant}
+            if lacked := sorted(sizes.get(what, set()) - held - moved):
+                which = f"{variant} {what}" if variant else what
+                wrong.append(
+                    f"no trace of the {which} graphs at the batch sizes {lacked} the server says it captured"
+                )
+        if beyond := sorted({size for _, _, size in mine} - sizes[what] if what in sizes else ()):
+            wrong.append(
+                f"traces of {what} graphs at the batch sizes {beyond}, which the server does not name"
+            )
     return wrong
 
 
@@ -1506,6 +1578,11 @@ def sample(run, plan, args, work):
             wrong += unlike or unlike_ranks(work / "profile", ranks, plan["gpus"] // replicas)
         except (OSError, ValueError, KeyError, TypeError) as error:
             wrong.append(f"the traces and route records cannot be held to the ranks: {error}")
+    if framework == "sglang":  # before the baseline: a profile that lacks a graph is not worth its time
+        try:
+            wrong += unlike_graphs(work / "profile")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            wrong.append(f"the graph captures cannot be held to the server's log: {error}")
     # an AITER without the plugin interface is sampled only where the request says that the image's is meant
     aiter |= served | {"stack_commit": stack_commit, "stated": request.get("aiter_stack") == "image"}
     if not wrong and not served["interface"] and not (aiter["source"] == "image" and aiter["stated"]):
