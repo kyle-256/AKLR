@@ -209,6 +209,11 @@ after its sums have been taken again (a sample changed since it was sealed stops
 at), and only while its sealed admission record still holds every check listed now: one that does not is passed over,
 and the reply names what it lacks. A sample asked for by its id is held to the same.
 
+**A model e2e.yaml does not have** is sampled where the runner registers it: `"registered": "<file>"` in the
+configuration names the runner's own file of such models (`benchmarks/workload/README.md`). The plan holds the digest of
+what it took from the file, the sampling stops where the file gives something else by then, the sample holds that record
+and the recipe (`capture/registered/`), and a kept sample is used again only for a plan of the same digest.
+
 **A rehearsal** is marked in the runner's configuration, `"rehearsal": true`. The stand-ins (`fake`, `standins/`) are
 taken on such a runner and nowhere else, a document that says `stand_in` passes nowhere else, and neither kind of runner
 is answered with a sample the other kept. Every reply about a rehearsal or about a sample that stand-ins made says so.

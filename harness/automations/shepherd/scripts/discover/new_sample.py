@@ -14,6 +14,8 @@ sample it returns. The runner's owner describes the runner in a file, never a re
 
 Optional: ``"stack_aiter": "<a checkout of the AITER that the tree's stack.json names>"``. A sample taken on the image's
 own AITER is listed with it, for the checker to tell what only that AITER keeps closed.
+``"registered": "<file>"``, too: the runner's own models beyond e2e.yaml's (benchmarks/workload/README.md). The plan
+holds the digest of what it takes from the file, and the sampling stops where the file gives something else by then.
 
 ``"rehearsal": true`` marks a runner that only tries the flow. The stand-ins (``fake``, discover/standins) are taken on
 such a runner and nowhere else, whatever it keeps is listed as made by stand-ins and every reply about it says that it
@@ -79,9 +81,11 @@ OF_THE_RUNNER = ("inventory", "sources", "jit", "hub", "accepted_licenses")
 RESOLVE = """
 import json, sys
 from e2e_perf import model_config
+from utils.files import sha256_json
 from workload import definition
-said = definition.resolve(sys.argv[1], [int(sys.argv[2])])
+said = definition.resolve(sys.argv[1], [int(sys.argv[2])], *sys.argv[3:])  # a third: the runner's registration
 said["recipe_file"] = str(model_config.recipe_path(said))
+said["registered_sha256"] = sha256_json(said["registered"]) if "registered" in said else None
 said["switches"] = definition.switches(said["framework"]["id"], "enabled")
 print(json.dumps(said, default=str))
 """
@@ -131,6 +135,12 @@ def settings_of(path):
         wrong += [] if isinstance(said["provider"], str) else ["provider"]
         wrong += [] if words(said["programs"].get("weights", ["none"])) else ["programs.weights"]
         wrong += [] if type(said["rehearsal"]) is bool else ["rehearsal"]
+        if "registered" in said:  # the runner's file of models e2e.yaml does not have
+            given = said["registered"]
+            if isinstance(given, str) and Path(given).is_file():
+                said["registered"] = str(Path(given).resolve())
+            else:
+                wrong.append("registered")
         if "stack_aiter" in said:
             given = said["stack_aiter"]
             if isinstance(given, str) and Path(given).is_dir():
@@ -199,6 +209,7 @@ def plan_of(request, settings):
             "plan", "The runner's AKLR checkout has uncommitted changes: its commit would not name it."
         )
     command = [sys.executable, "-B", "-c", RESOLVE, request["workload"], str(request["concurrency"])]
+    command += [settings["registered"]] if settings.get("registered") else []
     env = run.quiet_environment() | {"PYTHONPATH": str(Path(tree, "benchmarks"))}
     done = subprocess.run(command, capture_output=True, text=True, timeout=300, env=env, cwd=tree)
     if done.returncode:
@@ -216,8 +227,15 @@ def plan_of(request, settings):
         "commit": commit.stdout.strip(),
         "image": said["image"]["run"],
         "framework": {"name": said["framework"]["id"], "version": version_of(said["image"]["run"])},
-        "recipe_file": str(Path(said["recipe_file"]).relative_to(tree)),
+        # a registered model's recipe may be the runner's, outside the tree
+        "recipe_file": str(
+            Path(said["recipe_file"]).relative_to(tree)
+            if Path(said["recipe_file"]).is_relative_to(tree)
+            else said["recipe_file"]
+        ),
         "recipe_sha256": said["recipe_sha256"],
+        "registered": settings["registered"] if said["registered_sha256"] else None,
+        "registered_sha256": said["registered_sha256"],
         "aiter_stack": source,
         "switches": said["switches"],
         "gpus": said["recipe"]["gpus"],

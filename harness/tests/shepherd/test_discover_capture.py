@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("yaml")  # the recipes are read for the workload
+yaml = pytest.importorskip("yaml")  # the recipes are read for the workload
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 SCRIPTS = REPOSITORY / "harness/automations/shepherd/scripts"
@@ -617,6 +617,75 @@ def test_the_stacks_aiter_is_recorded_as_the_stacks(sampling):
     assert (aiter["source"], aiter["commit"], aiter["replaced_by_install"]) == ("stack", STACK_COMMIT, True)
     assert aiter["stack_commit"] == STACK_COMMIT
     assert json.loads((sampling.out / "capture/sources.json").read_text())["aiter_stack"] == "stack"
+
+
+# a model e2e.yaml does not have: the daily four-card one under another name, served by a copy of its recipe
+REGISTERED = "dsv41flash-again/mi355x/sglang/8k1k"
+
+
+def registration(sampling, revision="abc123"):  # the snapshot the stand-in's hub holds
+    """Write a runner's file of that model and give its path."""
+    from_the_tree = REPOSITORY / "benchmarks/e2e_perf"
+    model = yaml.safe_load((from_the_tree / "e2e.yaml").read_text())["models"]["dsv41flash-fp4-tp4"]
+    model["weights"] = model["weights"] | {"revision": revision}
+    model["recipes"] = {"mi355x/sglang": {"file": "serving.json", "aiter": "image"}}
+    recipe = from_the_tree / "recipes/DeepSeek/mi355x/sglang/serving.dsv41flash-fp4-tp4.json"
+    write(sampling.root / "runner/serving.json", recipe.read_text())
+    given = {"models": {REGISTERED.partition("/")[0]: model}}
+    return write(sampling.root / "runner/registered.yaml", yaml.safe_dump(given))
+
+
+def planned_with(sampling, file):
+    """Make the plan of the run one of the registered model, as new_sample does with the runner's file."""
+    asked = {"workload": REGISTERED, "concurrency": CONCURRENCY, "registered": str(file)}
+    said = capture.resolve(sampling.tree, asked, dict(os.environ))
+    sampling.plan |= asked | {
+        "recipe_file": said["recipe_file"],
+        "recipe_sha256": said["recipe_sha256"],
+        "registered_sha256": said["registered_sha256"],
+        "weights": said["weights"],
+    }
+
+
+@needs_187
+def test_a_registered_models_sample_holds_what_was_registered(sampling, tmp_path):
+    file = registration(sampling)
+    planned_with(sampling, file)
+    assert sampling.run() == 0
+    assert all(argv[argv.index("--registered") + 1] == str(file) for _, argv, _ in sampling.ran)
+    made = sampling.out / "capture"
+    manifest = json.loads((made / "manifest.json").read_text())
+    assert manifest["workload"] == REGISTERED
+    assert manifest["registered"] == {"sha256": sampling.plan["registered_sha256"]}
+    from utils.files import sha256_json
+
+    record = json.loads((made / "registered/record.json").read_text())
+    assert sha256_json(record) == sampling.plan["registered_sha256"]
+    assert record["weights"]["revision"] == "abc123"
+    assert json.loads((made / "registered/recipe.json").read_text()) == record["recipe"]
+
+    # the registry lists it under the digest, and gives it to a plan of the same registration alone
+    out = sampling.out
+    (out / "baseline/step_time.json").write_text(json.dumps({"usable": True, "share_denominator_ms": 10.0}))
+    assert admitted.main([str(out / "plan.json"), str(out), str(out / "admission.json")]) == 0
+    listed = tmp_path / "samples.json"
+    entry = registry.add(listed, tmp_path / "keep", out, sampling.plan, sampling.tree)
+    assert entry["registered_sha256"] == sampling.plan["registered_sha256"]
+    assert registry.find(listed, sampling.plan) == (entry, [])
+    for other in ("0" * 64, None):
+        assert registry.find(listed, sampling.plan | {"registered_sha256": other}) == (None, [])
+    with pytest.raises(registry.Refused, match="not of the registration"):
+        registry.add(
+            listed, tmp_path / "keep", out, sampling.plan | {"registered_sha256": "0" * 64}, sampling.tree
+        )
+
+
+@needs_187
+def test_a_registration_that_changed_after_the_plan_stops_before_anything_runs(sampling):
+    planned_with(sampling, registration(sampling))
+    registration(sampling, revision="d" * 40)  # the same file, the same recipe, other weights
+    stops(sampling, "setup", "differs from the plan in: registration")
+    assert not sampling.ran and not (sampling.out / "logs/preflight.log").exists()
 
 
 def stops(sampling, step, message, code=None, **run):

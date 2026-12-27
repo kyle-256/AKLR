@@ -405,6 +405,7 @@ def with_path(env, path):
 def resolve(tree, plan, env):
     """What the tree's recipe says of the planned workload, as the plan was made (new_sample.RESOLVE)."""
     argv = [sys.executable, "-B", "-c", RESOLVE, plan["workload"], str(plan["concurrency"])]
+    argv += [plan["registered"]] if plan.get("registered") else []
     return json.loads(said_by(argv, with_path(env, Path(tree, "benchmarks")), tree).splitlines()[-1])
 
 
@@ -1264,8 +1265,11 @@ def copy_files(source, target, only=None):
                 raise ValueError(f"{path.relative_to(source)} is neither a file nor a directory")
 
 
-def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None, unchecked=()):
-    """Write <out>/baseline and then <out>/capture, each whole or not at all."""
+def assemble(
+    work, out, framework, aiter, launch, commit, tracelens, warm=None, unchecked=(), registered=None
+):
+    """Write <out>/baseline and then <out>/capture, each whole or not at all. ``registered``: (what the plan took of
+    a runner's registration, its digest); the sample holds it, as whoever reads the sample does not have that file."""
     capture, baseline = out / "capture.partial", out / "baseline.partial"
     for partial in (capture, baseline):
         shutil.rmtree(partial, ignore_errors=True)
@@ -1275,6 +1279,12 @@ def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None, 
     added = {"aiter": aiter, "launch": launch, "tracelens_commit": tracelens}
     added |= {"warm_cache": warm} if warm else {}
     added |= {"graphs_unchecked": list(unchecked)} if unchecked else {}
+    if registered:
+        record, sha256 = registered
+        (capture / "registered").mkdir()
+        write_json(capture / "registered/record.json", record)
+        write_json(capture / "registered/recipe.json", record["recipe"])
+        added["registered"] = {"sha256": sha256}
     if draft := launch.get("reported_arguments", {}).get("draft_config"):
         data = Path(draft["file"]).read_bytes()
         if hashlib.sha256(data).hexdigest() != draft["sha256"]:
@@ -1458,9 +1468,11 @@ def sample(run, plan, args, work):
         "framework": (said["framework"]["id"], framework),
         "AITER source": (said["recipe"].get("aiter", "image"), plan["aiter_stack"]),
         "GPUs": (said["recipe"]["gpus"], plan["gpus"]),
+        "registration": (said["registered_sha256"], plan.get("registered_sha256")),
     }
     if differing := [name for name, (mine, planned) in of_recipe.items() if mine != planned]:
         raise Stopped("setup", f"the tree's recipe differs from the plan in: {', '.join(differing)}")
+    taken = (said["registered"], said["registered_sha256"]) if said["registered_sha256"] else None
     request = json.loads(args.request.read_text())
     asked = (request.get("purpose"), request.get("image"), Path(str(request.get("aklr"))).resolve())
     if asked != ("capture", plan["image"], tree):
@@ -1584,6 +1596,7 @@ def sample(run, plan, args, work):
         argv = [sys.executable, "-B", "-m", "workload", command, "--workload", plan["workload"]]
         argv += ["--concurrency", plan["concurrency"], "--version", version, "--out", out, "--work", shared]
         argv += ["--grant", args.grant.resolve()] if args.grant else []
+        argv += ["--registered", plan["registered"]] if plan.get("registered") else []
         try:
             run.call([*argv, *more], with_path(env, tree / "benchmarks"), tree / "benchmarks")
         except Stopped as stopped:
@@ -1667,7 +1680,7 @@ def sample(run, plan, args, work):
     run.step("assemble")
     warm = run.warm and run.warm.count()
     tracelens = run.said["tracelens_commit"]
-    assemble(work, run.out, framework, aiter, launch, plan["commit"], tracelens, warm, unchecked)
+    assemble(work, run.out, framework, aiter, launch, plan["commit"], tracelens, warm, unchecked, taken)
     run.done(ok=True)
 
 

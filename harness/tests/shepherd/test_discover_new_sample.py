@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("yaml")  # the recipes of a tree are read for the plan
+yaml = pytest.importorskip("yaml")  # the recipes of a tree are read for the plan
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 SCRIPTS = REPOSITORY / "harness/automations/shepherd/scripts"
@@ -42,6 +42,11 @@ NEEDED = (
 )
 MISSING = [name for name in NEEDED if not (SCRIPTS / "discover" / name).is_file()]
 needs_parts = pytest.mark.skipif(bool(MISSING), reason=f"not in this repository: {', '.join(MISSING)}")
+# a runner registering a model is #187's: the workload takes the runner's file
+needs_registration = pytest.mark.skipif(
+    '"--registered"' not in (REPOSITORY / "benchmarks/workload/__main__.py").read_text(),
+    reason="needs #187: benchmarks/workload's --registered, a runner registering a model",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -234,6 +239,32 @@ def test_a_runner_has_to_name_its_programs_and_a_tree_its_commit_names(tmp_path)
     (tmp_path / "two").mkdir()
     with pytest.raises(new_sample.Stop, match="uncommitted changes"):
         new_sample.take(target(), config, tmp_path / "two", listed)
+
+
+@needs_registration
+def test_a_plan_of_a_registered_model_holds_the_runners_file_and_what_was_taken_from_it(tmp_path):
+    # a runner's file of a model e2e.yaml does not have: a daily one under another name, with a copy of its recipe
+    e2e = REPOSITORY / "benchmarks/e2e_perf"
+    model = yaml.safe_load((e2e / "e2e.yaml").read_text())["models"]["dsv41flash-fp4-tp4"]
+    model["weights"]["revision"] = "0" * 40
+    model["recipes"] = {"mi355x/sglang": {"file": "serving.json", "aiter": "image"}}
+    recipe = e2e / "recipes/DeepSeek/mi355x/sglang/serving.dsv41flash-fp4-tp4.json"
+    (tmp_path / "serving.json").write_bytes(recipe.read_bytes())
+    given = tmp_path / "registered.yaml"
+    given.write_text(yaml.safe_dump({"models": {"dsv41flash-again": model}}))
+
+    config, _ = runner(tmp_path)
+    config.write_text(json.dumps(json.loads(config.read_text()) | {"registered": str(given)}))
+    settings = new_sample.settings_of(config)
+    request = {"workload": "dsv41flash-again/mi355x/sglang/8k1k", "concurrency": 48}
+    request |= {"aiter_stack": None, "request": "local"}
+    plan = new_sample.plan_of(request, settings)
+    assert plan["registered"] == str(given) and len(plan["registered_sha256"]) == 64
+    assert plan["recipe_file"] == str(tmp_path / "serving.json")
+    # a model of e2e.yaml is planned as without the file
+    daily = new_sample.plan_of(request | {"workload": rehearsal.WORKLOAD}, settings)
+    assert daily["registered"] is None and daily["registered_sha256"] is None
+    assert daily["recipe_file"].startswith("benchmarks/")
 
 
 # A program that runs the stand-in, then changes what it wrote and ends with a code of its own.
@@ -673,6 +704,8 @@ def test_a_rehearsal_is_not_answered_with_a_real_sample(tmp_path):
         ({"preflight_request": {"accepted_licenses": None}}, "configuration for new samples is wrong"),
         ({"stack_aiter": "/no/such/checkout"}, "configuration for new samples is wrong"),
         ({"stack_aiter": None}, "configuration for new samples is wrong"),
+        ({"registered": "/no/such/file"}, "configuration for new samples is wrong"),
+        ({"registered": None}, "configuration for new samples is wrong"),
     ],
 )
 def test_a_runner_that_names_a_stand_in_has_to_be_marked_as_a_rehearsal(tmp_path, change, public):

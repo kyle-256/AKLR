@@ -117,6 +117,8 @@ def shortfall(entry, tree=None):
     if admission.get("stand_in") and entry.get("stand_in") is not True:
         return ["a record that is not a stand-in's"]
     manifest = verdicts.read(kept / "capture/manifest.json")
+    if registered_of(manifest) != entry.get("registered_sha256"):
+        return ["its record of the registration"]
     try:
         served = served_aiter(manifest, entry.get("aiter_stack"), entry.get("stand_in") is True, tree)
     except Refused:
@@ -134,7 +136,10 @@ def find(listed, plan, tree=None):
     wanted["image_digest"] = image_digest(plan["image"])
     lacking = []
     for entry in reversed(samples_of(listed)):
-        if not all(entry.get(name) == wanted[name] for name in SAME):
+        # not one of SAME: entries kept before there were registrations do not hold it, and their names stay theirs
+        if not all(entry.get(name) == wanted[name] for name in SAME) or entry.get(
+            "registered_sha256"
+        ) != plan.get("registered_sha256"):
             continue
         sums = entry.get("sha256")
         if not isinstance(sums, str) or not Path(sums).parent.is_dir():
@@ -235,6 +240,8 @@ def checked(made, plan, tree):
     asked = (plan["workload"], plan["concurrency"])
     if (manifest.get("workload"), manifest.get("requests_in_flight")) != asked:
         raise Refused("The sample is not of the workload and concurrency that were asked for.")
+    if registered_of(manifest) != plan.get("registered_sha256"):
+        raise Refused("The sample is not of the registration the plan was made from.")
     served = served_aiter(manifest, plan["aiter_stack"], plan["stand_in"], tree)
     framework = plan["workload"].split("/")[2]
     if missing := [n for n in (framework, "aiter") if not (made / "capture/sources" / n).is_dir()]:
@@ -253,6 +260,12 @@ def at_checkouts(entry, tree, stack_aiter):
     return entry
 
 
+def registered_of(manifest):
+    """The digest of the registration a sample's manifest names, or None."""
+    said = manifest.get("registered") if isinstance(manifest, dict) else None
+    return said.get("sha256") if isinstance(said, dict) else None
+
+
 def add(listed, directory, made, plan, tree, stack_aiter=None):
     """Keep the sample below ``made`` (capture/, admission.json, step_time.json) and list it. Returns its entry."""
     made, directory = Path(made), Path(directory).resolve()
@@ -268,6 +281,8 @@ def add(listed, directory, made, plan, tree, stack_aiter=None):
     }
     name = name_of(entry)
     kept = directory / name
+    if plan.get("registered_sha256"):
+        entry["registered_sha256"] = plan["registered_sha256"]
     entry = {
         "id": name,
         **entry,
