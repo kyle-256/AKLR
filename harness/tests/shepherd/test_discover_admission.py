@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,6 +82,41 @@ def test_only_the_listed_arguments_may_differ():
     # a probe in the measured server is not the absence of one
     assert admission.served_apart("sglang", ours, theirs | {"admin_api_key": "'other'"}) == ["admin_api_key"]
     assert admission.served_apart("vllm", {"random_seed": "1"}, {"random_seed": "2"}) == ["random_seed"]
+
+
+# run in a fresh interpreter: the scripts' folder, a folder of other modules of the evidence check's names, and whether
+# those are imported first
+BESIDE = """
+import sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+if sys.argv[3] == "first":
+    import capture, check, route_record, times
+from discover import admission
+before = {name: sys.modules.get(name) for name in ("capture", "check", "route_record", "times")}
+path = list(sys.path)
+capture_, check_, route_record_ = admission.evidence()
+assert {name: sys.modules.get(name) for name in before} == before, "a plain name was taken or left"
+assert sys.path == path, "sys.path was left changed"
+assert check_.tree_digest and check_.capture is capture_, "the check has another capture than the one loaded"
+# what an import inside one of their functions finds
+assert check_.__builtins__["__import__"]("times").__name__ == "aklr_evidence_times"
+assert sys.path == path and sys.modules.get("times") is before["times"]
+"""
+
+
+@needs_parts
+@pytest.mark.parametrize("order", ["first", "after"])
+def test_the_evidence_check_keeps_to_names_of_its_own(tmp_path, order):
+    """The checker of campaign/check is also ``check``: in one process, neither may be taken for the other."""
+    for name in ("capture", "check", "route_record", "times"):
+        (tmp_path / f"{name}.py").write_text("another = True\n")
+    ran = subprocess.run(
+        [sys.executable, "-B", "-c", BESIDE, str(SCRIPTS), str(tmp_path), order],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert ran.returncode == 0, ran.stderr
 
 
 # A parser laid out as vLLM's is, as far as the defaults of its arguments go. It is read, never run.

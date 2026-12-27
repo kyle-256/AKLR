@@ -55,9 +55,8 @@ import re
 import sys
 from pathlib import Path
 
-from discover import engine_defaults, gates, registry, verdicts
+from discover import engine_defaults, evidence_modules, gates, registry, verdicts
 
-HERE = Path(__file__).resolve().parent
 # the measured runs a baseline is made of
 RUNS = ("1-A", "2-A")
 # the line each server prints its arguments on
@@ -139,18 +138,13 @@ def need(met, why):
 
 
 def evidence():
-    """The modules of the evidence check, which import each other by plain name."""
-    folder = HERE / "evidence"
+    """The modules of the evidence check (evidence_modules.py: under names of their own)."""
+    folder = evidence_modules.FOLDER
     if not (folder / "check.py").is_file():
         raise Unjudged(
             f"{folder} holds no evidence check: the tree of discover has to hold discover/evidence"
         )
-    sys.path.insert(0, str(folder))
-    import capture
-    import check
-    import route_record
-
-    return capture, check, route_record
+    return evidence_modules.load("capture", "check", "route_record")
 
 
 def read(path):
