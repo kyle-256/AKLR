@@ -31,10 +31,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from discover import endpoint, intake, new_sample, registry, reply, run
+from discover import endpoint, intake, new_sample, registry, reply, run, sandbox
 
 HERE = Path(__file__).resolve().parent
 PACK = HERE / "evidence/pack.py"
+# the step parser the evidence program loads from outside its own directory (evidence/trace_count.py)
+OP_CENSUS = HERE.parents[3] / "scripts/op_census"
 CAMPAIGN = HERE / "campaign"
 # What packing and checking a sample import, AKLR's contracts among it.
 MODULES = ("torch", "pydantic", "yaml")
@@ -101,21 +103,31 @@ def check_sample(entry):
         raise Failed("sample", f"{said}: {', '.join(extra[:3])}", said)
 
 
+def step_times(capture):
+    """The server's step times, which the evidence program reads beside the capture's directory, as a list. Only a plain
+    file there: what a link leads to is not the sample's to have read."""
+    path = Path(capture).resolve().parent / "step_time.json"
+    return [str(path)] if path.is_file() and not path.is_symlink() else []
+
+
 def pack_sample(entry, out):
     """Run the completeness gate and build the pack; a refusal leaves only its check.json."""
     framework = entry.get("sglang") or entry.get("vllm")
-    command = [sys.executable, "-B", str(PACK), entry["capture"], entry["tree"]["path"], framework["path"]]
-    command += [entry["aiter"]["path"], str(out), "--campaign", str(CAMPAIGN)]
+    checkouts = [entry["tree"]["path"], framework["path"], entry["aiter"]["path"]]
+    command = [sys.executable, "-B", str(PACK), entry["capture"], *checkouts]
+    options = ["--campaign", str(CAMPAIGN)]
     # Only the phases the entry says were kept: the gate refuses a listed trace that is not there.
     for phase in entry.get("phases") or []:
-        command += ["--phase", phase]
+        options += ["--phase", phase]
     if entry.get("aiter_stack") == "image":
-        command += ["--aiter-stack", "image"]
+        options += ["--aiter-stack", "image"]
     if "regression" in entry.get("kind", ""):  # a sample kept for that is not held to the admission line
-        command.append("--regression")
+        options.append("--regression")
+    reads = [PACK.parent, OP_CENSUS, CAMPAIGN, entry["capture"], *checkouts, *step_times(entry["capture"])]
+    reads += [place for checkout in checkouts for place in sandbox.git_places(checkout)]
     # one input, one pack: a resumed run depends on it
-    env = run.quiet_environment() | {"PYTHONHASHSEED": "0"}
-    done = subprocess.run(command, capture_output=True, text=True, timeout=3600, env=env)
+    env = {"PYTHONHASHSEED": "0"}
+    done = run.run_apart(lambda made: [*command, str(made), *options], reads, out, 3600, env)
     print(done.stdout[-4000:] + done.stderr[-4000:], flush=True)
     if done.returncode == 3:
         raise said_as_is("completeness gate", "the sample did not pass the completeness gate")

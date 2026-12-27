@@ -226,13 +226,27 @@ def index_contracts(stage):
     if not program.is_file():
         return False
     target = stage.inputs / "contracts"
-    target.mkdir()
     command = [sys.executable, "-B", str(program), "--tree", str(stage.inputs / "aklr_tree")]
-    command += ["--out", str(target)]
-    subprocess.run(command, check=True, timeout=900, env=quiet_environment(), cwd=target)
+    done = run_apart(lambda made: [*command, "--out", str(made)], [stage.inputs], target, 900)
+    if done.returncode or not target.is_dir():
+        raise Stopped("the contract index failed", (done.stdout + done.stderr)[-600:])
     for found in (target, *target.rglob("*")):
         found.chmod(0o755 if found.is_dir() else 0o644)
     return True
+
+
+def run_apart(command, reads, target, seconds, env=()):
+    """One of the job's programs, run apart (sandbox.apart): it reads ``reads``, writes nothing else and reaches
+    nothing."""
+    try:
+        return sandbox.apart(command, reads, target, seconds, env)
+    except ValueError as error:
+        raise Stopped("what one of the job's programs made was not taken", str(error)) from error
+
+
+def other_aiter(stage):
+    """What the checker reads of the other AITER it is told of."""
+    return [part for path in stage.stack_aiter[1:] for part in (path, *sandbox.git_places(path))]
 
 
 def quiet_environment():
@@ -314,8 +328,9 @@ def merge(stage, out, groups):
     answers = [str(out / "answers" / g / ANSWERS) for g in groups]
     command = [sys.executable, "-B", str(stage.inputs / "check" / "merge.py")]
     command += ["--pack", str(stage.inputs / "evidence"), "--tree", str(stage.inputs / "aklr_tree")]
-    command += [*stage.stack_aiter, "--out", str(out / "merged"), *answers]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=3600, env=quiet_environment())
+    command += stage.stack_aiter
+    reads = [stage.inputs, *answers, *other_aiter(stage)]
+    done = run_apart(lambda made: [*command, "--out", str(made), *answers], reads, out / "merged", 3600)
     (out / "merge.log").write_text(done.stdout + done.stderr)
     return done.returncode, done.stdout + done.stderr
 
@@ -460,9 +475,10 @@ def confirm(stage, merged, directory, reviews, target):
         files[-1].write_text(json.dumps(review.review_file(by, entries), ensure_ascii=False, indent=1))
     command = [sys.executable, "-B", str(stage.inputs / "check" / "confirm.py")]
     command += ["--pack", str(stage.inputs / "evidence"), "--tree", str(stage.inputs / "aklr_tree")]
-    command += [*stage.stack_aiter, "--merged", str(merged), "--out", str(target)]
-    command += map(str, files)
-    done = subprocess.run(command, capture_output=True, text=True, timeout=3600, env=quiet_environment())
+    command += [*stage.stack_aiter, "--merged", str(merged)]
+    said = [str(file) for file in files]
+    reads = [stage.inputs, merged, *files, *other_aiter(stage)]
+    done = run_apart(lambda made: [*command, "--out", str(made), *said], reads, target, 3600)
     if done.returncode or not target.is_file():
         raise Stopped("confirm.py failed", (done.stdout + done.stderr)[-600:])
     return json.loads(target.read_text())
@@ -577,8 +593,9 @@ def overview(program, out, phases):
         f"{name or pack.index.get('phase') or 'all'}={out / name / 'rank/ranked.json'}"
         for name, pack in phases
     ]
-    command = [sys.executable, "-B", str(program), "--out", str(out / "overview.md"), *ranked]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=1800, env=quiet_environment())
+    reads = [Path(program).resolve().parent, *(r.split("=", 1)[1] for r in ranked)]
+    command = [sys.executable, "-B", str(program), "--out"]
+    done = run_apart(lambda made: [*command, str(made), *ranked], reads, out / "overview.md", 1800)
     if done.returncode:
         raise Stopped("the overview failed", (done.stdout + done.stderr)[-600:])
     return {"phases": [r.split("=")[0] for r in ranked]}
@@ -668,11 +685,13 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
         (out / "about.json").write_text(json.dumps(said_of, ensure_ascii=False, indent=1))
         if args.rank:
             command = [sys.executable, "-B", str(args.rank), "--pack", str(stage.inputs / "evidence")]
-            command += ["--merged", str(out / "reviewed.json"), "--out", str(out / "rank")]
+            command += ["--merged", str(out / "reviewed.json")]
             command += ["--about", str(out / "about.json"), "--tree", str(args.tree)]
-            command += ["--compared", str(args.compared.resolve())] if args.compared else []
-            env = quiet_environment()
-            done = subprocess.run(command, capture_output=True, text=True, timeout=1800, env=env)
+            compared = [str(args.compared.resolve())] if args.compared else []
+            command += ["--compared", *compared] if compared else []
+            reads = [stage.inputs, args.rank.resolve().parent, out / "reviewed.json", out / "about.json"]
+            reads += [args.tree, *sandbox.git_places(args.tree), *compared]
+            done = run_apart(lambda made: [*command, "--out", str(made)], reads, out / "rank", 1800)
             step("rank", exit=done.returncode, said=(done.stdout + done.stderr)[-600:])
             if done.returncode:
                 raise Stopped("the ranking failed")

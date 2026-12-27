@@ -64,7 +64,10 @@ Where one is missing they are skipped and say which. They take a few minutes, mo
 - For real models: the `claude` command on `PATH`, and the model service in `ANTHROPIC_BASE_URL` and
   `ANTHROPIC_API_KEY` (or `MODEL_BASE_URL` and `MODEL_API_KEY`). `DISCOVER_MODEL` picks another model than the default,
   `claude-opus-5-6`. `budget.json` limits the requests and tokens of one run.
-- For real models also: Landlock ABI 3 or later, `unshare` with user, network and process namespaces, and `setpriv`.
+- Landlock ABI 3 or later, `unshare` with user, network, IPC and process namespaces, and `setpriv`, for the demo and
+  replays too: the job's programs that read a sample or an agent's answer run apart (`sandbox.apart`), and where the
+  machine lets nothing run apart the run stops. Where AppArmor grants an ordinary user's namespace nothing, as Ubuntu
+  does, that has to be lifted for the job or granted to `unshare`.
 
 ## Run it on a sample
 
@@ -318,6 +321,9 @@ commit of the run. The command is read from that branch too, so it works once th
   machine lets none be mounted (a container that masks `/proc`, or a security profile that forbids mounting) it has no
   `/proc` but the list of processors; `run_record.json` says which it was (`sandbox`, `own_proc`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
   may run code.
+- **The job's own programs run apart**: the evidence pack, the contract index, the merge, the confirmation, the ranking
+  and the overview reach no network, get nothing of the job's environment, read what they are given and write a directory
+  of their own. **Admission of a new sample does not**: it reads the sample's traces on the runner, unconfined.
 - A pack records the paths of its traces and sources. They are copied into what the agents read only where they lie
   below the sample's directory or a source directory given on the command line; anything else stops the run.
 - The agents read the text of a sample: its traces and source files. Run only samples you trust.
@@ -338,7 +344,7 @@ commit of the run. The command is read from that branch too, so it works once th
 | `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |
 | `reply.py` | what a run may say outside its runner |
 | `run.py`, `review.py`, `review_task.md`, `agents.py` | the analysis, the review and the second round |
-| `sandbox.py`, `netns.py`, `watch.py`, `endpoint.py`, `budget.json` | where the agents run and what they may spend |
+| `sandbox.py`, `netns.py`, `userns.py`, `watch.py`, `endpoint.py`, `budget.json` | where the agents and the job's programs run, and what a run may spend |
 | `evidence/`, `campaign/check/`, `campaign/rank/` | the evidence pack, the checker and the ranking |
 
 Where a directory is missing, the programs say which and stop.
