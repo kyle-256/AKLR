@@ -5,6 +5,12 @@ AKLR it imported (file, version, commit), and whether AKLR is a provider of AITE
 packer's gate holds the sample's switches against this: without it (or the run's own dependency record) a sample taken
 with `AKLR_AITER_PLUGIN=1` is refused, since a server's log says nothing of it.
 
+It also says where the process stands, so that a run on several cards can be held to all of them: `rank` and
+`world_size` as `torch.distributed` gives them in that process, and `cards`, the UUIDs of the cards it holds memory on.
+Neither a card's number in the process nor the rank alone names a card: an engine may show each process one card, and
+data-parallel replicas number their ranks alike. What cannot be read is `null`, with the reason under `unread`; what was
+read once is kept to the end.
+
 `python3 -m workload profile ... --keep-sources` mounts it. By hand:
 
 ```bash
