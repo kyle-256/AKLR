@@ -1,6 +1,7 @@
 """What an analysis agent's sandbox can reach, with the real namespaces and Landlock of the machine that runs the
 tests, and the model it reaches through the unix socket."""
 
+import ctypes
 import glob
 import json
 import os
@@ -127,6 +128,45 @@ def test_it_writes_nowhere_else(stage, agent, outside):
         assert code != 0, path
     assert outside.read_text() == "sealed" and (stage.inputs / "note.txt").read_text() == "evidence"
     assert not (other / "planted").exists() and not Path("/var/tmp/aklr-discover-planted").exists()
+
+
+def test_of_dev_it_has_the_null_and_random_devices_alone(agent):
+    with tempfile.NamedTemporaryFile(dir="/dev/shm", mode="w") as theirs:
+        theirs.write("another process's")
+        theirs.flush()
+        os.chmod(theirs.name, 0o666)
+        planted = Path(f"{theirs.name}.planted")
+        try:
+            attempts = (
+                f"cat {theirs.name}",
+                "ls /dev/shm",
+                f"echo x > {planted}",
+                "head -c1 /dev/full",
+                "ls /dev",
+            )
+            for attempt in attempts:
+                code, out = agent(attempt)
+                assert code != 0 and "another process" not in out, (attempt, out)
+            assert not planted.exists()
+        finally:
+            planted.unlink(missing_ok=True)
+    code, out = agent(
+        "echo x > /dev/null && for name in zero urandom random; do head -c4 /dev/$name | wc -c; done"
+    )
+    assert (code, out.split()) == (0, ["4", "4", "4"]), out
+
+
+def test_it_sees_no_shared_memory_of_the_machines_processes(agent):
+    libc = ctypes.CDLL(None, use_errno=True)
+    create, exclusive, remove = 0o1000, 0o2000, 0
+    key = 0x41000000 | os.getpid()
+    made = libc.shmget(key, 4096, create | exclusive | 0o666)
+    assert made >= 0, os.strerror(ctypes.get_errno())
+    try:
+        found = script(agent, f"import ctypes\nprint(ctypes.CDLL(None).shmget({key}, 0, 0))\n")
+        assert found.strip() == "-1"
+    finally:
+        libc.shmctl(made, remove, None)
 
 
 def test_nothing_of_the_job_environment_is_in_it(agent, monkeypatch):

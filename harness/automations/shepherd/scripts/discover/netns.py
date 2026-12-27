@@ -34,6 +34,8 @@ NR_SOCKET, NR_SOCKETPAIR, NR_IO_URING_SETUP = 41, 53, 425
 # utimensat, fchmodat2, setxattrat, removexattrat (x86_64)
 ATTRIBUTES = (90, 91, 92, 93, 94, 132, 188, 189, 190, 197, 198, 199, 235, 260, 261, 268, 280, 452, 463, 466)
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK, SOCK_STREAM = 1, 2, 10, 16, 1
+# All of /dev that the command may use. The rest has other processes' shared memory (/dev/shm) and the machine's devices.
+DEVICES = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random")
 ALLOW, ERRNO = 0x7FFF0000, 0x00050000
 LOAD, EQUAL, AT_LEAST, AND, RETURN = 0x20, 0x15, 0x35, 0x54, 0x06
 # Offsets in struct seccomp_data.
@@ -147,7 +149,7 @@ def main(landlock_file, socket_path, port, readable, writable, *command):
     spec = importlib.util.spec_from_file_location("landlock", landlock_file)
     landlock = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(landlock)
-    landlock.confine(readable.split(":"), writable)
+    landlock.confine(readable.split(":"), writable, DEVICES)
     only_ip_sockets(landlock.libc)
     # Without the handlers' clean-up: the namespace ends with this process.
     os._exit(landlock.run(list(command)))

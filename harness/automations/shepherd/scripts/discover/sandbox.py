@@ -6,6 +6,8 @@ kernel/sandbox.py confines a coding agent and the kernels it wrote; this differs
   and /dev/null can be opened where it belongs to nobody and a user namespace would not reach it;
 - it has a network namespace of its own with loopback only, and can make no unix socket (netns.py): the model, a
   unix socket (endpoint.py), is reached through a relay on that loopback;
+- of /dev it has only the null and random devices, and it has an IPC namespace of its own: it shares no memory or
+  message queue with the machine's processes;
 - it starts from an environment built here, not from the job's with names taken out;
 - it does not outlive the run: it takes the run's death as its own, and watch.py stands by for what that misses;
 - the inputs are given read-only and no clone of the code is made.
@@ -138,7 +140,7 @@ def argv(stage, directory, socket_path, command):
     # The run's death is the agent's: unshare takes the signal, and --kill-child ends the namespace with it. setpriv sets
     # it after the change of user, which would clear it.
     user = ["setpriv", "--pdeathsig", "KILL", *(other_user if os.getuid() == 0 else [])]
-    namespaces = ["unshare", "--user", "--map-root-user", "--net", "--pid", "--fork", "--kill-child"]
+    namespaces = ["unshare", "--user", "--map-root-user", "--net", "--ipc", "--pid", "--fork", "--kill-child"]
     # -I: nothing the agent wrote is on the launcher's path while it is not confined yet.
     launcher = [
         sys.executable,
