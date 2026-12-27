@@ -234,7 +234,9 @@ commit of the run. The command is read from that branch too, so it works once th
 - **Sampling from an issue is rehearsed only** (above): off by default, SGLang only, and no run has used a GPU.
 - **The agents' confinement has not been independently verified.** Each agent runs with its inputs read-only, one
   directory to write, no network but the model, no key in its environment, of `/dev` only the null and random devices,
-  and no IPC with the machine's processes (`sandbox.py`, `netns.py`, `endpoint.py`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
+  no IPC with the machine's processes, no use of the kernel's keyrings, and a `/proc` of its own (`sandbox.py`, `netns.py`, `endpoint.py`). Where the
+  machine lets none be mounted (a container that masks `/proc`, or a security profile that forbids mounting) it has no
+  `/proc` but the list of processors; `run_record.json` says which it was (`sandbox`, `own_proc`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
   may run code.
 - A pack records the paths of its traces and sources. They are copied into what the agents read only where they lie
   below the sample's directory or a source directory given on the command line; anything else stops the run.

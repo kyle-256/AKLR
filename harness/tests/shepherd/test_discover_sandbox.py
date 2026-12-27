@@ -169,6 +169,72 @@ def test_it_sees_no_shared_memory_of_the_machines_processes(agent):
         libc.shmctl(made, remove, None)
 
 
+def test_it_reads_no_command_line_of_the_machines_processes(agent):
+    canary = f"canary-{os.getpid()}-argument"
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", canary])
+    try:
+        for attempt in (f"cat /proc/{other.pid}/cmdline", "cat /proc/[0-9]*/cmdline"):
+            _, out = agent(attempt)
+            assert canary not in out, attempt
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_without_a_proc_of_its_own_it_has_no_proc_but_the_processor_list(agent, monkeypatch):
+    monkeypatch.setattr(sandbox, "own_proc", lambda: False)
+    assert agent("head -c1 /proc/cpuinfo | wc -c")[1].strip() == "1"
+    for attempt in ("ls /proc", "cat /proc/meminfo", "cat /proc/self/status", "cat /proc/1/cmdline"):
+        code, out = agent(attempt)
+        assert code != 0, (attempt, out)
+
+
+@pytest.mark.parametrize("mounted", [True, False])
+def test_proc_is_listed_as_readable_only_where_it_is_the_sandboxs_own(stage, monkeypatch, mounted):
+    monkeypatch.setattr(sandbox, "own_proc", lambda: mounted)
+    command = sandbox.argv(stage, stage.add_agent("g1"), stage.root / "no.sock", ["true"])
+    readable = command[command.index(str(stage.root / "no.sock")) + 2].split(":")
+    assert ("/proc" in readable) is mounted and ("--mount-proc" in command) is mounted
+
+
+def test_a_proc_of_its_own_shows_the_sandbox_alone(agent):
+    if not sandbox.own_proc():
+        pytest.skip("this machine does not let a sandbox mount a /proc of its own")
+    code, out = agent("ls /proc | grep -c '^[0-9]'")
+    assert code == 0 and int(out) < 10, out
+
+
+def test_it_cannot_use_the_kernels_keyrings(agent):
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def call(*given):
+        return libc.syscall(*(ctypes.c_long(a) if isinstance(a, int) else a for a in given))
+
+    add, control, unlink, search, session = 248, 250, 9, 10, -3
+    theirs = call(add, b"user", b"aklr-test-theirs", b"canary", 6, session)
+    if theirs < 0:
+        pytest.skip(f"this process can put no key in a keyring: {os.strerror(ctypes.get_errno())}")
+    try:
+        said = script(
+            agent,
+            "import ctypes\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "held = ctypes.create_string_buffer(64)\n"
+            f"for given in ((250, 11, {theirs}, held, 64), (248, b'user', b'aklr-test-left', b'x', 1, -3),\n"
+            "              (249, b'user', b'aklr-test-theirs', None, -3)):\n"
+            "    ctypes.set_errno(0)\n"
+            "    found = libc.syscall(*(ctypes.c_long(a) if isinstance(a, int) else a for a in given))\n"
+            "    print(found, ctypes.get_errno())\n",
+        )
+        assert said.split("\n")[:3] == ["-1 1"] * 3, said  # EPERM
+        assert call(control, search, session, b"user", b"aklr-test-left", 0) < 0
+    finally:
+        left = call(control, search, session, b"user", b"aklr-test-left", 0)
+        for key in (theirs, left):
+            if key > 0:
+                call(control, unlink, key, session)
+
+
 def test_nothing_of_the_job_environment_is_in_it(agent, monkeypatch):
     for name in ("ANTHROPIC_API_KEY", "MODEL_API_KEY", "GITHUB_TOKEN", "SOME_SECRET"):
         monkeypatch.setenv(name, "job-secret-value")
@@ -337,7 +403,9 @@ def test_a_32_bit_call_makes_no_socket(agent):
     assert "said 3\n" not in out
 
 
-def test_it_holds_no_file_of_its_starter_and_cannot_touch_the_relay(agent):
+def test_it_holds_no_file_of_its_starter_and_cannot_touch_the_relay(agent, monkeypatch):
+    # where it can list /proc, too: a /proc of its own shows the relay
+    monkeypatch.setattr(sandbox, "SYSTEM", (*sandbox.SYSTEM, "/proc"))
     said = script(
         agent,
         "import os\n"
