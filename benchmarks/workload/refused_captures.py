@@ -148,8 +148,12 @@ def set_aside(
     try:
         lacking = {}
         for one in sorted(records, key=lambda one: one["refused"]):  # a refused one is the better to name
-            lacking[captured_names(moved[one["file"]])] = one["file"]
-        lacking.pop((), None)
+            if names := captured_names(moved[one["file"]]):
+                lacking[names] = one["file"]
+            else:
+                problems.append(
+                    f"whether a window replays {one['file']} cannot be told: it holds no launch that did not run"
+                )
         for (phase, rank), trace in sorted(windows.items()):
             if trace is None or not lacking:
                 continue

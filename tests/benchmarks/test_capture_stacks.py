@@ -300,8 +300,15 @@ def layers(count=20, start=1500, end=200, later=lambda layer: 0):
 def test_frames_are_moved_to_where_the_launches_fit_them(stacks, off):
     frames, launches = layers(later=lambda layer: off)
     shift, width = stacks.fit_launches(frames, launches, 2000)
-    # the innermost frames hold their launches for moves of -200 to 1500 ns from where they were: the middle of that
-    assert (shift, width) == (650 - off, 1700)
+    # the innermost frames hold their launches for moves of -200 to 1500 ns from where they were, and the marks allow
+    # 2000 ns either way: the middle of what both allow
+    assert (shift, width) == ((max(-200 - off, -2000) + min(1500 - off, 2000)) // 2, 1700)
+
+
+def test_frames_are_moved_no_further_than_the_marks_allow(stacks):
+    # moves of 100 ns and more keep the launches in their frames, and the marks allow 450 ns either way
+    frames, launches = layers(later=lambda layer: -300)
+    assert stacks.fit_launches(frames, launches, 450)[0] == 275
 
 
 def test_frames_stay_where_no_allowed_offset_would_change_what_holds_a_launch(stacks):

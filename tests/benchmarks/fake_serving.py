@@ -30,7 +30,8 @@ if "--enable-profile-cuda-graph" in sys.argv:
         records = []
         for size in options.get("graph_sizes", [1]):
             name = f"DecodeCudaGraphRunner_bs_{{size}}_rank{{rank}}.json.gz"
-            (graphs / name).write_bytes(gzip.compress(b'{{"traceEvents": []}}'))
+            launch = {{"cat": "cuda_runtime", "name": "hipLaunchKernel", "ts": 1, "args": {{"kernel": "gemm"}}}}
+            (graphs / name).write_bytes(gzip.compress(json.dumps({{"traceEvents": [launch]}}).encode()))
             how = {{"by": "none", "why": "no stacks"}} if name in options.get("refused_files", []) else {{"by": "thread"}}
             records.append({{"file": name, **how}})
         if said and rank != options.get("silent_rank"):

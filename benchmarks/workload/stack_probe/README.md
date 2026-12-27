@@ -34,7 +34,7 @@ What differs from torch's tracer:
 - The frames' times are Python's clock, set against the profiler's in two steps. Five marks at each end of a recording,
   each around one operator call that the profiler times, leave them up to `clock_error_ns` apart. A frame can outlast the
   launch it makes by a few hundred ns, so a mistake of that size would leave the innermost frames off their launches
-  unnoticed: the frames are then moved, within that error and a margin, to where the kernel launches together sit in the
+  unnoticed: the frames are then moved, by no more than that error, to where the kernel launches together sit in the
   most of them (`clock_shift_ns`; `clock_plateau_ns` is how wide the range of moves that does as well is).
 - A trace is written without stacks when the launches agree on no such move (fewer than 500 ns of them, its first and
   second half apart, or only beyond the error), or when a launch then sits in no recorded frame or in a frame its

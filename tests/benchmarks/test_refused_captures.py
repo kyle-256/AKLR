@@ -163,6 +163,15 @@ def test_the_files_made_of_one_prefill_recording_count_as_one_refusal(tmp_path):
     assert len(records) == 8 and sum(one["refused"] for one in records) == 4
 
 
+def test_a_moved_capture_that_holds_no_launch_cannot_be_checked(tmp_path):
+    captures, facts = setup(tmp_path, {(0, 7)}, {7: []})
+    _, problems = set_aside(captures, facts, {})
+    assert problems == [
+        "whether a window replays DecodeCudaGraphRunner_bs_7_rank0.json.gz cannot be told: it holds no launch that "
+        "did not run"
+    ]
+
+
 @pytest.mark.parametrize(
     "refused, said",
     [

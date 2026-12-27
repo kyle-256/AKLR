@@ -318,7 +318,7 @@ def fit_launches(frames: list[tuple], launches: list[tuple[int, int]], error: in
     The marks leave the clocks up to ``error`` apart, while a frame outlasts the launch it makes by a few hundred ns
     only: a smaller mistake than that would take the innermost frames off their launches and nothing would show it.
     The launches say more: the frames are moved to where the launches together sit in the most frames, to the middle of
-    the range of moves that keeps them there."""
+    the moves that keep them there and that the marks allow."""
     reach = error + TOLERANCE_NS
     starts = [frame[0] for frame in frames]
     halves: tuple[list, list] = ([], [])
@@ -342,7 +342,7 @@ def fit_launches(frames: list[tuple], launches: list[tuple[int, int]], error: in
         raise StacksError(f"the launches agree on the clocks' offset only within {high - low} ns")
     if high < -error or low > error:
         raise StacksError(f"the launches fit the frames only further off than the marks allow, {error} ns")
-    return (low + high) // 2, high - low
+    return (max(low, -error) + min(high, error)) // 2, high - low  # no further than the marks allow
 
 
 def _place(events: list[dict], frames: list[tuple], thread: tuple, error: int) -> dict:
