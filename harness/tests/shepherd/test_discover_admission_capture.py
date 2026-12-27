@@ -295,7 +295,19 @@ class Evidence(harness.Sampling):
             )
             main = capture.main
             self.monkeypatch.setattr(capture, "main", lambda argv: main([*argv, "--grant", str(grant)]))
-        return super().run()
+        code = super().run()
+        if code == 0:
+            self._leave_out(self.out / "capture")
+        return code
+
+    def _leave_out(self, folder):
+        """A trace or the route records go from the finished sample: the sampling program writes none without them."""
+        if self.left_out == "a trace":  # SGLang's manifest lists its traces, vLLM's lists them by window
+            manifest = json.loads((folder / "manifest.json").read_text())
+            listed = manifest.get("traces") or [t for window in manifest["windows"] for t in window["traces"]]
+            (folder / listed[-1]["file"]).unlink()
+        if self.left_out == "route record":
+            shutil.rmtree(folder / "route_attrs")
 
     def _call(self, real, argv, log, env, cwd, seconds):
         if argv[1:4] != ["-B", "-m", "workload"]:
@@ -321,7 +333,8 @@ class Evidence(harness.Sampling):
         """A server's log: its statement of its arguments, then the lines of its batches."""
         launched = results["versions"]["A"]["launch"]["command"]
         if self.framework == "sglang":
-            said = harness.stated(launched) | {"port": 30000 + start, "random_seed": start}
+            # SGLang prints every field it holds, the defaults too
+            said = {"dp_size": 1} | harness.stated(launched) | {"port": 30000 + start, "random_seed": start}
             said |= {"enable_profile_cuda_graph": probes, "admin_api_key": "<redacted>" if probes else None}
         else:
             said = vllm_statement(launched) | {"port": 30000 + start}
@@ -345,9 +358,8 @@ class Evidence(harness.Sampling):
         for window in manifest["windows"]:
             window |= {"started_at": "2026-12-27T00:00:10Z", "exported_at": "2026-12-27T00:00:15Z"}
         (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
-        if self.left_out == "a trace":  # SGLang's manifest lists its traces, vLLM's lists them by window
-            listed = manifest.get("traces") or [t for window in manifest["windows"] for t in window["traces"]]
-            (out / listed[-1]["file"]).unlink()
+        beside.as_each_card_writes(out, manifest, [11 + rank for rank in range(self.plan["gpus"])])
+        (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
 
         # what the real server's model process records, as the sampling program's test writes it for SGLang
         identity = capture.image_identity(self.tree, self.framework, dict(os.environ), self.root)
@@ -365,19 +377,23 @@ class Evidence(harness.Sampling):
         record |= {"env": {"AKLR_DISABLE": "0"} | manifest["switches"], "imports": {**identity, "aklr": aklr}}
         record |= {"aiter": {"interface": True, "enabled": ["aklr"]}}
         # one process a card, each with its record
-        records = [record | {"pid": 11 + rank, "rank": rank} for rank in range(self.plan["gpus"])]
+        cards = self.plan["gpus"]
+        records = [
+            record
+            | {"pid": 11 + rank, "rank": rank, "world_size": cards, "cards": [f"uuid-{rank}"], "unread": {}}
+            for rank in range(cards)
+        ]
         for said in records:
             harness.write(out / f"processes/process.{said['pid']}.json", json.dumps(said))
         harness.write(out / "server/preflight/runtime_check.json", json.dumps({"processes": records}))
         (work / "versions/A").mkdir(parents=True)  # the measurement makes the version again
         self._log(out / "server/server.log", results, True, 1)
-        if self.left_out != "route record":
-            route = {"kind": "op", "file": "routes.py", "function": "route", "line": 1}
-            route |= {"target": ["kernel"], "groups": []}
-            for one in records:
-                path = out / f"route_attrs/route_attrs.{one['pid']}.json"
-                said = {"pid": one["pid"], "rank": one["rank"], "errors": [], "routes": [route]}
-                harness.write(path, json.dumps(said))
+        route = {"kind": "op", "file": "routes.py", "function": "route", "line": 1}
+        route |= {"target": ["kernel"], "groups": []}
+        for one in records:
+            path = out / f"route_attrs/route_attrs.{one['pid']}.json"
+            said = {"pid": one["pid"], "rank": one["rank"], "errors": [], "routes": [route]}
+            harness.write(path, json.dumps(said))
 
     def _measure(self, out, work):
         (work / "versions/A").mkdir(parents=True)

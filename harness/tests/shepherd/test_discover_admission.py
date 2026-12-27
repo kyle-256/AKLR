@@ -319,6 +319,7 @@ PRINTED = {
         "model_path": "/models/a",
         "tensor_parallel_size": 8,
         "tp_size": 8,
+        "dp_size": 1,
         "mem_fraction_static": 0.68,
         "chunked_prefill_size": 16384,
         "cuda_graph_config": {"decode": {"bs": [48]}},
@@ -382,6 +383,62 @@ def run_record(framework, commit, digest, workload, folder):
     return {"outcome": "measured", "workload": workload, "versions": {"A": version}}
 
 
+def listed_traces(manifest):
+    """SGLang's manifest lists its traces, vLLM's lists them by window."""
+    return manifest.get("traces") or [t for window in manifest["windows"] for t in window["traces"]]
+
+
+def trace_edit(path, change):
+    document = json.loads(gzip.decompress(path.read_bytes()))
+    change(document)
+    path.write_bytes(gzip.compress(json.dumps(document).encode(), mtime=0))
+    return path.stat().st_size
+
+
+def of_process(document, pid):
+    """Everything but the kernels, which are under the card's index, is the process's."""
+    for event in document["traceEvents"]:
+        if event.get("cat") != "kernel":
+            event["pid"] = pid
+
+
+def as_each_card_writes(folder, manifest, pids):
+    """The synthetic traces of ``folder`` as the process of each card writes them (``pids``: by rank): its own pid on
+    everything but the kernels, and a CPU operator where the synthetic trace has none, as a real one has. The synthetic
+    graph capture is of rank 0 and states no rank, which a real one does: one of each rank is made of it."""
+
+    def written(source, target, rank):
+        def change(document):
+            mine = document["distributedInfo"]["rank"] if rank is None else rank
+            document.setdefault("distributedInfo", {"world_size": len(pids)})["rank"] = mine
+            of_process(document, pids[mine])
+            events = document["traceEvents"]
+            if not any(event.get("cat") == "cpu_op" for event in events):
+                said = {
+                    "ph": "X",
+                    "cat": "cpu_op",
+                    "name": "stand_in::who",
+                    "pid": pids[mine],
+                    "tid": pids[mine],
+                }
+                events.insert(0, said | {"ts": events[0]["ts"], "dur": 0})
+
+        if source != target:
+            target.write_bytes(source.read_bytes())
+        return trace_edit(target, change)
+
+    for trace in listed_traces(manifest):
+        trace["bytes"] = written(folder / trace["file"], folder / trace["file"], None)
+    captured = []
+    for one in manifest.get("graph_captures") or []:
+        first = folder / one["file"]
+        for rank in reversed(range(len(pids))):  # rank 0's last: it is what the others are made of
+            file = first.with_name(first.name.replace("_rank0.", f"_rank{rank}."))
+            captured.append({"file": str(file.relative_to(folder)), "bytes": written(first, file, rank)})
+    if captured:
+        manifest["graph_captures"] = captured[::-1]
+
+
 def builder(name):
     spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"discover/evidence/tests/{name}.py")
     module = importlib.util.module_from_spec(spec)
@@ -436,11 +493,22 @@ def build(framework, out):
         "target": ["kernel"],
         "groups": [],
     }
-    # one record of each process that ran the model, and one of another process that was asked through a route
-    asked = [
-        (said["pid"], said.get("rank"))
+    # each process that ran the model: its own record, its own card and its own traces
+    models = [
+        said
         for said in check.stated_processes(admission.evidence()[0].load(capture))
+        if said.get("model_process")
     ]
+    for said in models:
+        said.pop("record")
+        own = said | {"world_size": len(models), "cards": [f"uuid-{said['rank']}"], "unread": {}}
+        write_json(capture / f"processes/process.{said['pid']}.json", own)
+    edit(
+        capture / "manifest.json",
+        lambda m: as_each_card_writes(capture, m, {s["rank"]: s["pid"] for s in models}),
+    )
+    # one route record of each, and one of another process that was asked through a route
+    asked = [(said["pid"], said["rank"]) for said in models]
     for pid, rank in [(1, 0), *asked]:
         record = {"pid": pid, "rank": rank, "errors": [], "routes": [route]}
         write_json(capture / f"route_attrs/route_attrs.{pid}.json", record)
@@ -454,11 +522,7 @@ def build(framework, out):
         (point / "client.log").write_text("done\n")
         (folder / "server.log").write_text(arguments(framework, False, 30001) + server_lines(framework, rate))
     plan = {"workload": workload, "concurrency": concurrency, "commit": commit, "aiter_stack": "stack"}
-    cards = sum(
-        bool(said.get("model_process"))
-        for said in check.stated_processes(admission.evidence()[0].load(capture))
-    )
-    write_json(out / "plan.json", plan | {"framework": {"name": framework}, "gpus": cards})
+    write_json(out / "plan.json", plan | {"framework": {"name": framework}, "gpus": len(models)})
     return out
 
 
@@ -702,11 +766,14 @@ def no_record_of_one_process(out):
 
 
 def model_record(change):
-    """The runtime record of one process that ran the model."""
+    """The records of one process that ran the model: the preflight's of it and its own."""
 
     def apply(out):
         def last(document):
-            change([said for said in document["processes"] if said.get("model_process")][-1])
+            said = [said for said in document["processes"] if said.get("model_process")][-1]
+            own = out / f"capture/processes/process.{said['pid']}.json"
+            change(said)
+            edit(own, change)
 
         edit(out / "capture/server/preflight/runtime_check.json", last)
 
@@ -717,6 +784,7 @@ def model_process_gone(out):
     def drop(document):
         models = [said for said in document["processes"] if said.get("model_process")]
         document["processes"].remove(models[-1])
+        (out / f"capture/processes/process.{models[-1]['pid']}.json").unlink()
 
     edit(out / "capture/server/preflight/runtime_check.json", drop)
 
@@ -850,7 +918,10 @@ def test_statements_that_show_nothing_are_not_alike(either, said):
     for log in all_logs(out):
         restate(log, said)
     code, _, failed, rows = admit(out)
-    assert (code, failed) == (3, {"baseline_present"}), {name: rows[name]["why"] for name in failed}
+    # of several cards the capture check reads the server's statement too, for its data parallel size
+    assert code == 3 and {"baseline_present"} <= failed <= {"baseline_present", "capture_check"}, {
+        name: rows[name]["why"] for name in failed
+    }
     assert "cannot be verified" in rows["baseline_present"]["why"]
 
 
@@ -1100,3 +1171,219 @@ def test_without_a_plan_that_settles_the_sample_nothing_is_judged(tmp_path):
     ]
     assert admission.main(arguments_) == 2
     assert not (tmp_path / "admission.json").exists()
+
+
+def record_files(out):
+    return sorted(
+        out.glob("capture/processes/process.*.json"), key=lambda path: json.loads(path.read_text())["rank"]
+    )
+
+
+def records(*changes):
+    """Each change to the own record of the process of its rank."""
+
+    def apply(out):
+        for path, change in zip(record_files(out), changes):
+            if change:
+                edit(path, change)
+
+    return apply
+
+
+def says(**values):
+    return lambda record: record.update(values)
+
+
+def listing(change):
+    def apply(out):
+        def on(manifest):
+            change(out / "capture", manifest)
+
+        edit(out / "capture/manifest.json", on)
+
+    return apply
+
+
+def first_listing(manifest):
+    """The traces of one phase and kind of window."""
+    if "traces" in manifest:
+        phase = manifest["traces"][0]["phase"]
+        return manifest["traces"], [t for t in manifest["traces"] if t["phase"] == phase]
+    return manifest["windows"][0]["traces"], manifest["windows"][0]["traces"]
+
+
+def a_trace_not_listed(folder, manifest):
+    listed, group = first_listing(manifest)
+    listed.remove(group[-1])
+
+
+def one_file_listed_twice(folder, manifest):
+    _, group = first_listing(manifest)
+    group[-1].update(file=group[0]["file"], bytes=group[0]["bytes"])
+
+
+def one_cards_trace_copied_as_anothers(folder, manifest):
+    _, group = first_listing(manifest)
+    (folder / group[-1]["file"]).write_bytes((folder / group[0]["file"]).read_bytes())
+    group[-1]["bytes"] = group[0]["bytes"]
+
+
+def one_cards_trace_passed_off_as_anothers(folder, manifest):
+    """The copy says the other's rank; its events are still under the first's pid."""
+    _, group = first_listing(manifest)
+    path = folder / group[-1]["file"]
+    rank = json.loads(gzip.decompress(path.read_bytes()))["distributedInfo"]["rank"]
+    path.write_bytes((folder / group[0]["file"]).read_bytes())
+    group[-1]["bytes"] = trace_edit(path, lambda document: document["distributedInfo"].update(rank=rank))
+
+
+def ranks_swapped_in_the_listing(folder, manifest):
+    """The files stay as written. A listing without ranks gives them in the files' names, which are swapped instead."""
+    _, group = first_listing(manifest)
+    one, other = group[:2]
+    if "rank" in one:
+        one["rank"], other["rank"] = other["rank"], one["rank"]
+        return
+    paths = [folder / trace["file"] for trace in (one, other)]
+    held = [path.read_bytes() for path in paths]
+    for path, content in zip(paths, reversed(held)):
+        path.write_bytes(content)
+    one["bytes"], other["bytes"] = other["bytes"], one["bytes"]
+
+
+def a_trace_of_an_unknown_process(folder, manifest):
+    listed, group = first_listing(manifest)
+    source = folder / group[0]["file"]
+    other = source.with_name(f"extra_{source.name}")
+    other.write_bytes(source.read_bytes())
+    size = trace_edit(other, lambda document: of_process(document, 999))
+    listed.append(group[0] | {"file": str(other.relative_to(folder)), "bytes": size})
+
+
+def in_two_traces(change):
+    """``change(one document, the other's)`` to the first two traces of one phase and kind of window."""
+
+    def apply(folder, manifest):
+        _, group = first_listing(manifest)
+        paths = [folder / trace["file"] for trace in group[:2]]
+        documents = [json.loads(gzip.decompress(path.read_bytes())) for path in paths]
+        change(*documents)
+        for trace, path, document in zip(group, paths, documents):
+            path.write_bytes(gzip.compress(json.dumps(document).encode(), mtime=0))
+            trace["bytes"] = path.stat().st_size
+
+    return apply
+
+
+def ranks_swapped_in_the_files(first, second):
+    one, other = first["distributedInfo"], second["distributedInfo"]
+    one["rank"], other["rank"] = other["rank"], one["rank"]
+
+
+def no_distributed_info(first, second):
+    del first["distributedInfo"]
+
+
+def another_record_of_a_model_process(out):
+    said = json.loads(record_files(out)[0].read_text())
+    write_json(out / "capture/processes/process.999.json", said | {"pid": 999, "cards": ["uuid-other"]})
+
+
+def route_ranks_swapped(out):
+    one, other = sorted(out.glob("capture/route_attrs/route_attrs.*.json"))[-2:]
+    ranks = [json.loads(path.read_text())["rank"] for path in (one, other)]
+    for path, rank in zip((one, other), reversed(ranks)):
+        edit(path, says(rank=rank))
+
+
+def two_worlds_joined(out):
+    """Two worlds of half the cards, under a server that says it was given no data parallel size."""
+    paths = record_files(out)
+    half = len(paths) // 2
+    for number, path in enumerate(paths):
+        edit(path, says(world_size=half, rank=number % half))
+
+
+def records_gone(out):
+    shutil.rmtree(out / "capture/processes")
+
+
+NOT_ONE_PROCESS_A_CARD = [
+    (lambda out: record_files(out)[-1].unlink(), "capture_check", "left no record of its own"),
+    (records_gone, "capture_check", "left no record of its own"),
+    (another_record_of_a_model_process, "capture_check", "processes have a record"),
+    (records(None, says(rank=0)), "capture_check", "say the ranks"),
+    (records(None, says(rank=None)), "capture_check", "says no rank"),
+    (records(None, says(rank="1")), "capture_check", "says no rank"),
+    (records(None, says(rank=True)), "capture_check", "says no rank"),
+    (records(None, says(world_size=1)), "capture_check", "say world sizes"),
+    (records(None, lambda r: r.pop("world_size")), "capture_check", "says no world size"),
+    (two_worlds_joined, "capture_check", "data parallel size"),
+    (records(says(cards=None)), "capture_check", "does not say which card"),
+    (records(says(cards=[])), "capture_check", "does not say which card"),
+    (records(says(cards=["uuid-0", "uuid-other"])), "capture_check", "held 2 cards"),
+    (records(None, says(cards=["uuid-0"])), "capture_check", "ran on one card"),
+    (listing(a_trace_not_listed), "capture_check", "files for"),
+    (listing(one_file_listed_twice), "capture_check", "files for"),
+    (listing(one_cards_trace_copied_as_anothers), "capture_check", "says rank 0"),
+    (listing(one_cards_trace_passed_off_as_anothers), "capture_check", "(pid, rank)"),
+    (listing(a_trace_of_an_unknown_process), "capture_check", "files for"),
+    (listing(in_two_traces(ranks_swapped_in_the_files)), "capture_check", "rank"),
+    (listing(in_two_traces(no_distributed_info)), "capture_check", "does not say its rank"),
+    (listing(ranks_swapped_in_the_listing), "capture_check", "is listed as rank"),
+    (route_ranks_swapped, "route_record", "and the process's record"),
+]
+
+
+@needs_parts
+@pytest.mark.parametrize("framework", ["sglang", "vllm"])
+@pytest.mark.parametrize("change, failing, why", NOT_ONE_PROCESS_A_CARD)
+def test_of_several_cards_every_record_is_one_process_a_card(
+    request, tmp_path, framework, change, failing, why
+):
+    built = request.getfixturevalue("complete" if framework == "sglang" else "complete_vllm")
+    out = Path(shutil.copytree(built, tmp_path / "out", symlinks=True))
+    change(out)
+    code, _, failed, rows = admit(out)
+    assert code == 3 and failing in failed and why in rows[failing]["why"], rows.get(failing)
+
+
+@needs_parts
+def test_of_several_cards_every_graph_is_captured_once_by_each(complete, tmp_path):
+    out = Path(shutil.copytree(complete, tmp_path / "out", symlinks=True))
+    edit(out / "capture/manifest.json", lambda m: m["graph_captures"].pop())
+    code, _, failed, rows = admit(out)
+    assert code == 3 and failed == {"capture_check"} and "captures of" in rows["capture_check"]["why"]
+
+
+def one_card(out):
+    edit(out / "plan.json", says(gpus=1))
+
+
+def no_card_and_no_rank(out):
+    for path in record_files(out):
+        edit(path, says(cards=None, rank=None, world_size=None))
+
+
+def only_the_preflights_records(out):
+    records_gone(out)
+
+
+def with_processes_that_ran_no_model(out):
+    for number in (1, 2):
+        said = {"pid": 900 + number, "model_process": False}
+        write_json(out / f"capture/processes/process.{900 + number}.json", said)
+
+
+@needs_parts
+@pytest.mark.parametrize("framework", ["sglang", "vllm"])
+@pytest.mark.parametrize(
+    "change", [no_card_and_no_rank, only_the_preflights_records, with_processes_that_ran_no_model]
+)
+def test_of_one_card_no_record_has_to_say_its_card_or_rank(request, tmp_path, framework, change):
+    built = request.getfixturevalue("complete" if framework == "sglang" else "complete_vllm")
+    out = Path(shutil.copytree(built, tmp_path / "out", symlinks=True))
+    one_card(out)
+    change(out)
+    code, _, failed, rows = admit(out)
+    assert code == 0 and not failed, {name: rows[name]["why"] for name in failed}

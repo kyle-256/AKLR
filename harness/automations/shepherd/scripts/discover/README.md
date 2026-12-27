@@ -260,7 +260,11 @@ from the run records and from the line in which each server prints its arguments
 server may differ from a measured one only in the port, the random seed, the profiler's switch and configuration and the
 key of its control calls. An option vLLM leaves out because the command gives its default (`--tensor-parallel-size 1`)
 is recorded as unproven, not as alike. The AITER is held the same way: the preflight's record, the check made again on
-the machine and what was found installed have to name one source, version and commit. Its tests are `harness/tests/shepherd/test_discover_admission.py`.
+the machine and what was found installed have to name one source, version and commit. Of a plan of more than one card,
+the processes' own records (`capture/processes/`) have to name one process a card, each with its rank, its world size
+and one card, and each phase's traces of each kind of window and each graph's captures have to be one of each of those
+processes, under the rank and pid that the trace itself states. Its tests are
+`harness/tests/shepherd/test_discover_admission.py`.
 
 **Not connected: a sample from a real machine.** This repository holds no provider of real machines. The preflight is
 `benchmarks/workload/preflight.py` where the tree has it; the rehearsal runs neither it nor admission. What is here
