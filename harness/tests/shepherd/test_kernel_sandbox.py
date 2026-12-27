@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -45,6 +46,11 @@ def test_it_reads_and_writes_only_below_its_own_directory(agent, tmp_path):
         code, output = shell(agent, attempt.format(other))
         assert code and not output, attempt
     assert [path.read_text() for path in other.iterdir()] == ["private"]
+
+
+def test_it_has_all_of_dev_as_the_tests_of_a_kernel_need(agent):
+    with tempfile.NamedTemporaryFile(dir="/dev/shm") as shared:
+        assert shell(agent, f"echo mine > {shared.name} && cat {shared.name}") == (0, "mine\n")
 
 
 def test_a_kernel_under_validation_cannot_change_the_code_that_judges_it(agent):

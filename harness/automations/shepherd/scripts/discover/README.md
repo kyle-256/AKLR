@@ -223,8 +223,8 @@ commit of the run. The command is read from that branch too, so it works once th
 - Every gain is an upper bound from the sample. None was measured.
 - **Sampling from an issue is rehearsed only** (above): off by default, SGLang only, and no run has used a GPU.
 - **The agents' confinement has not been independently verified.** Each agent runs with its inputs read-only, one
-  directory to write, no network but the model, and no key in its environment (`sandbox.py`, `netns.py`,
-  `endpoint.py`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
+  directory to write, no network but the model, no key in its environment, of `/dev` only the null and random devices,
+  and no IPC with the machine's processes (`sandbox.py`, `netns.py`, `endpoint.py`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
   may run code.
 - A pack records the paths of its traces and sources. They are copied into what the agents read only where they lie
   below the sample's directory or a source directory given on the command line; anything else stops the run.
