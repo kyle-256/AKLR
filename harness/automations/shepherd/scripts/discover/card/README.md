@@ -75,7 +75,8 @@ On eight ranks the hold is released only by what was measured on one card agains
 it unless all of these hold:
 
 - its contract is the question's, its schema file (`schema_sha256`) and the sources in it (`kernel_sources_sha256`,
-  `"<schema file>#<source>"`) are the ones a server of the plan gets, and `compare.py` is the one that pooled;
+  `"<schema file>#<source>"`) are the ones a server of the plan gets (the file as it stands in `--tree`, committed or
+  not, and which no patch of the plan changes), and `compare.py` is the one that pooled;
 - some point has the shapes and types the sample called with, and the sample ran no shape without a kernel;
 - at every point the engine's own was shown on the card to be what the sample ran (`same`, or `same_by_kernels`), and
   without a card it was not shown to differ;
@@ -111,19 +112,25 @@ the plugins' hooks were applied, and writes down what was asked and, in N and F,
 results.
 
 The requests are the same for every server: prompts of words, one of token ids for each size of the schema files' rows
-(and of `--tokens`), since a kernel is served at its listed sizes alone, and a load sent all at once.
+(and of `--tokens`), since a kernel is served at its listed sizes alone, and a load sent all at once. An engine may run a
+step on after an answer has left. The requests are told apart by a label the ranks read as they call, so it changes only
+once no rank has entered a collective for `--settle` seconds (3) and none is inside one.
 
 ## Ranks that no longer go in step
 
 A patch that runs before or instead of a collective can leave one rank out of it, which a server of one process cannot
 show. So each process of a server writes down (`calls/comm-<pid>.json`) how often AKLR served and handed back, how often
-it entered each of the plan's collectives (`--collective`, the engine's all-gather by default) inside the sampled
-functions and at all, and which it entered last. Once a server is ready it first gets two requests with
-`--first-seconds` (600) to return in. Where one does not, or a later request does not return, or the server is not ready
-in time, and a rank is inside a collective or the ranks entered them a different number of times, every process is asked
-for its Python stacks (`calls/stacks-<pid>.txt`), the server is stopped, the outcome is `comm_incomplete`, apart from a
-server that did not start, and `job.py` starts no further server. Where the server did answer and the ranks of one
-group still differ in what they did, that is said and the question is not passed.
+it entered each of the plan's collectives (`--collective`, the engine's all-gather by default) among which ranks,
+inside the sampled functions and at all, and which it entered last. Once a server is ready it first gets two requests
+with `--first-seconds` (600) to return in. Where one does not, or a later request does not return, or the server is not
+ready in time, and a rank is inside a collective or the ranks of one group entered it a different number of times,
+every process is asked for its Python stacks (`calls/stacks-<pid>.txt`), the server is stopped, the outcome is
+`comm_incomplete`, apart from a server that did not start, and `job.py` starts no further server.
+
+Where the server did answer, the groups are those the collectives were seen to be among; none is assumed. The question
+is not passed where the ranks of a group entered one of its collectives a different number of times, or where AKLR
+served or handed back differently among the ranks of a rank's smallest group. What differs from one group to another is
+only listed (`between_groups` in `judge.json`): groups need not run the same requests.
 
 ## The numbers
 
@@ -146,7 +153,8 @@ after the op shows there and nowhere else. Then the numbers, against the contrac
   and is the engine's side. The Baseline stands for the engine only where it is shown to run what the sample ran: of
   schema files `measure.py` showed it on a card, of a patch `../patch/baseline_check.py` is asked on the first such call.
 - Errors are pooled over all compared calls, every metric of every output, with no margin. Above the engine's in every
-  request is `failed`; above it in the sum but not in every request is noise, and `undecided`.
+  request is `failed`; above it in the sum but not in every request is noise, and `undecided`. `shadow.json` also keeps
+  the errors of both sides of each compared call by itself.
 - Every compared call is also held to the contract's error bound.
 - Of schema files, only the calls those files served are judged.
 

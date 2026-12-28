@@ -15,6 +15,9 @@ on the same inputs. The Baseline stands for the engine only where it is shown to
 measure.py showed it, of a patch patch/baseline_check.py is asked here. Of a question that brings schema files, only the
 calls those files served count.
 
+shadow.json holds, of each question, the errors of both sides pooled over all compared calls, per request, and under
+"calls" of every compared call by itself.
+
 Writes shadow.json into the run's directory. A call that cannot be compared is counted with why, never as passed.
 """
 
@@ -145,7 +148,7 @@ def judged(question, dumps, run, plan_dir, device):
     registry = ContractRegistry.default()
     contract = registry.get(question["contract"])
     entry = {"compared": 0, "others": 0, "why_not": {}, "past_bound": [], "unbounded": []}
-    entry |= {"rulers": [], "glue": None, "glue_calls": 0}
+    entry |= {"rulers": [], "glue": None, "glue_calls": 0, "calls": []}
     pools, held, own, ready, shown = {}, {}, None, False, None
     for file, dump in dumps:
         try:
@@ -191,6 +194,10 @@ def judged(question, dumps, run, plan_dir, device):
                     "native": {n: native[n].reshape(reference[n].shape) for n in names},
                 }
             request = dump["window"].split(".", 1)[1]
+            alone = {side: {name: Pool() for name in names} for side in SIDES}
+            for side in SIDES:
+                for name in names:
+                    alone[side][name].add(got[side][name], reference[name])
             for scope in ("total", request):
                 into = pools.setdefault(scope, {side: {} for side in SIDES})
                 for side in SIDES:
@@ -201,6 +208,10 @@ def judged(question, dumps, run, plan_dir, device):
             entry["why_not"][why] = entry["why_not"].get(why, 0) + 1
             continue
         entry["compared"] += 1
+        errors = {side: by_metric(alone[side]) for side in SIDES}
+        entry["calls"].append(
+            {"file": file.name, "request": request, "n": dump["n"], "ruler": ruler, "errors": errors}
+        )
         entry["rulers"] = sorted({*entry["rulers"], ruler})
         entry["glue"] = max(glue[0], entry["glue"] or 0.0)
         entry["glue_calls"] += bool(glue[1])

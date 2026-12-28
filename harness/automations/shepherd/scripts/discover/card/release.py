@@ -5,7 +5,6 @@ person confirmed (campaign/rank/verified.py), and the errors of the kernel and o
 import hashlib
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -147,14 +146,13 @@ def source_digests(schema, data):
     }
 
 
-def schema_on_card(name, files, tree, base):
-    """The bytes of the schema file ``name`` as a server of the plan gets it, or None."""
+def schema_on_card(name, files, tree):
+    """The bytes of the schema file ``name`` as a server of the plan gets it, or None: a file of the plan's, else the
+    one in ``--tree``, which serve.py copies as it stands, committed or not."""
     if name in files:
         return files[name].read_bytes()
-    held = subprocess.run(
-        ["git", "-C", str(tree), "show", f"{base}:{name}"], capture_output=True, timeout=300
-    )
-    return None if held.returncode else held.stdout
+    path = (tree / name).resolve()
+    return path.read_bytes() if path.is_relative_to(tree) and path.is_file() else None
 
 
 def points_of(case):
@@ -217,11 +215,11 @@ def point_faults(point, outputs, floor_rows):
     return faults
 
 
-def measured_faults(said, case, sample, files, tree, base, floor_rows):
+def measured_faults(said, case, sample, files, tree, floor_rows):
     """What keeps a comparison from showing that, on every shape the sample ran, the kernel that would be served is
     nowhere less exact than the engine's own. ``sample`` is the commit of the sample's AITER."""
     name = str(said.get("schema"))
-    if (data := schema_on_card(name, files, tree, base)) is None:
+    if (data := schema_on_card(name, files, tree)) is None:
         return [f"its schema file {name} is not one a server of the plan gets"]
     faults = []
     if "stand_in" in said:
@@ -269,7 +267,7 @@ def measured_faults(said, case, sample, files, tree, base, floor_rows):
     return faults
 
 
-def constants_hold(case, readings, compared, sample, files, tree, base):
+def constants_hold(case, readings, compared, sample, files, tree):
     """(faults, notes of release) of a question held on a small constant (``compared``: [(file, what it says)])."""
     constants = case.get("constants")
     if not isinstance(constants, dict) or not constants.get("status"):
@@ -290,7 +288,7 @@ def constants_hold(case, readings, compared, sample, files, tree, base):
         return [*faults, "nothing measured the kernel against the engine's own (--compare)"], []
     released = [agreed] if agreed else []
     for path, said in compared:
-        found = measured_faults(said, case, sample, files, tree, base, floor_rows=not agreed)
+        found = measured_faults(said, case, sample, files, tree, floor_rows=not agreed)
         faults += [f"{path.name}: {why}" for why in found]
         released.append(f"the hold on a number is released by measurement: {path.name}")
     return (faults, []) if faults else ([], released)

@@ -8,8 +8,8 @@ PS_CARD_PROBE names a JSON file: {"targets": ["module.Class.method", ...], "out"
 ["module.Class.method", ...], "shadow": null or what follows}. The label is what the window file holds when the call is made ("" while there is none: the server is
 starting), so that the driver can say which request a call belongs to. Each process writes calls-<pid>.jsonl into
 "out": first what it wrapped, then one line a call. It also keeps comm-<pid>.json there, rewritten as it goes, with
-its rank, what AKLR answered how often, how often each of "collectives" was entered, inside a sampled function and at
-all, and the last one; and SIGUSR2 makes it write the Python stack of each of its threads to stacks-<pid>.txt. So a
+its rank, what AKLR answered how often, how often each of "collectives" was entered among which ranks
+("name@0,1,2,3"), inside a sampled function and at all, and the last one; and SIGUSR2 makes it write the Python stack of each of its threads to stacks-<pid>.txt. So a
 server whose ranks no longer go in step can be asked where each of them is.
 
 "shadow": {"dir": directory, "contracts": {target: the contracts compared in it}, "hand_back": [contracts], "every":
@@ -145,11 +145,30 @@ def shapes_of(value, found):
     return found
 
 
-def rank():
+def joined():
+    """torch.distributed once this process has joined, else None."""
     distributed = getattr(sys.modules.get("torch"), "distributed", None)
     if distributed is not None and distributed.is_available() and distributed.is_initialized():
-        return distributed.get_rank()
-    return 0
+        return distributed
+    return None
+
+
+def rank():
+    distributed = joined()
+    return distributed.get_rank() if distributed else 0
+
+
+def members(args, kwargs):
+    """The global ranks one call of a collective is among: those of the engine's group it is a method of, else of the
+    process group it is given, else every rank; none where this process has joined no other."""
+    if args and isinstance(getattr(args[0], "ranks", None), (list, tuple)):
+        return sorted(args[0].ranks)
+    if not (distributed := joined()):
+        return []
+    for value in (kwargs.get("group"), *args):
+        if isinstance(value, distributed.ProcessGroup):
+            return sorted(distributed.get_process_group_ranks(value))
+    return list(range(distributed.get_world_size()))
 
 
 class Recorder:
@@ -170,6 +189,7 @@ class Recorder:
         self.saved = 0
         self.comm = {"served": {}, "handed_back": {}, "sampled": {}, "collectives": {}, "last": None}
         self.state = (None, None)  # (process id, file descriptor)
+        self.width = 8192  # of comm-<pid>.json, which only ever grows
 
     def noted(self):
         """Rewrite this process's comm-<pid>.json, in one write."""
@@ -178,7 +198,8 @@ class Recorder:
             self.state = (os.getpid(), os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
         said = json.dumps({"pid": os.getpid(), "rank": rank()} | self.comm).encode()
         # padded with blanks, so that a shorter state leaves nothing of a longer one behind
-        os.pwrite(self.state[1], said.ljust(8192), 0)
+        self.width = max(self.width, len(said))
+        os.pwrite(self.state[1], said.ljust(self.width), 0)
 
     def tally(self, table, key):
         with self.lock:
@@ -187,12 +208,13 @@ class Recorder:
     def counting(self, name, function):
         @functools.wraps(function)
         def counted(*args, **kwargs):
-            self.tally("collectives", name)
+            among = f"{name}@{','.join(map(str, members(args, kwargs)))}"  # counted by the group it is among
+            self.tally("collectives", among)
             if self.calls.__dict__.get("stack"):
-                self.tally("sampled", name)
+                self.tally("sampled", among)
             last = {
-                "name": name,
-                "n": self.comm["collectives"][name],
+                "name": among,
+                "n": self.comm["collectives"][among],
                 "shapes": shapes_of((args, kwargs), []),
             }
             self.comm["last"] = last | {"state": "entered", "at": time.time()}

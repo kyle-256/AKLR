@@ -520,14 +520,23 @@ class Model:
         if os.environ.get("STAND_IN_SKIPS") and torch.distributed.is_initialized() and torch.distributed.get_rank() == 1:
             time.sleep(600)  # the second rank went another way: the others wait for it in the collective
         if torch.distributed.is_initialized():
-            summed = a.float()
-            torch.distributed.all_reduce(summed)
-            a = (summed / torch.distributed.get_world_size()).to(a.dtype)
+            summed, group = a.float(), self.half() if os.environ.get("STAND_IN_HALVES") else None
+            torch.distributed.all_reduce(summed, group=group)
+            a = (summed / torch.distributed.get_world_size(group)).to(a.dtype)
         result = self.score(a, b)
         return result * 2 if os.environ.get("STAND_IN_AFTER") else result
 
     def score(self, a, b):
         return nudged(a @ b.mT, 1)
+
+    halves = None
+
+    def half(self):
+        # this rank's group of the two that the ranks of STAND_IN_HALVES are in; every rank makes both
+        ranks = torch.distributed.get_world_size() // 2
+        if Model.halves is None:
+            Model.halves = [torch.distributed.new_group(list(range(k, k + ranks))) for k in (0, ranks)]
+        return Model.halves[torch.distributed.get_rank() // ranks]
 
     def moe(self, a, b):
         return self.summed(nudged(a @ b.mT, 1))
@@ -769,6 +778,11 @@ def test_a_kernel_no_less_exact_than_the_engine_is_wired_and_served(real_world):
     assert said["rulers"] == ["engine"]
     assert below_native(said["total"])
     assert sorted(said["requests"]) == ["0", "1", "2", "3", "4", "load"]
+    # every compared call is also kept by itself, both sides of it
+    assert len(said["calls"]) == said["compared"] == 9
+    assert {one["request"] for one in said["calls"]} == set(said["requests"])
+    for one in said["calls"]:
+        assert set(one["errors"]) == {"aklr", "native"} and one["errors"]["aklr"]["max_abs"]["out"] >= 0, one
     # the engine goes on with its own result, so the server answers as it does without AKLR
     facts = {arm: json.loads((runs / f"g0-{arm}/facts.json").read_text()) for arm in ("N", "S")}
     assert facts["S"]["passes"][0] == facts["N"]["passes"][0]
@@ -1073,6 +1087,13 @@ def test_compared_calls_reach_past_the_first_layers():
     assert compared("load", "score", 16, 40) == [0]
     # a second pass of a request goes on counting where the first ended
     assert compared("1", "moe", 16, 1) == []
+    # an engine's own group says which ranks it holds; a process that has joined nothing is among none
+
+    class Coordinator:
+        ranks = [3, 1]
+
+    assert probe.members((Coordinator(), torch.zeros(1)), {}) == [1, 3]
+    assert probe.members((torch.zeros(1),), {}) == []
 
 
 def review(world, patch_file, **changed):
@@ -1089,7 +1110,11 @@ def review(world, patch_file, **changed):
     return ("--review-record", record)
 
 
-NOTHING_DECIDED = {"verdict": "undecided", "why": "the check cannot import the engine here"}
+NOTHING_DECIDED = {
+    "verdict": "undecided",
+    "why": "the check cannot import the engine here",
+    "aiter": SAMPLE_AITER,
+}
 
 
 @pytest.mark.parametrize(
@@ -1134,7 +1159,7 @@ def test_a_reviewed_patch_goes_on_a_card_and_the_outcome_says_by_whose_review(wo
     assert why.startswith("undecided without a card: on a card by the review of a-reviewer"), why
 
 
-SCHEMA = "aklr/plugins/demo/impls/triton/gemm/a.json"
+SCHEMA_FILE = "aklr/plugins/demo/impls/triton/gemm/a.json"
 COMPARE_SCRIPT = "harness/automations/shepherd/scripts/discover/supplement/compare.py"
 ANOTHER_AITER = {"commit": "2" * 40}
 
@@ -1165,7 +1190,7 @@ def measured_on_a_card(world, point=None, **changed):
         "outputs": {"out": {}},
         "kernel": {"sources": [{"path": "k.py", "content": "x = 1\n"}]},
     }
-    write(tree, {SCHEMA: json.dumps(schema), "aklr/plugins/ref.py": "FLOOR = 1e-10\n"})
+    write(tree, {SCHEMA_FILE: json.dumps(schema), "aklr/plugins/ref.py": "FLOOR = 1e-10\n"})
     git(tree, "add", "-A")
     git(tree, "commit", "-qm", "a schema")
     held = {
@@ -1182,9 +1207,9 @@ def measured_on_a_card(world, point=None, **changed):
         "kind": "native_compare",
         "version": "1",
         "contract": "gemm@1.0",
-        "schema": SCHEMA,
-        "schema_sha256": hashlib.sha256((tree / SCHEMA).read_bytes()).hexdigest(),
-        "kernel_sources_sha256": {f"{SCHEMA}#k.py": hashlib.sha256(b"x = 1\n").hexdigest()},
+        "schema": SCHEMA_FILE,
+        "schema_sha256": hashlib.sha256((tree / SCHEMA_FILE).read_bytes()).hexdigest(),
+        "kernel_sources_sha256": {f"{SCHEMA_FILE}#k.py": hashlib.sha256(b"x = 1\n").hexdigest()},
         "aiter": SAMPLE_AITER,
         "compare": {"script": COMPARE_SCRIPT, "sha256": hashlib.sha256(script).hexdigest()},
         "card": {"before": {"passed": True}, "after": {"passed": True}},
@@ -1213,7 +1238,10 @@ def measured_on_a_card(world, point=None, **changed):
         ),
         ({"point": {"floor_rows": []}}, "rows of very small values"),
         ({"point": {"errors": {"max_abs": table()["max_abs"]}}}, "lacks mean_abs"),
-        ({"kernel_sources_sha256": {f"{SCHEMA}#k.py": "0" * 64}}, "sources are not the ones it measured"),
+        (
+            {"kernel_sources_sha256": {f"{SCHEMA_FILE}#k.py": "0" * 64}},
+            "sources are not the ones it measured",
+        ),
         ({"schema_sha256": "0" * 64}, "its schema file is not the one"),
         ({"compare": {"script": COMPARE_SCRIPT, "sha256": "0" * 64}}, "is not the script that compared"),
         (
@@ -1315,6 +1343,28 @@ def test_a_confirmed_reading_and_a_measurement_release_numbers_that_differ(world
     ]
 
 
+def test_the_schema_file_held_is_the_one_a_server_copies(world):
+    words = measured_on_a_card(world)
+    chain, patch = chain_of(world, route(), holds=["constants"], more=held_case())
+    with open(world / "tree" / SCHEMA_FILE, "a") as file:
+        file.write("\n")  # not committed, and serve.py copies the file as it stands
+    done, _ = planned(world, chain, patch, words=words)
+    assert done.returncode != 0 and "its schema file is not the one" in done.stdout + done.stderr, done.stdout
+
+
+def test_a_patch_that_changes_the_measured_schema_file_releases_nothing(world):
+    words = measured_on_a_card(world)
+    with open(world / "tree" / SCHEMA_FILE, "a") as file:
+        file.write("\n")  # so that the patch carries it
+    chain, patch = chain_of(world, route(), holds=["constants"], more=held_case())
+    git(world / "tree", "checkout", "-q", "--", SCHEMA_FILE)
+    done, plan = planned(world, chain, patch, words=words)
+    said = f"a patch changes {SCHEMA_FILE}, the schema file its measurement is of"
+    assert done.returncode != 0 and said in done.stdout + done.stderr, done.stdout + done.stderr
+    # no server is left to run for it: nothing of the refused patch goes to a card
+    assert not list(plan.glob("patches/*")) and not json.loads((plan / "plan.json").read_text())["groups"]
+
+
 def test_a_hold_released_by_measurement_is_said_in_the_outcome(world):
     words = measured_on_a_card(world)
     chain, patch = chain_of(world, route(), holds=["constants"], more=held_case())
@@ -1395,6 +1445,138 @@ def test_ranks_that_do_not_do_the_same_are_told_apart_though_the_server_answers(
     assert "arm P: served differs between the ranks" in why, why
     served = {rank: counts["served"] for rank, counts in said["decode-q1"]["ranks"]["P"].items()}
     assert "1" not in served or not served["1"], served
+
+
+# each rank of STAND_IN_HALVES sums within its own four, so what differs between the fours is between groups
+HALVES = {"env": EIGHT["env"] | {"STAND_IN_HALVES": "1"}, "words": EIGHT["words"]}
+# rank 1 does not ask AKLR the first time, and does from then on
+ONCE = (
+    'torch.distributed.get_rank() != 1 or (torch.__dict__.setdefault("_asked", []).append(1) '
+    'or len(torch.__dict__["_asked"]) > 1)'
+)
+
+
+@pytest.mark.parametrize(
+    ("asks", "outcome"),
+    [("torch.distributed.get_rank() < 4", "wired_served"), (ONCE, "undecided")],
+    ids=["differs between groups", "one call less within a group"],
+)
+def test_ranks_are_held_equal_within_the_groups_the_server_talks_in(real_world, asks, outcome):
+    given = chain_of(real_world, real_route(asks=asks), function="forward", **HALVES)
+    done, plan = planned(real_world, *given, settle=1.5)
+    assert done.returncode == 0, done.stdout + done.stderr
+    code, said, _ = job(real_world, plan, paths=[REPO])
+    why = "; ".join(said["decode-q1"]["why"])
+    assert said["decode-q1"]["outcome"] == outcome and code == (outcome != "wired_served"), why
+    counted = said["decode-q1"]["ranks"]["P"]
+    assert {name.rpartition("@")[2] for name in counted["0"]["sampled"]} == {"0,1,2,3"}, counted
+    assert {name.rpartition("@")[2] for name in counted["4"]["sampled"]} == {"4,5,6,7"}, counted
+    if outcome == "wired_served":
+        groups = said["decode-q1"]["between_groups"]["P"]["served"]
+        assert groups["0,1,2,3"] and not groups["4,5,6,7"], groups
+    else:
+        assert "arm P: served differs between the ranks [0, 1, 2, 3] of a group" in why, why
+        served = [sum(counted[str(rank)]["served"].values()) for rank in range(4)]
+        assert served[1] == served[0] - 1 and served[0] == served[2] == served[3], served
+
+
+WORLD, LOW, HIGH = "gather@0,1,2,3,4,5,6,7", "gather@0,1,2,3", "gather@4,5,6,7"
+
+
+def ranks_said(out, changed):
+    """comm-<pid>.json of eight ranks of one server: all in one group and in two of four, as probe/card_probe.py
+    writes them, with ``changed`` {rank: {table: counts}} in place of what every rank of its four counted."""
+    (out / "calls").mkdir(parents=True)
+    states = []
+    for rank in range(8):
+        half = LOW if rank < 4 else HIGH
+        state = {
+            "pid": 100 + rank,
+            "rank": rank,
+            "served": {"gemm@1.0": 3},
+            "handed_back": {},
+            "sampled": {half: 2, WORLD: 1},
+            "collectives": {half: 4, WORLD: 2, f"gather@{rank}": 1},  # a group of one says nothing
+            "last": {"name": half, "state": "returned"},
+        } | changed.get(rank, {})
+        (out / "calls" / f"comm-{state['pid']}.json").write_text(json.dumps(state))
+        states.append(state)
+    return states
+
+
+@pytest.mark.parametrize(
+    ("changed", "differs", "stuck"),
+    [
+        ({}, None, None),
+        ({rank: {"served": {"gemm@1.0": 9}} for rank in range(4, 8)}, None, None),
+        (
+            {
+                rank: {"sampled": {HIGH: 7, WORLD: 1}, "collectives": {HIGH: 9, WORLD: 2}}
+                for rank in range(4, 8)
+            },
+            None,
+            None,
+        ),
+        ({6: {"served": {"gemm@1.0": 2}}}, "served differs between the ranks [4, 5, 6, 7]", None),
+        ({2: {"handed_back": {"gemm@1.0": 1}}}, "handed back differs between the ranks [0, 1, 2, 3]", None),
+        (
+            {6: {"sampled": {HIGH: 2}, "collectives": {HIGH: 4}}},
+            "sampled differs between the ranks [0, 1, 2, 3, 4, 5, 6, 7] of a group: gather",
+            "entered gather a different number of times",
+        ),
+    ],
+    ids=[
+        "alike",
+        "served between",
+        "entered between",
+        "served within",
+        "handed back within",
+        "one short of all",
+    ],
+)
+def test_what_one_group_does_is_not_held_against_another(tmp_path, changed, differs, stuck):
+    sys.path[:0] = [str(REPO), str(CARD.parents[1])]
+    from discover.card import judge, serve
+
+    states = ranks_said(tmp_path / "g0-P", changed)
+    plan = {"server": {"command": ["serve", "--tp", "8", "--dcp-size", "4"]}}
+    why = judge.apart(plan, tmp_path / "g0-P", {"gemm@1.0"})
+    assert why is None if differs is None else differs in why, why
+    why = serve.incomplete(states)
+    assert why is None if stuck is None else stuck in why, why
+
+
+def test_the_label_waits_until_no_rank_is_still_running(tmp_path):
+    sys.path[:0] = [str(REPO), str(CARD.parents[1])]
+    import threading
+
+    from discover.card import serve
+
+    def said(rank, count, state):
+        file = tmp_path / f"comm-{rank}.json"
+        held = {"pid": rank, "rank": rank, "collectives": {"gather@0,1": count}, "last": {"state": state}}
+        staged = file.with_suffix(".new")
+        staged.write_text(json.dumps(held))
+        staged.replace(file)
+
+    said(0, 1, "returned")
+    said(1, 1, "entered")
+    assert not serve.settled(tmp_path, 0.1, 0.5)  # a rank is inside a collective
+
+    def runs_on():
+        # a step still running after the answer: the counts move for a while, with no rank seen inside
+        for count in range(2, 8):
+            said(0, count, "returned")
+            said(1, count, "returned")
+            time.sleep(0.1)
+
+    said(1, 1, "returned")
+    step = threading.Thread(target=runs_on)
+    started = time.monotonic()
+    step.start()
+    assert serve.settled(tmp_path, 0.3, 10)
+    assert time.monotonic() - started >= 0.8  # the steps' 0.5 s and more, then 0.3 s of quiet
+    step.join()
 
 
 def test_a_rank_that_skips_a_collective_is_caught_and_the_job_stops(real_world):

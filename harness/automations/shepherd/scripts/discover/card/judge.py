@@ -234,20 +234,62 @@ def ranks_of(path, contracts):
     return found
 
 
+def closest(plan, path):
+    """The groups of ranks of one server whose answers are compared: for each rank the smallest groups it is in, as the
+    server's collectives were seen to be among them; every rank together for one that was seen in none."""
+    seen = set()
+    for file in sorted((path / "calls").glob("comm-*.json")):
+        try:
+            state = json.loads(file.read_text())
+        except ValueError:
+            continue
+        seen |= {among_of(key) for key in state["collectives"]}
+    every = tuple(range(size_of(plan, "--tp", "--tp-size", "--tensor-parallel-size")))
+    found = set()
+    for rank in every:
+        held = [group for group in seen if rank in group and len(group) > 1]
+        smallest = min(map(len, held), default=0)
+        found |= {group for group in held if len(group) == smallest} or {every}
+    return sorted(found)
+
+
+def among_of(key):
+    """The ranks a collective's count, kept as "name@0,1,2,3", was taken among."""
+    return tuple(int(rank) for rank in key.rpartition("@")[2].split(",") if rank)
+
+
 def apart(plan, path, contracts):
-    """What differs between the ranks of one server that run the same requests, or None."""
+    """What differs between ranks of one server that have to go in step, or None. What AKLR served and handed back is
+    held equal among the ranks of each closest group, and how often a collective was entered among the ranks it is
+    among. What differs from one group to another says nothing: the groups need not run the same requests."""
     tp = size_of(plan, "--tp", "--tp-size", "--tensor-parallel-size")
     if tp < 2:
         return None
     ranks = ranks_of(path, contracts)
-    group = tp // max(size_of(plan, "--dp", "--dp-size", "--data-parallel-size"), 1)
-    for start in range(0, tp, max(group, 1)):
-        members = {r: ranks.get(r, {table: {} for table in TABLES}) for r in range(start, start + group)}
-        for table in TABLES:
-            if len({json.dumps(m[table], sort_keys=True) for m in members.values()}) > 1:
-                said = {r: m[table] for r, m in members.items()}
-                return f"{table.replace('_', ' ')} differs between the ranks: {said}"
+    none = {table: {} for table in TABLES}
+    for group in closest(plan, path):
+        for table in ("served", "handed_back"):
+            said = {r: ranks.get(r, none)[table] for r in group}
+            if len({json.dumps(one, sort_keys=True) for one in said.values()}) > 1:
+                return f"{table.replace('_', ' ')} differs between the ranks {list(group)} of a group: {said}"
+    for key in sorted({key for held in ranks.values() for key in held["sampled"]}):
+        group = among_of(key) or tuple(range(tp))
+        said = {r: ranks.get(r, none)["sampled"].get(key, 0) for r in group}
+        if len(set(said.values())) > 1:
+            name = key.rpartition("@")[0]
+            return f"sampled differs between the ranks {list(group)} of a group: {name} was entered {said}"
     return None
+
+
+def between(plan, path, contracts):
+    """{table: {group: counts}} where what AKLR served or handed back differs from one group to another."""
+    ranks = ranks_of(path, contracts)
+    groups, found = closest(plan, path), {}
+    for table in ("served", "handed_back"):
+        said = {",".join(map(str, g)): ranks.get(g[0], {}).get(table, {}) for g in groups}
+        if len({json.dumps(one, sort_keys=True) for one in said.values()}) > 1:
+            found[table] = said
+    return found
 
 
 def stuck(plan, runs, number):
@@ -313,6 +355,10 @@ def judged(plan, runs, name, question):
         if (runs / f"g{shared}-{arm}" / "calls").is_dir()
     }
     said = {"outcome": outcome, "why": why, "together": outcome, "ranks": counts}
+    if differ := {
+        arm: found for arm in counts if (found := between(plan, runs / f"g{shared}-{arm}", contracts))
+    }:
+        said["between_groups"] = differ  # listed, not held against the question
     own = next((k for k, g in enumerate(plan["groups"]) if g.get("alone") == name), None)
     if own is None or len(ran(plan, runs, own)) == len(arms_of(plan, own)):
         return said

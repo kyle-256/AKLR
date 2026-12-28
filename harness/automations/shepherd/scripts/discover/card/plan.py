@@ -163,7 +163,7 @@ def target_of(site):
     return f"{site['file'].removesuffix('.py').replace('/', '.')}.{site['function']}"
 
 
-def patch_questions(chain, tree, reviewed, records, readings, compared, files, base):
+def patch_questions(chain, tree, reviewed, records, readings, compared, files):
     """{id: what the plan says of the question}, {sha256: patch file}, the servers the sample ran and the commits of
     their AITER. ``compared`` is {contract: comparisons on one card}, ``files`` the schema files of the plan."""
     questions, patches, servers, samples = {}, {}, [], []
@@ -199,12 +199,12 @@ def patch_questions(chain, tree, reviewed, records, readings, compared, files, b
             )
         ours, released = compared.get(said["contract"], []), []
         if "constants" in (handed.get("holds") or []):
-            held, released = release.constants_hold(case, readings, ours, sample, files, tree, base)
+            held, released = release.constants_hold(case, readings, ours, sample, files, tree)
         else:  # a comparison that was given has to hold, hold or no hold
             held = [
                 f"{path.name}: {why}"
                 for path, what in ours
-                for why in release.measured_faults(what, case, sample, files, tree, base, floor_rows=False)
+                for why in release.measured_faults(what, case, sample, files, tree, floor_rows=False)
             ]
         said["refused"] += held
         if said["patch"] not in reviewed:
@@ -212,10 +212,18 @@ def patch_questions(chain, tree, reviewed, records, readings, compared, files, b
         if not said["refused"]:
             said |= {"review": review} if review else {}
             said |= {"released": released} if released else {}
+            said["measured"] = [str(what.get("schema")) for _, what in ours]
             patches[said["patch"]] = patch
             servers.append(case["server"])
             samples.append(sample)
-    return questions, patches, servers, samples
+    touched = {p for patch in patches.values() for p in changed(tree, patch) or []}
+    for said in questions.values():
+        if clash := sorted(touched & set(said.pop("measured", []))):
+            said["refused"].append(f"a patch changes {clash[0]}, the schema file its measurement is of")
+            said.pop("released", None)
+            said.pop("review", None)
+    carded = {q["patch"] for q in questions.values() if not q["refused"]}
+    return questions, {n: p for n, p in patches.items() if n in carded}, servers, samples
 
 
 def one_aiter(samples):
@@ -407,7 +415,7 @@ def main(argv=None):
         records = review_records(args.review_record)
         readings = release.Readings(args.constants_record, args.constants_review, args.source, tree)
         questions, patches, servers, samples = patch_questions(
-            args.chain.resolve(), tree, reviewed, records, readings, compared, files, base
+            args.chain.resolve(), tree, reviewed, records, readings, compared, files
         )
     if stray := sorted(set(compared) - {q.get("contract") for q in questions.values()}):
         raise SystemExit(f"--compare names a contract no question takes: {', '.join(stray)}")

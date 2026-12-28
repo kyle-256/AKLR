@@ -147,8 +147,8 @@ def ask(port, model, prompt, max_tokens, seconds):
 class Unanswered(Exception):
     """A request that did not return in its time."""
 
-    def __init__(self, seconds):
-        super().__init__(f"a request did not return within {seconds:g} s")
+    def __init__(self, seconds, what="a request did not return within"):
+        super().__init__(f"{what} {seconds:g} s")
 
 
 def answered(said):
@@ -170,14 +170,21 @@ def rank_states(calls):
 
 
 def incomplete(states):
-    """What says that the ranks' collectives did not complete, or None: a rank inside one, or ranks that entered them a
-    different number of times."""
+    """What says that the ranks' collectives did not complete, or None: a rank inside one, or ranks of one group that
+    entered a collective among them a different number of times."""
     held = [s for s in states if s.get("collectives")]
     if inside := sorted({s["rank"] for s in held if (s.get("last") or {}).get("state") == "entered"}):
         return f"ranks {inside} are inside a collective"
-    entered = {s["rank"]: sum(s["collectives"].values()) for s in held}
-    if len(set(entered.values())) > 1:
-        return f"the ranks entered their collectives a different number of times: {entered}"
+    entered = {}
+    for state in held:
+        for key, count in state["collectives"].items():
+            among = entered.setdefault(key, {})
+            among[state["rank"]] = among.get(state["rank"], 0) + count
+    for key, counts in sorted(entered.items()):
+        name, _, among = key.rpartition("@")
+        said = {int(r): counts.get(int(r), 0) for r in among.split(",") if r}
+        if len(set(said.values())) > 1:
+            return f"the ranks of a group entered {name} a different number of times: {said}"
     return None
 
 
@@ -249,19 +256,48 @@ def model_of(plan):
     return command[command.index("--served-model-name") + 1] if named else "default"
 
 
+def standing(calls):
+    """Where the ranks' collectives stand, or None while a rank is inside one."""
+    states = rank_states(calls)
+    if any((s.get("last") or {}).get("state") == "entered" for s in states):
+        return None
+    return sorted((s["pid"], sum(s["collectives"].values())) for s in states)
+
+
+def settled(calls, seconds, limit):
+    """True once what the last request left running is done on every rank: ``seconds`` in which no rank entered a
+    collective and none was inside one. False where that did not come within ``limit`` seconds."""
+    end = time.monotonic() + max(limit, seconds)
+    before, since = standing(calls), time.monotonic()
+    while before is None or time.monotonic() - since < seconds:
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+        if (now := standing(calls)) != before or now is None:
+            before, since = now, time.monotonic()
+    return True
+
+
+def settle(args, plan):
+    """Before the label changes: every rank has to find the same one at the same call."""
+    if not settled(args.out / "calls", plan["settle_s"], plan["first_s"]):
+        raise Unanswered(plan["first_s"], "the ranks were not done with a request after")
+
+
 def first(args, plan, said, port):
     """Two requests with little time to answer in, before any that counts: a rank that skips a collective shows here."""
     label(args.out / "window", "first")
     for prompt in said["serial"][:2]:
         answered(ask(port, model_of(plan), prompt, said["max_tokens"], plan["first_s"]))
+    settle(args, plan)
 
 
 def drive(args, plan, said, port, facts):
     """The serial requests, pass by pass, labelled s<pass>.<request>; for P and S then the load, all at once (labelled
     "load", and for S "s1.load", so that its calls are compared too).
 
-    A label is changed only once the engine has had time to finish what the last request left running, so that every rank
-    of a model finds the same label at the same call: they have to agree on which calls run twice."""
+    A label is changed only once the engine has finished what the last request left running, so that every rank of a
+    model finds the same label at the same call: they have to agree on which calls run twice."""
     model = model_of(plan)
     window = args.out / "window"
     facts["passes"] = []
@@ -272,7 +308,7 @@ def drive(args, plan, said, port, facts):
         for index, prompt in enumerate(said["serial"]):
             label(window, f"s{number}.{index}")
             answers.append(answered(ask(port, model, prompt, said["max_tokens"], plan["request_s"])))
-            time.sleep(plan["settle_s"])
+            settle(args, plan)
         facts["passes"].append(answers)
     if args.arm in ("P", "S"):
         label(window, "load" if args.arm == "P" else "s1.load")
