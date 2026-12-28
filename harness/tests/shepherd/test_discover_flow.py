@@ -485,7 +485,7 @@ def test_what_was_asked_of_the_model_is_read_from_the_ledgers(tmp_path):
 @pytest.mark.parametrize(
     "limits, said",
     [
-        ({"rounds": 2}, "limits.rounds"),
+        ({"rounds": 0}, "limits.rounds"),
         ({"candidates": 0}, "limits.candidates"),
         ({"model": {"requests": 1}}, "limits.model"),
     ],
@@ -520,6 +520,96 @@ def test_what_a_resumed_run_refuses(done, tmp_path):
     assert ran.returncode == 2 and "start a new run" in ran.stderr, ran.stderr[-2000:]
 
 
+def following(place, run, out, *argv):
+    """The round after ``run``, by the configuration it left."""
+    return flow(
+        "--config", place / run / "next/flow.json", "--out", place / out, "--after", place / run, *argv
+    )
+
+
+def told(place, run):
+    return json.loads((place / run / "report.json").read_text())
+
+
+def test_the_next_round_waits_for_a_person_who_names_what_was_kept(tmp_path):
+    rehearse(tmp_path)  # a run of its own: going on from it writes in it
+    run, config = tmp_path / "run", tmp_path / "run/next/flow.json"
+    left = json.loads((run / "next/next.json").read_text())
+    assert left["kind"] == "merge" and [held["candidate"] for held in left["patches"]] == [KEPT]
+    # what was kept is one commit to read, and none of it is a file anything could import
+    assert "rehearsal_decode_q1" in (run / "next/next.diff").read_text()
+    assert not list((run / "next").rglob("rehearsal_*"))
+    approval = run / "next/approval.json"
+    ran = following(tmp_path, "run", "run-2")
+    assert ran.returncode == 2 and "waits for a person" in ran.stderr and left["commit"] in ran.stderr
+    asked = {"commit": left["commit"], "patches": [held["sha256"] for held in left["patches"]]}
+    for wrong in (asked | {"patches": ["0" * 64], "by": "a", "why": "b"}, asked | {"by": "a", "why": ""}):
+        approval.write_text(json.dumps(wrong))
+        ran = following(tmp_path, "run", "run-2")
+        assert ran.returncode == 2 and "is wrong or lacks" in ran.stderr
+    approval.write_text(json.dumps(asked | {"by": "a person", "why": "read the diff"}))
+    said = json.loads(config.read_text())
+    config.write_text(json.dumps(said | {"limits": said["limits"] | {"rounds": 1}}))
+    ran = following(tmp_path, "run", "run-2")
+    assert ran.returncode == 2 and "limits.rounds is 1 and this would be round 2" in ran.stderr
+    config.write_text(json.dumps(said))
+    assert not (tmp_path / "run-2").exists()
+
+    ran = following(tmp_path, "run", "run-2")
+    assert ran.returncode in (0, 3), ran.stdout[-3000:] + ran.stderr[-3000:]
+    second = told(tmp_path, "run-2")
+    assert second["round"] == 2 and second["after"]["previous"] == str(run)
+    first = told(tmp_path, "run")["used"]
+    assert second["carried"]["machine_starts"] == first["machine_starts"]
+    assert second["used"]["machine_starts"] > first["machine_starts"]  # a new sample, on the approved tree
+    assert second["used"]["card_hours"] >= first["card_hours"]
+    head = subprocess.run(
+        ["git", "-C", str(run / "next/approved"), "rev-parse", "HEAD"], capture_output=True, text=True
+    )
+    assert head.stdout.strip() == left["commit"]
+    # the one that was rolled back is tried again, because what it was judged on is other now
+    assert [held["candidate"] for held in second["retried"]] == [GAINLESS]
+    assert second["retried"][0]["changed"] == ["sample", "AKLR commit"]
+    ran = following(tmp_path, "run", "run-again")
+    assert ran.returncode == 2 and "one run has one next round" in ran.stderr
+    ran = following(tmp_path, "run", "run/inside")
+    assert ran.returncode == 2 and "a directory of its own" in ran.stderr
+    ran = flow("--config", config, "--out", tmp_path / "run-2", "--resume")
+    assert ran.returncode == 2 and "give --after again" in ran.stderr, ran.stderr[-2000:]
+    ran = following(tmp_path, "run", "run-2", "--resume")
+    assert ran.returncode in (0, 3), ran.stdout[-3000:] + ran.stderr[-3000:]
+
+
+def test_what_is_left_over_the_limit_is_gone_on_with_on_the_same_sample(tmp_path):
+    from discover.flow import rehearse as rehearsal
+
+    config = rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
+    said = json.loads(config.read_text())
+    config.write_text(json.dumps(said | {"limits": said["limits"] | {"candidates": 1}}))
+    rehearse(tmp_path, "--break", "compare:noise")  # nothing gains, so nothing is kept
+    assert candidate(tmp_path, KEPT) == ("rolled_back", "no_gain")
+    assert candidate(tmp_path, GAINLESS) == ("not_tried", "over_candidate_limit")
+    left = json.loads((tmp_path / "run/next/next.json").read_text())
+    assert left["kind"] == "continue" and left["not_tried"]
+
+    ran = following(tmp_path, "run", "run-2")  # nobody is asked: the tree is the same
+    assert ran.returncode == 0, ran.stdout[-3000:] + ran.stderr[-3000:]
+    second = told(tmp_path, "run-2")
+    held = second["candidates"]
+    assert held[KEPT]["destination"] == "rolled_back"
+    assert held[KEPT]["history"][-1]["reason"] == "decided_in_round_1"
+    assert held[GAINLESS]["history"][-1]["reason"] == "no_gain"
+    facts = json.loads((tmp_path / "run-2/03-discover/attempt-1/stage.json").read_text())["facts"]
+    assert facts["from_round"] == 1 and "retried" not in second
+    assert not list((tmp_path / "run-2/03-discover").rglob("job.json"))  # nothing was analysed again
+    assert second["next"]["kind"] == "none" and "nothing is left untried" in second["next"]["why"]
+
+    kept = tmp_path / "run/next/next.json"
+    kept.write_text(kept.read_text().replace('"continue"', '"merge"'))
+    ran = following(tmp_path, "run", "run-2", "--resume")
+    assert ran.returncode == 2 and "is not what that run wrote" in ran.stderr
+
+
 def test_a_question_the_ranking_does_not_list_is_a_candidate_too(tmp_path):
     from discover.flow.stages.analyse import candidates_of
 
@@ -536,3 +626,22 @@ def test_a_question_the_ranking_does_not_list_is_a_candidate_too(tmp_path):
         "decode-Q6": "said",
     }
     assert [site["file"] for site in found["decode-Q6"]["call_sites"]] == ["b.py", "c.py"]
+
+
+def test_what_was_kept_may_only_change_plugins_and_tests(tmp_path):
+    from discover.flow import rounds
+
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    (tmp_path / "aklr/core").mkdir(parents=True)
+    (tmp_path / "aklr/core/x.py").write_text("one\n")
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+        subprocess.run(git + command, check=True, capture_output=True)
+    base = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    (tmp_path / "aklr/core/x.py").write_text("two\n")
+    change = tmp_path / "core.patch"
+    change.write_text(subprocess.run(git + ["diff"], capture_output=True, text=True).stdout)
+    with pytest.raises(rounds.Refused, match="which a kept change may not"):
+        rounds._tree_of(tmp_path, base, [change], {})
+    with pytest.raises(rounds.Refused, match="which a kept change may not"):
+        rounds._tree_of(tmp_path, base, [], {"aklr/core/measured.json": b"{}"})
+    assert rounds._tree_of(tmp_path, base, [], {"aklr/plugins/a/measured.json": b"{}"})

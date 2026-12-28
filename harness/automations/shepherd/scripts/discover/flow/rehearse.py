@@ -96,7 +96,7 @@ def set_up(directory, tree, faults):
     said = {"runner": "runner.json", "samples": "samples.json", "workload": WORKLOAD}
     model = state.read_json(endpoint.LIMITS)
     del model["weights"]
-    limits = {"machine_starts": 8, "card_hours": 100, "candidates": 8, "rounds": 1, "model": model}
+    limits = {"machine_starts": 8, "card_hours": 100, "candidates": 8, "rounds": 3, "model": model}
     said |= {"concurrency": CONCURRENCY, "limits": limits}
     state.write_json(config, said)
     return config

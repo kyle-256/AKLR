@@ -2,6 +2,7 @@
 the ranking (discover.job). The candidates of the run are the ranked questions, one a phase and id."""
 
 import json
+from pathlib import Path
 
 from discover import job
 from discover.flow import rehearse, state
@@ -31,7 +32,20 @@ def candidates_of(run_directory):
 class Analyse(Stage):
     name, label, needs = "discover", "④", ("sample",)
 
+    def _carried(self, context, out):
+        """The list of the round before, for a round that goes on with it: the same sample, and no model asked."""
+        listed = context.after["candidates"]
+        data = Path(listed["path"]).read_bytes()
+        if state.digest_bytes(data) != listed["sha256"]:
+            raise Stop("changed_list", "reading the earlier round's candidates", listed["path"])
+        found = json.loads(data)
+        state.write_json(out / "candidates.json", found)
+        facts = {"count": len(found), "from_round": context.after["round"] - 1}
+        return Done({"candidates": "candidates.json"}, facts, items=list(found))
+
     def run(self, context, out):
+        if context.after and context.after["kind"] == "continue":
+            return self._carried(context, out)
         entry = state.read_json(context.output("sample", "entry"))
         config = context.config
         target = {name: config[name] for name in ("workload", "concurrency")} | {"sample": entry["id"]}

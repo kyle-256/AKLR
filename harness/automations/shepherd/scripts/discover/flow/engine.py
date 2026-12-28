@@ -13,7 +13,7 @@ import traceback
 from pathlib import Path
 
 from discover import endpoint
-from discover.flow import report, state
+from discover.flow import report, rounds, state
 from discover.flow.interface import DESTINATIONS, FAILED, JUDGED, PASSED, Outcome, Stop
 
 # how a run ended, for whoever called: to the end with everything confirmed; stopped by a stage; not started; to the end
@@ -33,6 +33,7 @@ class Context:
         self.runner_file, self.samples = str(runner_file), str(samples)
         self.fixed, self.fault = fixed, fault or {}  # fault: what a rehearsal is to break
         self.redo = set()  # the stages (and stage:item) this start was asked to run again
+        self.after = None  # what a later round takes over from the earlier ones (rounds.follow)
         self.out = records.out
         self.places = {}  # stage name: (index, stage)
         self.log = lambda text: print(text, flush=True)
@@ -72,9 +73,10 @@ class Context:
         return record["items"] if record else {}
 
     def model_used(self):
-        """What the run has asked of the model, from the ledgers that whoever asked left below it: a run that was
-        killed is counted too."""
-        used = dict.fromkeys(self.config["limits"]["model"], 0)
+        """What the run, and the rounds before it, have asked of the model, from the ledgers that whoever asked left
+        below the run: one that was killed is counted too."""
+        carried = self.after["used"].get("model", {}) if self.after else {}
+        used = {name: carried.get(name, 0) for name in self.config["limits"]["model"]}
         for ledger in self.out.rglob(LEDGER):
             if ledger.is_symlink() or not ledger.is_file():
                 continue
@@ -306,6 +308,8 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
     table = previous["items"] if previous and previous["format"] == stage.format else {}
     carried, todo, inputs = {}, [], {}
     held = stage.hold(context, candidates)
+    if not earlier:  # what an earlier round judged does not come in again
+        held |= rounds.held(context, candidates)
     for item in candidates:
         inputs[item] = _inputs(context, stage, earlier, item)
         entry = table.get(item)
@@ -357,6 +361,8 @@ def _start(context, stages, fixed, resume, allow_new_programs, redo, programs):
         if not resume:
             raise Refused(f"{records.out} holds a run already: give --resume to go on with it")
         run = records.run()
+        if "after" in run["fixed"] and "after" not in fixed:
+            raise Refused(f"this run is a round after {run['after']['previous']}: give --after again")
         changed = [name for name, value in fixed.items() if run["fixed"].get(name) != value]
         if changed:
             raise Refused(
@@ -369,12 +375,16 @@ def _start(context, stages, fixed, resume, allow_new_programs, redo, programs):
         if records.out.exists() and any(records.out.iterdir()):
             raise Refused(f"{records.out} is not empty")
         records.out.mkdir(parents=True, exist_ok=True)
+        before = context.after["used"] if context.after else {}
         run = {
             "schema": state.RUN_SCHEMA,
             "fixed": fixed,
-            "used": {"machine_starts": 0, "card_hours": 0.0},
+            "used": {name: before.get(name, 0) for name in ("machine_starts", "card_hours")},
             "log": [],
         }
+        if context.after:
+            run |= {"round": context.after["round"], "carried": before}
+            run["after"] = {name: context.after[name] for name in ("previous", "raised", "kind")}
     said = {"at": state.now(), "what": "resume" if resume else "start", "programs": programs}
     if redo:
         said["redo"] = sorted(redo)
@@ -418,5 +428,10 @@ def run(stages, context, fixed, resume=False, allow_new_programs=False, redo=(),
     run = context.records.run()
     run["used"]["model"] = context.model_used()
     context.records.save_run(run)
+    try:
+        rounds.write(context, ended == COMPLETE and index + 1 == len(stages))
+    except rounds.Refused as error:
+        context.log(f"the next round cannot be prepared: {error}")
+        ended = UNFINISHED
     report.write(context.records, stages, ended, index + 1)
     return ended

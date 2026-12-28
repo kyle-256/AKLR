@@ -1,0 +1,390 @@
+"""Rounds: what a run that ended leaves for the next one, and what the next one takes over. A round is a run.
+
+    <run>/next/next.json      what the next round is: "merge", "continue", or "none" and why
+    <run>/next/flow.json      its configuration
+    <run>/next/runner.json    its runner: the same one, for "merge" on the approved tree
+    <run>/next/repo.git       of "merge": the commit, what was kept applied to the run's base
+    <run>/next/next.diff      of "merge": that commit's change, for the person who approves it
+    <run>/next/approval.json  of "merge": written by a person, {"commit", "patches": [sha256], "by", "why"}
+    <run>/next/approved/      of "merge": the checkout of the approved commit, made by the next round
+    <run>/next/taken.json     the run that went on from this one; there is one
+
+A commit is put together in an index, so nothing of a candidate is written out as a file and nothing is imported. The
+next round (--after) takes it as its tree only on a person's record that names the commit and every patch by digest,
+and only after making the same tree again from the base and the patches. A run that kept nothing and held candidates
+back for the limit on their number is gone on with on the same sample and the same list, and nobody has to say yes: the
+tree does not change.
+
+Counted over all rounds: rounds, machine starts, card hours and model use. The limits are those of the round's own
+configuration, so a raised one is written there. What an earlier round judged is not done again unless the sample, the
+AKLR commit or the programs are others, and the report says which.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+from discover.flow import state
+from discover.flow.interface import JUDGED, Outcome
+
+SCHEMA = "discover-flow-next/1"
+MAY_CHANGE = ("aklr/plugins/", "tests/")  # where a kept change may lie
+NOBODY = ("discover.flow", "discover-flow@localhost")  # where the runner's checkout names no author
+
+
+class Refused(Exception):
+    """No round starts after that run as asked. Nothing was run and no record changed."""
+
+
+def key_of(row):
+    """What says that two rounds' candidates are about the same change: the phase, the contract and the function that
+    calls it; None where one of them is not told. Line numbers and ids are of one analysis."""
+    site = row.get("call_site") or {}
+    found = [row.get("phase"), row.get("contract"), site.get("file"), site.get("function")]
+    return found if all(found) else None
+
+
+def basis(context):
+    """What a judgement of this round rests on."""
+    return {
+        "sample": context.facts("sample")["sample"],
+        "AKLR commit": context.fixed["tree"],
+        "programs": state.programs_digest(),
+    }
+
+
+def _earlier(context, item, row):
+    """What an earlier round said of this candidate, or None. A round that goes on with a list knows its candidates by
+    their names; one that analysed anew, by what they are about."""
+    key, decided = key_of(row), context.after["decided"]  # the newest entry of a candidate stands first
+    if context.after["kind"] == "continue":
+        return next((e for e in decided if (e["candidate"], e["key"]) == (item, key)), None)
+    return next((e for e in decided if key and e["key"] == key), None)
+
+
+def held(context, items):
+    """``{candidate: Outcome}`` of those an earlier round judged and for which nothing has changed since."""
+    if not context.after:
+        return {}
+    found, now, outcomes = state.read_json(context.output("discover", "candidates")), basis(context), {}
+    for item in items:
+        entry = _earlier(context, item, found[item])
+        if entry and entry["basis"] == now:
+            outcomes[item] = Outcome(
+                JUDGED,
+                f"decided_in_round_{entry['round']}",
+                "looking at earlier rounds",
+                entry["reason"],
+                entry["destination"],
+            )
+    return outcomes
+
+
+def _git(repository, *argv, env=None, data=None):
+    command = ["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    command += ["-c", f"safe.directory={repository}", "-C", str(repository), *argv]
+    env = (os.environ.copy() if env is None else env) | {"GIT_NO_LAZY_FETCH": "1"}
+    done = subprocess.run(command, capture_output=True, env=env, input=data, timeout=600, check=False)
+    if done.returncode:
+        raise Refused(f"git {argv[0]} failed: {done.stderr.decode(errors='replace')[-500:]}")
+    return done.stdout.decode(errors="replace").strip()
+
+
+def _stores(repository):
+    """Every object store ``repository`` reads from, its own first."""
+    found, todo = (
+        [],
+        [(Path(repository) / _git(repository, "rev-parse", "--git-common-dir") / "objects").resolve()],
+    )
+    while todo:
+        store = todo.pop(0)
+        if store in found:
+            continue
+        found.append(store)
+        if (listed := store / "info/alternates").is_file():
+            todo += [
+                (store / line).resolve()
+                for line in listed.read_text().splitlines()
+                if line[:1] not in ("", "#")
+            ]
+    return found
+
+
+def _beside(repository, source, *argv):
+    """A new repository that reads the objects of ``source``. Every store is named, none is reached through another,
+    so that it does not matter how many rounds there have been: git follows only a few of those steps."""
+    repository.mkdir(parents=True)
+    _git(repository, "init", "-q", *argv)
+    listed = Path(repository) / _git(repository, "rev-parse", "--git-common-dir") / "objects/info/alternates"
+    listed.parent.mkdir(exist_ok=True)
+    listed.write_text("".join(f"{store}\n" for store in _stores(source)))
+
+
+def _tree_of(repository, base, patches, files):
+    """The git tree of ``base`` with ``patches``, files of diffs, applied and ``files``, {path: bytes}, put in place,
+    made in an index of its own."""
+    index = Path(repository) / "flow-index"
+    index.unlink(missing_ok=True)
+    env = os.environ | {"GIT_INDEX_FILE": str(index)}
+    _git(repository, "read-tree", base, env=env)
+    for patch in patches:
+        _git(repository, "apply", "--cached", "--whitespace=nowarn", str(patch), env=env)
+    for name, data in sorted(files.items()):
+        blob = _git(repository, "hash-object", "-w", "--stdin", data=data, env=env)
+        _git(repository, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=env)
+    tree = _git(repository, "write-tree", env=env)
+    index.unlink(missing_ok=True)
+    outside = [
+        name
+        for name in _git(repository, "diff", "--name-only", "--no-renames", base, tree).split("\n")
+        if name and not name.startswith(MAY_CHANGE)
+    ]
+    if outside:
+        raise Refused(f"what was kept changes {outside[0]}, which a kept change may not")
+    return tree
+
+
+def _measured(directory):
+    """{path in the tree: bytes} of the schema files a measurement candidate's directory holds under accepted/."""
+    accepted, found = Path(directory) / "accepted", {}
+    for path in sorted(accepted.rglob("*.json")):
+        name = path.relative_to(accepted).as_posix()
+        below = [path, *path.parents[: len(path.relative_to(directory).parts)]]
+        if any(one.is_symlink() for one in below) or not name.startswith("aklr/plugins/"):
+            raise Refused(f"{path} is a link, or no schema file of a plugin")
+        found[name] = path.read_bytes()
+    return found
+
+
+def _identity(tree):
+    said = []
+    for name, otherwise in zip(("user.name", "user.email"), NOBODY):
+        done = subprocess.run(
+            ["git", "-c", f"safe.directory={tree}", "-C", str(tree), "config", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        said.append(done.stdout.strip() or otherwise)
+    return said
+
+
+def _commit(context, directory, kept):
+    """One commit of what was kept on the run's base, in ``directory``/repo.git; returns ``(commit, measured)``."""
+    base, tree = context.fixed["tree"], context.runner["tree"]
+    repository = directory / "repo.git"
+    shutil.rmtree(repository, ignore_errors=True)
+    _beside(repository, tree, "--bare")
+    patches, files, measured, lines = [], {}, [], []
+    for held_one in kept:
+        item = held_one["candidate"]
+        outputs = context.items("patch")[item]["outputs"]
+        if "patch" in outputs:
+            patches.append(context.output("patch", "patch", item))
+        if "measured" in outputs:
+            directory_ = context.output("patch", "measured", item)
+            mine = _measured(directory_)
+            for name, data in mine.items():
+                source = str((directory_ / "accepted" / name).relative_to(context.out))
+                said = {"candidate": item, "path": name, "source": source, "sha256": state.digest_bytes(data)}
+                measured.append(said)
+            files |= mine
+        lines.append(f"- {item}")
+    made = _tree_of(repository, base, patches, files)
+    name, email = _identity(tree)
+    env = os.environ.copy()
+    for role in ("AUTHOR", "COMMITTER"):
+        env.setdefault(f"GIT_{role}_NAME", name)
+        env.setdefault(f"GIT_{role}_EMAIL", email)
+        env[f"GIT_{role}_DATE"] = context.records.run()["log"][0]["at"]  # the same run makes the same commit
+    message = "feat(shepherd): keep what a run measured as faster\n\n" + "\n".join(lines) + "\n"
+    commit = _git(repository, "commit-tree", made, "-p", base, "-F", "-", env=env, data=message.encode())
+    _git(repository, "update-ref", "refs/heads/next", commit)
+    state.provider.put(directory / "next.diff", _git(repository, "diff", "--no-renames", base, commit) + "\n")
+    return commit, measured
+
+
+def _decided(context, decisions, round_):
+    """What has been judged up to this round, one entry a candidate, and which of what was rolled back before this
+    round did again, with what had changed."""
+    found = state.read_json(context.output("discover", "candidates"))
+    now = basis(context)
+    before = context.after["decided"] if context.after else []
+    entries, retried, seen = [], [], []
+    for item, decision in decisions.items():
+        entry = _earlier(context, item, found[item]) if context.after else None
+        if entry:
+            seen.append(entry)
+        if entry and entry["basis"] == now:  # held: what was said then stands
+            entries.append(entry)
+            continue
+        if entry and entry["destination"] == "rolled_back":
+            changed = [name for name in now if now[name] != entry["basis"].get(name)]
+            retried.append({"candidate": item, "round": entry["round"], "changed": changed})
+        if decision["destination"] != "not_tried":
+            said = {"candidate": item, "key": key_of(found[item]), "round": round_, "basis": now}
+            entries.append(said | {name: decision[name] for name in ("destination", "reason")})
+    return entries + [e for e in before if e not in seen], retried
+
+
+def write(context, complete):
+    """Leave in the run's next/ what comes after it. ``complete``: it reached the end with everything confirmed. A run
+    that another one went on from keeps what that one took over."""
+    directory = context.out / "next"
+    if (directory / "taken.json").exists():
+        return
+    directory.mkdir(exist_ok=True)
+    run = context.records.run()
+    round_ = run.get("round", 1)
+    said = {"schema": SCHEMA, "kind": "none", "round": round_, "why": ""}
+    if not complete:
+        said["why"] = "the run did not end with everything confirmed: resume it first"
+    else:
+        decisions = context.record("decide")[0]["facts"]["candidates"]
+        kept = state.read_json(context.output("decide", "kept"))["kept"]
+        untried = sorted(item for item, d in decisions.items() if d["destination"] == "not_tried")
+        decided, retried = _decided(context, decisions, round_)
+        run["retried"] = retried
+        said |= {
+            "base_commit": context.fixed["tree"],
+            "sample": context.facts("sample")["sample"],
+            "target": {name: context.config[name] for name in ("workload", "concurrency", "goal")},
+            "used": run["used"],
+            "limits": context.config["limits"],
+            "decided": decided,
+            "not_tried": untried,
+        }
+        config = context.config | {"runner": str(directory / "runner.json")}
+        runner = state.read_json(context.runner_file)
+        if kept:
+            commit, measured = _commit(context, directory, kept)
+            patches = [
+                {"candidate": k["candidate"], "patch": k["patch"], "sha256": k["sha256"]}
+                for k in kept
+                if "patch" in k
+            ]
+            said |= {"kind": "merge", "commit": commit, "patches": patches, "measured": measured}
+            config |= {"base_commit": commit, "sample": "new", "again": False}
+            runner["tree"] = str(directory / "approved")
+        elif untried:
+            record, attempt = context.record("discover")
+            found = attempt / record["outputs"]["candidates"]["path"]
+            said |= {"kind": "continue"}
+            said["candidates"] = {
+                "path": str(found.relative_to(context.out)),
+                "sha256": record["outputs"]["candidates"]["sha256"],
+            }
+            config |= {"base_commit": context.fixed["tree"], "sample": said["sample"], "again": False}
+        else:
+            said["why"] = "nothing was kept and nothing is left untried"
+        if said["kind"] != "none":
+            state.write_json(directory / "flow.json", config)
+            state.write_json(directory / "runner.json", runner)
+    state.write_json(directory / "next.json", said)
+    run["next"] = state.digest(directory / "next.json")
+    context.records.save_run(run)
+
+
+def command(run_directory):
+    at = Path(run_directory) / "next/flow.json"
+    return f"python3 -m discover.flow --config {at} --out <a new directory> --after {run_directory}"
+
+
+def _approval(previous, said):
+    """A person's record of yes, held to the commit and the patches."""
+    path = previous / "next/approval.json"
+    asked = {"commit": said["commit"], "patches": [p["sha256"] for p in said["patches"]]}
+    how = (
+        f"read {previous / 'next/next.diff'} and write {path} as "
+        f"{json.dumps(asked | {'by': '<who>', 'why': '<why>'})}"
+    )
+    if not path.is_file() or path.is_symlink():
+        raise Refused(f"this round waits for a person: {how}")
+    try:
+        record = state.read_json(path)
+        wrong = [name for name in ("commit",) if record[name] != asked[name]]
+        wrong += [] if sorted(record["patches"]) == sorted(asked["patches"]) else ["patches"]
+        wrong += [name for name in ("by", "why") if not str(record[name]).strip()]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refused(f"{path} cannot be read ({type(error).__name__}: {error}): {how}") from error
+    if wrong:
+        raise Refused(f"{path} is wrong or lacks {', '.join(wrong)}: {how}")
+    return record
+
+
+def _approved_tree(previous, said):
+    """Make the same tree once more from the base and the patches, and check the approved commit out."""
+    directory = previous / "next"
+    repository, approved = directory / "repo.git", directory / "approved"
+    patches, files = [], {}
+    for held_one in said["patches"]:
+        path = previous / held_one["patch"]
+        if state.digest(path) != held_one["sha256"]:
+            raise Refused(f"{path} is not the patch the run kept")
+        patches.append(path)
+    for held_one in said["measured"]:
+        path = previous / held_one["source"]
+        if path.is_symlink() or state.digest(path) != held_one["sha256"]:
+            raise Refused(f"{path} is not the measurement the run kept")
+        files[held_one["path"]] = path.read_bytes()
+    made = _tree_of(repository, said["base_commit"], patches, files)
+    if made != _git(repository, "rev-parse", f"{said['commit']}^{{tree}}"):
+        raise Refused("the commit is not the run's base with the patches it kept")
+    if not approved.is_dir():
+        part = directory / "approved.part"
+        shutil.rmtree(part, ignore_errors=True)
+        _beside(part, repository)
+        _git(part, "checkout", "-q", "--detach", said["commit"])
+        part.rename(approved)
+    changed = _git(
+        approved, "status", "--porcelain", "--untracked-files=no"
+    )  # trusted_tree looks at what was added
+    if _git(approved, "rev-parse", "HEAD") != said["commit"] or changed:
+        raise Refused(f"{approved} is not the approved commit as it was checked out")
+
+
+def follow(previous, config, out, resume):
+    """What the round in ``out`` takes over from the run in ``previous``; raises Refused where it may not start."""
+    previous, out = Path(previous).resolve(), Path(out).resolve()
+    if out == previous or previous in out.parents:
+        raise Refused("a round has a directory of its own, not the earlier run's or one below it")
+    path = previous / "next/next.json"
+    try:
+        run = state.read_json(previous / "flow.json")
+        if not path.is_file() or state.digest(path) != run["next"]:
+            raise Refused(f"{path} is not what that run wrote")
+        said = state.read_json(path)
+    except (OSError, ValueError, KeyError) as error:
+        raise Refused(f"{previous} holds no run that ended: {type(error).__name__}: {error}") from error
+    if said["kind"] == "none":
+        raise Refused(f"nothing comes after that run: {said['why']}")
+    round_ = said["round"] + 1
+    if round_ > config["limits"]["rounds"]:
+        raise Refused(
+            f"limits.rounds is {config['limits']['rounds']} and this would be round {round_}: raise it in the "
+            "configuration to go on"
+        )
+    other = [name for name, value in said["target"].items() if config[name] != value]
+    wanted = {"base_commit": said["commit" if said["kind"] == "merge" else "base_commit"]}
+    wanted["sample"] = "new" if said["kind"] == "merge" else said["sample"]
+    other += [name for name, value in wanted.items() if config.get(name) != value]
+    if other:
+        raise Refused(f"the configuration differs from the round that comes after in: {', '.join(other)}")
+    taken = previous / "next/taken.json"
+    holder = Path(state.read_json(taken)["out"]) if taken.is_file() else None
+    if holder and holder != out and (holder / "flow.json").is_file():  # one that never started holds nothing
+        raise Refused(f"one run has one next round, and {holder} went on from it")
+    if resume and holder != out:
+        raise Refused(f"{out} is not a round that went on from {previous}")
+    if said["kind"] == "merge":
+        _approval(previous, said)
+        _approved_tree(previous, said)
+    state.write_json(taken, {"out": str(out)})
+    after = {name: said[name] for name in ("kind", "decided", "used")}
+    after |= {"round": round_, "previous": str(previous), "sha256": run["next"]}
+    after["raised"] = sorted(n for n, v in config["limits"].items() if v != said["limits"].get(n))
+    if said["kind"] == "continue":
+        after["candidates"] = said["candidates"] | {"path": str(previous / said["candidates"]["path"])}
+    return after

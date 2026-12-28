@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from discover import new_sample  # noqa: E402
-from discover.flow import engine, rehearse, state  # noqa: E402
+from discover.flow import engine, rehearse, rounds, state  # noqa: E402
 from discover.flow.stages import stages  # noqa: E402
 from discover.trusted_tree import declare  # noqa: E402
 
@@ -25,6 +25,12 @@ def arguments(argv):
     parser.add_argument("--out", required=True, type=Path, help="the run's directory")
     parser.add_argument("--config", type=Path, help="flow.json")
     parser.add_argument("--resume", action="store_true", help="go on with the run in --out")
+    parser.add_argument(
+        "--after",
+        type=Path,
+        metavar="RUN",
+        help="the round that comes after that run, with its next/flow.json",
+    )
     parser.add_argument(
         "--allow-new-programs",
         action="store_true",
@@ -47,6 +53,8 @@ def arguments(argv):
         parser.error("give --config, or --rehearse which writes its own")
     if args.broken and not args.rehearse:
         parser.error("--break is for a rehearsal")
+    if args.after and args.rehearse:
+        parser.error("--after goes with the --config that run left in next/")
     if "sample" in args.redo:  # a sample is taken again only where ① is asked again for one
         args.redo.append("preflight")
     args.faults = {}
@@ -88,8 +96,7 @@ def load(path):
         counted = type(model) is dict and set(model) == set(MODEL_LIMITS)
         counted = counted and all(type(model[n]) is int and model[n] >= 0 for n in MODEL_LIMITS)
         wrong += [] if counted else [f"limits.model (needs {', '.join(MODEL_LIMITS)})"]
-        # a second round would analyse a tree that holds generated patches, and analysing a tree imports it here
-        wrong += [] if limits["rounds"] == 1 else ["limits.rounds (this version runs one round)"]
+        wrong += [] if type(limits["rounds"]) is int and limits["rounds"] >= 1 else ["limits.rounds"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise engine.Refused(f"the configuration cannot be read: {type(error).__name__}: {error}") from error
     if wrong:
@@ -104,6 +111,7 @@ def main(argv=None):
             setup = args.setup or args.out.with_name(args.out.name + ".setup")
             args.config = rehearse.set_up(setup, args.tree, args.faults)
         config = load(args.config)
+        after = rounds.follow(args.after, config, args.out, args.resume) if args.after else None
         try:
             runner = new_sample.settings_of(config["runner"])
         except new_sample.Stop as stop:
@@ -113,6 +121,8 @@ def main(argv=None):
             "runner": state.digest(config["runner"]),
             "tree": engine.tree_commit(runner["tree"]),
         }
+        if after:
+            fixed["after"] = after["sha256"]
         pinned = config.get("base_commit")
         if not pinned and not runner.get("rehearsal"):
             raise engine.Refused(
@@ -136,6 +146,7 @@ def main(argv=None):
             fixed,
             args.faults,
         )
+        context.after = after
         ended = engine.run(
             stages(),
             context,
@@ -145,7 +156,7 @@ def main(argv=None):
             redo=args.redo,
             until=args.until,
         )
-    except engine.Refused as refused:
+    except (engine.Refused, rounds.Refused) as refused:
         print(f"refused: {refused}", file=sys.stderr)
         return engine.REFUSED
     print(f"report: {context.out / 'report.md'}", flush=True)

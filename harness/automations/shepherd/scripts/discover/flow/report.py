@@ -1,6 +1,6 @@
 """report.md and report.json of a run, made from its records alone."""
 
-from discover.flow import state
+from discover.flow import rounds, state
 from discover.flow.interface import FAILED, JUDGED, PASSED
 
 ENDED = {0: "complete", 1: "stopped", 3: "complete, with something not confirmed"}
@@ -62,6 +62,14 @@ def collect(records, stages, ended, reached):
                 said["candidates"][item]["destination"] = decision["destination"]
     # what a person did to the run: every start after the first, and what it was allowed
     said["interventions"] = run["log"][1:]
+    said["round"] = run.get("round", 1)
+    said |= {name: run[name] for name in ("carried", "after", "retried") if run.get(name)}
+    following = records.out / "next/next.json"
+    if following.is_file():
+        after = state.read_json(following)
+        said["next"] = {name: after[name] for name in ("kind", "why", "commit") if after.get(name)}
+        if after["kind"] != "none":
+            said["next"]["command"] = rounds.command(records.out)
     return said
 
 
@@ -71,6 +79,20 @@ def markdown(said):
     lines += [f"Machines started: {used['machine_starts']}. Card hours: {used['card_hours']:.2f}.", ""]
     if model := used.get("model"):
         lines += ["Model: " + ", ".join(f"{name} {value:.0f}" for name, value in model.items()) + ".", ""]
+    if carried := said.get("carried"):
+        lines += [
+            f"Round {said['round']}, after {said['after']['previous']}. Carried over and counted above: "
+            f"{carried['machine_starts']} machines, {carried['card_hours']:.2f} card hours, and the model's use.",
+            "",
+        ]
+        if raised := said["after"]["raised"]:
+            lines += [f"Limits other than the round before had: {', '.join(raised)}.", ""]
+    for again in said.get("retried", []):
+        lines += [
+            f"{again['candidate']} was rolled back in round {again['round']} and was tried again: "
+            f"the {', the '.join(again['changed'])} changed.",
+            "",
+        ]
     lines += ["## Stages", "", "| Stage | Status | Attempt | Why it stopped |", "| --- | --- | --- | --- |"]
     for row in said["stages"]:
         why = f"{row['reason']} at {row['step']}" if row.get("reason") else ""
@@ -105,6 +127,19 @@ def markdown(said):
         for _, _, key in SCHEMA_FILES:
             if place := said["candidates"].get(item, {}).get(key):
                 lines.append(f"- {key.replace('_', ' ')}: {place}")
+    if following := said.get("next"):
+        lines += ["", "## Next round", ""]
+        if following["kind"] == "merge":
+            lines.append(
+                f"What was kept is commit {following['commit']} (next/next.diff). A new sample is taken on it, after a "
+                "person's record of yes in next/approval.json."
+            )
+        elif following["kind"] == "continue":
+            lines.append("Candidates are left over the limit: the same sample and list are gone on with.")
+        else:
+            lines.append(f"None: {following['why']}.")
+        if "command" in following:
+            lines += ["", f"    {following['command']}"]
     if said["interventions"]:
         lines += ["", "## What a person did", ""]
         for entry in said["interventions"]:
