@@ -2,22 +2,26 @@
 
     python3 -I -B machine.py JOB OUT --tree AKLR [--programs FILE] [--shared DIR]...
 
-JOB is job.json of the stage's job directory: {"candidates": {name: {"patch", "record"?, "chain"}}, "goal", "workload",
-"concurrency", "sample": {"manifest", "plan"?, "registered"?}}, its paths below that directory. "registered" is the
-runner's file of models e2e.yaml does not have, where the workload is one of those; the recipes it names are beside it.
-"plan" is the sample's: a workload that resolves here to another one than was sampled is not run. The weights are those
-of HF_HUB_CACHE. OUT gets what flow/stages/card.py lists.
+JOB is job.json of the stage's job directory: {"candidates": {name: {"patch", "record"?, "chain"} or
+{"measure_plan"}}, "goal", "workload", "concurrency", "sample": {"manifest", "plan"?, "registered"?},
+"image_ref"?, "sites"?}, its paths below that directory. "image_ref" and "sites", {name: {contract:
+function}}, come with a candidate to be measured. "registered" is the runner's file of models e2e.yaml does
+not have, where the workload is one of those; the recipes it names are beside it. "plan" is the sample's: a
+workload that resolves here to another one than was sampled is not run. The weights are those of HF_HUB_CACHE.
+OUT gets what flow/stages/card.py lists.
 
 The order, each step only after the one before:
 
-1. isolation_check.json. A shared disk here is each network file system of the mount table but the one the weights
-   are read from, a mount point below another one on its own, and each directory --shared adds (the runner's programs.card
-   is where to say them). The environment and the disk of the machine hold no credential (git_settings() says what counts
-   as none among git's own variables), the weights are read-only, nothing a shut-in process reads or writes is on a
-   shared disk, and such a process (shut.py) reaches neither the network nor the cluster, reads nothing outside and
-   neither reads, lists nor writes any shared disk. One that does not hold: the file says so and no server is
-   started. That the machine is one-time, is deleted afterwards and is seen gone, and how much is fetched back, is for
-   the runner to hold: it owns the machine.
+1. isolation_check.json. A shared disk here is each network file system of the mount table but the one the
+   weights are read from, a mount point below another one on its own, and each directory --shared adds (the
+   runner's programs.card is where to say them). The mount table does not tell a shared disk that holds the
+   weights and has no mount point below it from one that only holds the weights: --shared has to name such a
+   disk. The environment and the disk of the machine hold no credential (git_settings() says what counts as
+   none among git's own variables), the weights are read-only, nothing a shut-in process reads or writes is on
+   a shared disk, and such a process (shut.py) reaches neither the network nor the cluster, reads nothing
+   outside and neither reads, lists nor writes any shared disk. One that does not hold: the file says so and
+   no server is started. That the machine is one-time, is deleted afterwards and is seen gone, and how much is
+   fetched back, is for the runner to hold: it owns the machine.
    Where the container may mount, the network file systems are covered and the shut-in process cannot see them. Where
    it may not (AppArmor's docker-default), they are not, and the record says what is left under "residual".
 2. The install of the unchanged checkout, the fetch of the load client, and one run of the workload on that checkout,
@@ -29,6 +33,10 @@ The order, each step only after the one before:
    (crosscheck.py): the memory of the version with the change against the cards' readings and against step 2's server,
    and results.json against the client's own files and the time the run took; a comparison that does not add up is
    marked "unverified" and judges nothing.
+   A candidate that only lacks a measurement has no patch. Its sealed plan is measured shut in (supplement/measure.py
+   run), OUT/measured/<name> gets results.json and the accepted schema files the results name, and where there is one,
+   plan.py cards them as a schema change and B holds them. Where there is none, no server is started and the card record
+   says why.
 4. combined.json, where two or more candidates gained on their own.
 
 With no candidate, step 2 has no run that compiles beforehand, and the workload on the unchanged checkout is run once,
@@ -40,10 +48,10 @@ leaves the next nothing: compiled kernels, the load client, a home. What is take
 sandbox.publish's rules before it is read. It is still the word of a machine that ran the patch, and the runner reads it
 as that.
 
---programs: {"install", "fetch", "resolve", "warm", "shut", "job", "judge", "measure", "watch": [words]} in place of
-the tree's own, {"homes": [...]} for where credentials are looked for, {"shared": [...]} as --shared, and {"mounts":
-[[mount point, file system type], ...]} read as part of the mount table, for a rehearsal. Every record then says
-"stand_in": true, and a real run takes none of them."""
+--programs: {"install", "fetch", "resolve", "warm", "shut", "job", "judge", "measure", "kernels", "watch":
+[words]} in place of the tree's own, {"homes": [...]} for where credentials are looked for, {"shared": [...]}
+as --shared, and {"mounts": [[mount point, file system type], ...]} read as part of the mount table, for a
+rehearsal. Every record then says "stand_in": true, and a real run takes none of them."""
 
 import argparse
 import ctypes
@@ -767,14 +775,25 @@ class Machine:
 
     # 3. one candidate
 
-    def tree_with(self, name, patches):
-        """A copy of the checkout with ``patches`` applied, which what is shut in reads and does not write."""
+    def tree_with(self, name, patches, schemas=None):
+        """A copy of the checkout with ``patches`` applied and the files of ``schemas``, {path in the tree:
+        (digest, file)}, put there, which what is shut in reads and does not write."""
         made = self.trusted / name
         shutil.copytree(self.tree, made, symlinks=True)
         for patch in patches:
             self.run(
                 f"apply-{name}", ["git", "-c", f"safe.directory={made}", "-C", made, "apply", patch], SHORT_S
             )
+        for path, (_, file) in (schemas or {}).items():
+            target, held = made / path, self.tree / path
+            if target.is_symlink() or not target.parent.resolve().is_relative_to(made.resolve()):
+                raise Broke(f"{path}: the tree has a link there")
+            if (target.read_bytes() if target.is_file() else None) != (
+                held.read_bytes() if held.is_file() else None
+            ):
+                raise Broke(f"a patch changes {path}, which a measured file replaces")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(file, target)
         return made
 
     def card_check(self, item, files, weights):
@@ -815,6 +834,10 @@ class Machine:
         if len(carded) != 1:
             raise Broke(f"the plan cards {len(carded)} questions of this patch")
         name, contract = carded[0], questions[carded[0]].get("contract")
+        return self.run_plan(item, plan, weights, carded)[name] | {"contract": contract}
+
+    def run_plan(self, item, plan, weights, names):
+        """{name: its verdict of judge.json} for the questions ``names`` of the card plan ``plan``, run shut in."""
         self.fresh()
         runs = self.work / f"card-{item}"
         job = self.words("job", sys.executable, "-B", self.card / "job.py")
@@ -830,10 +853,102 @@ class Machine:
         verdicts.unlink(missing_ok=True)
         judge = self.words("judge", sys.executable, "-I", "-B", self.card / "judge.py")
         self.run(f"judge-{item}", [*judge, "--plan", plan, "--runs", runs], SHORT_S)
-        verdict = (read(verdicts) or {}).get(name)
-        if not isinstance(verdict, dict):
-            raise Broke(f"no verdict of {name}")
-        return verdict | {"contract": contract}
+        said = read(verdicts) or {}
+        if missing := [name for name in names if not isinstance(said.get(name), dict)]:
+            raise Broke(f"no verdict of {', '.join(missing)}")
+        return {name: said[name] for name in names}
+
+    # a candidate that only lacks a measurement
+
+    def measure_entries(self, item, sealed):
+        """The sealed plan of a measurement (supplement/measure.py) run shut in on the card. OUT/measured/<item> gets
+        its results.json and, of accepted/, the files the results name, each as they name it. ({path in the tree:
+        (digest, file)}, the results)."""
+        entries = {one["schema"] for one in json.loads((sealed / "plan.json").read_bytes())["entries"]}
+        if not (image := self.job.get("image_ref")):
+            raise Broke("the job names no image (image_ref)")
+        self.fresh()
+        made = self.work / f"measured-{item}"
+        words = self.words(
+            "kernels", sys.executable, "-B", self.scripts / "discover/supplement/measure.py", "run"
+        )
+        words += ["--plan", str(sealed), "--tree", str(self.tree), "--image", image, "--out", str(made)]
+        try:
+            self.run(f"measured-{item}", self.shut(words, self.work), CARD_S, self.work, self.shut_env())
+        except Broke as broke:
+            print(broke, flush=True)  # results.json says how far it came
+        runs = self.take(made, f"measured-{item}")
+        try:
+            results = json.loads((runs / "results.json").read_bytes())  # a list, one result a schema file
+            names = [one["schema"] for one in results]
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            raise Broke("the measurement left no results") from None
+        if not isinstance(results, list) or not all(isinstance(name, str) for name in names):
+            raise Broke("the measurement's results are not a list of results")
+        out = self.out / "measured" / item
+        out.mkdir(parents=True)
+        shutil.copyfile(runs / "results.json", out / "results.json")
+        accepted = {}
+        for one in results:
+            if not (said := one.get("accepted")):
+                continue
+            name = one["schema"]
+            # the name is one the sealed plan has: nothing the run wrote is taken as a path of its own
+            if name not in entries or Path(name).is_absolute() or ".." in Path(name).parts:
+                raise Broke(f"an accepted file of no entry of the plan: {name}")
+            source = runs / "accepted" / name
+            if said.get("file") != name or said.get("tree") != name or not source.is_file():
+                raise Broke(f"{name}: the accepted file is not named or not there as the plan has it")
+            data = source.read_bytes()
+            if hashlib.sha256(data).hexdigest() != said.get("sha256"):
+                raise Broke(f"{name}: the accepted file is not the one the result names")
+            target = out / "accepted" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            accepted[name] = (said["sha256"], target)
+        return accepted, results
+
+    def card_of_schemas(self, item, sealed, accepted, weights):
+        """The verdicts of the questions plan.py cards of the accepted files, {question: verdict}."""
+        plan, reviewed = self.trusted / f"plan-{item}", self.trusted / f"reviewed-{item}.txt"
+        # what was reviewed before the machine are the frozen files; plan.py holds each accepted file to its frozen one
+        entries = json.loads((sealed / "plan.json").read_bytes())["entries"]
+        reviewed.write_text("".join(f"{one['sha256']}\n" for one in entries))
+        words = [
+            sys.executable,
+            "-I",
+            "-B",
+            self.card / "plan.py",
+            "--tree",
+            self.tree,
+            "--reviewed",
+            reviewed,
+        ]
+        words += [
+            "--schemas",
+            self.out / "measured" / item,
+            "--frozen",
+            sealed,
+            "--server",
+            sealed / "server.json",
+        ]
+        words += ["--out", plan, "--concurrency", self.job["concurrency"]]
+        for contract, function in sorted((self.job.get("sites") or {}).get(item, {}).items()):
+            words += ["--site", f"{contract}={function}"]
+        if manifest := (self.job.get("sample") or {}).get("manifest"):
+            words += ["--capture-manifest", self.path(manifest)]
+        try:
+            print(self.run(f"plan-{item}", words, SHORT_S), flush=True)
+        except Broke as broke:
+            raise Broke(f"no card plan: {broke}") from None
+        questions = (read(plan / "plan.json") or {}).get("questions") or {}
+        schemas = {name: said for name, said in questions.items() if said.get("kind") == "schema"}
+        if refused := {name: said["refused"] for name, said in schemas.items() if said.get("refused")}:
+            raise Broke(f"the plan refuses the accepted files: {json.dumps(refused)[:1000]}")
+        if not schemas:
+            raise Broke("the plan cards no question of the accepted files")
+        said = self.run_plan(item, plan, weights, sorted(schemas))
+        return {name: verdict | {"contract": schemas[name]["contract"]} for name, verdict in said.items()}
 
     def measure(self, label, b_tree, plan):
         """The workload on the checkout (A) and, where there is one, on ``b_tree`` (B); (results.json, the memory
@@ -885,9 +1000,9 @@ class Machine:
         return results | {"checked": crosscheck.CHECKED}, vram, logs
 
     def candidate(self, item, files, weights, plan):
-        patch = self.path(files["patch"])
-        digest = hashlib.sha256(patch.read_bytes()).hexdigest()
-        record = {"patch_sha256": digest, "stand_in": self.stand_in}
+        """Card and compare one candidate; ([(digest, patch)], {path in the tree: (digest, file)}) of what B held, for
+        the measurement of the ones together, or None where nothing was served."""
+        record = {"stand_in": self.stand_in}
         record["vram"] = {
             "fits": None,
             "steady_gb": None,
@@ -895,21 +1010,43 @@ class Machine:
             "kv_left_gb": None,
             "kv_needed_gb": None,
         }
-        verdict = self.card_check(item, files, weights)
-        outcome, calls = verdict.get("outcome"), served_calls(verdict)
+        patches, schemas = [], {}
+        if "patch" in files:
+            patch = self.path(files["patch"])
+            patches = [(hashlib.sha256(patch.read_bytes()).hexdigest(), patch)]
+            record["patch_sha256"] = patches[0][0]
+            verdicts = {item: self.card_check(item, files, weights)}
+        else:
+            sealed = self.trusted / f"measure-plan-{item}"
+            shutil.copytree(self.path(files["measure_plan"]), sealed, symlinks=True)
+            schemas, results = self.measure_entries(item, sealed)
+            if not schemas:
+                record["measure"] = why_not_accepted(results)
+                record["server_stopped"] = True  # no server was started
+                write(self.out / f"card/{item}.json", record)
+                return None
+            record["schemas"] = {path: digest for path, (digest, _) in schemas.items()}
+            verdicts = self.card_of_schemas(item, sealed, schemas, weights)
+        evidence = {
+            name: {"outcome": v.get("outcome"), "why": v.get("why"), "served_calls": served_calls(v)}
+            for name, v in verdicts.items()
+        }
         record["hit"] = {
-            "served": outcome in (SERVED, UNCHECKED) or calls > 0,
-            "evidence": {"outcome": outcome, "why": verdict.get("why"), "served_calls": calls},
+            "served": all(
+                e["outcome"] in (SERVED, UNCHECKED) or e["served_calls"] > 0 for e in evidence.values()
+            ),
+            "evidence": evidence[item] if "patch" in files else evidence,
         }
         # only a comparison that was made and found nothing above the engine's says so
-        record["precision"] = {"above_native": outcome != SERVED}
-        if outcome == SERVED:
-            b_tree = self.tree_with(f"tree-{item}", [patch])
+        passed = all(e["outcome"] == SERVED for e in evidence.values())
+        record["precision"] = {"above_native": not passed}
+        if passed:
+            b_tree = self.tree_with(f"tree-{item}", [patch for _, patch in patches], schemas)
             results, record["vram"], _ = self.measure(item, b_tree, plan)
-            write(self.out / f"compare/{item}.json", results | {"candidate": {"patches": [digest]}})
+            write(self.out / f"compare/{item}.json", results | {"candidate": in_b(patches, schemas)})
         record["server_stopped"] = True  # every group was killed by its run
         write(self.out / f"card/{item}.json", record)
-        return digest, patch
+        return patches, schemas
 
     # no candidate
 
@@ -960,20 +1097,24 @@ class Machine:
         # gain_of reads workload.measure, which is of the tree's benchmarks wherever these scripts were unpacked
         if (place := str(self.tree / "benchmarks")) not in sys.path:
             sys.path.append(place)
-        gained = []
-        for item, (digest, patch) in done.items():
+        patches, schemas, count = [], {}, 0
+        for item, (mine, files) in done.items():
             results = read(self.out / f"compare/{item}.json")
-            status = gain_of(results, self.job["goal"], [digest], self.stand_in)[0] if results else None
-            if status == "passed":
-                gained.append((digest, patch))
-        if len(gained) < 2:
+            digests = [digest for digest, _ in mine]
+            shas = {path: digest for path, (digest, _) in files.items()}
+            if not results or gain_of(results, self.job["goal"], digests, self.stand_in, shas)[0] != "passed":
+                continue
+            if clash := [
+                path for path, (digest, _) in files.items() if schemas.get(path, (digest,))[0] != digest
+            ]:
+                print(f"combined leaves {item} out: another changes {clash[0]} differently", flush=True)
+                continue
+            patches, schemas, count = patches + mine, schemas | files, count + 1
+        if count < 2:
             return
-        b_tree = self.tree_with("tree-combined", [patch for _, patch in gained])
+        b_tree = self.tree_with("tree-combined", [patch for _, patch in patches], schemas)
         results, record, _ = self.measure("combined", b_tree, plan)
-        write(
-            self.out / "combined.json",
-            results | {"candidate": {"patches": [digest for digest, _ in gained]}, "vram": record},
-        )
+        write(self.out / "combined.json", results | {"candidate": in_b(patches, schemas), "vram": record})
 
     def as_sampled(self, plan):
         """Broke where the workload resolved here is not the one the sample was taken of."""
@@ -1018,13 +1159,28 @@ class Machine:
         done = {}
         for item, files in sorted(self.job["candidates"].items()):
             try:
-                done[item] = self.candidate(item, files, weights, plan)
+                if held := self.candidate(item, files, weights, plan):
+                    done[item] = held
             except (Broke, OSError, ValueError, KeyError) as error:
                 print(f"{item}: no card record: {type(error).__name__}: {error}", flush=True)
         try:
             self.combined(done, plan)
         except (Broke, OSError, ValueError, KeyError) as error:
             print(f"no combined measurement: {type(error).__name__}: {error}", flush=True)
+
+
+def in_b(patches, schemas):
+    """What a comparison says B held beside what A held."""
+    said = {"patches": [digest for digest, _ in patches]}
+    return said | ({"schemas": {path: digest for path, (digest, _) in schemas.items()}} if schemas else {})
+
+
+def why_not_accepted(results):
+    """Why a measurement accepted no file, for whoever reads the card record; the stage judges by results.json."""
+    failed = {one.get("failed") for one in results}
+    first = next((name for name in ("did_not_run", "error", "speed", "baseline") if name in failed), None)
+    why = "; ".join(f"{one.get('schema')}: {one.get('why')}" for one in results)
+    return {"suggested": False, "failed": first, "why": why[:2000]}
 
 
 def served_calls(verdict):

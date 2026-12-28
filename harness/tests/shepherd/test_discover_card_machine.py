@@ -53,7 +53,8 @@ versions = [json.loads(Path(p).read_text()) for p in given("--version")]
 assert all(Path(v["checkout"], "aklr").is_dir() for v in versions)
 def changes(version):
     plugins = Path(version["checkout"]) / "aklr/plugins"
-    return [p.name for p in [*plugins.glob("routes/decode_q1.py"), *plugins.glob("rehearsal_*.py")]]
+    found = [*plugins.glob("routes/decode_q1.py"), *plugins.glob("rehearsal_*.py")]
+    return [p.name for p in [*found, *plugins.glob("routes/impls/*/*/stand_in.json")]]
 
 
 patched = [bool(changes(v)) for v in versions]
@@ -545,7 +546,7 @@ def test_the_two_that_gained_are_measured_together(tmp_path, monkeypatch):
     done = {}
     for name in "ab":
         digest = hashlib.sha256(patches[name].read_bytes()).hexdigest()
-        done[name] = (digest, patches[name])
+        done[name] = ([(digest, patches[name])], {})
         machine.write(made.out / f"compare/{name}.json", results(digest, 20))
     seen = []
 
@@ -557,13 +558,32 @@ def test_the_two_that_gained_are_measured_together(tmp_path, monkeypatch):
     made.combined(done, {})
     assert seen == [("combined", "A = 1\n", "B = 1\n")]
     said = json.loads((made.out / "combined.json").read_text())
-    assert said["candidate"] == {"patches": [done["a"][0], done["b"][0]]} and said["vram"] == {"fits": True}
+    digests = [done[name][0][0][0] for name in "ab"]
+    assert said["candidate"] == {"patches": digests} and said["vram"] == {"fits": True}
     assert (tree / "aklr/a.py").read_text() == "A = 0\n"  # the checkout itself is not touched
     # one that did not gain leaves nothing to put together
     (made.out / "combined.json").unlink()
-    machine.write(made.out / "compare/b.json", results(done["b"][0], 0))
+    machine.write(made.out / "compare/b.json", results(digests[1], 0))
     made.combined(done, {})
     assert not (made.out / "combined.json").exists() and len(seen) == 1
+    # measured files go beside the patches; of two that change one file differently, the later is left out
+    path, gained = "aklr/plugins/impls/x.json", {"c": "one\n", "d": "another\n"}
+    for name, text in gained.items():
+        file = tmp_path / f"{name}.json"
+        file.write_text(text)
+        done[name] = ([], {path: (hashlib.sha256(text.encode()).hexdigest(), file)})
+        said = results("", 20)
+        said["candidate"] = {"patches": [], "schemas": {path: done[name][1][path][0]}}
+        machine.write(made.out / f"compare/{name}.json", said)
+    seen.clear()
+    monkeypatch.setattr(
+        made, "measure", lambda label, b_tree, plan: seen.append((b_tree / path).read_text()) or ({}, {}, {})
+    )
+    shutil.rmtree(made.trusted / "tree-combined")
+    made.combined(done, {})
+    assert seen == ["one\n"]
+    said = json.loads((made.out / "combined.json").read_text())["candidate"]
+    assert said == {"patches": [digests[0]], "schemas": {path: done["c"][1][path][0]}}
     shutil.rmtree(made.base)
 
 
@@ -923,3 +943,127 @@ def test_the_log_being_written_is_followed_into_the_programs_own_logs(tmp_path, 
     ran.set()
     follower.join(10)
     assert not follower.is_alive() and target.read_text() == "starting\nready\n"
+
+
+# in place of `supplement/measure.py run`: it leaves what measured.json beside it says, as the run on the card would
+KERNELS = """
+import json, sys
+from pathlib import Path
+words = sys.argv[1:]
+given = lambda name: words[words.index(name) + 1]
+said = json.loads(Path(__file__).with_name("measured.json").read_text())
+assert given("--image") == said["image"] and Path(given("--plan"), "plan.json").is_file()
+assert Path(given("--tree"), "aklr").is_dir()
+out = Path(given("--out"))
+out.mkdir(parents=True)
+for name, text in said["files"].items():
+    (out / name).parent.mkdir(parents=True, exist_ok=True)
+    (out / name).write_text(text)
+"""
+THE_IMAGE = "registry/img@sha256:" + "d" * 64
+
+
+def to_be_measured(world, result=None, accepted=None):
+    """(job.json of one candidate that only lacks a measurement, the programs, HF_HUB_CACHE, the schema file's path,
+    the text the measurement accepts). ``result`` over what its results.json says; ``accepted``: the text it leaves
+    under accepted/, else the one it names."""
+    path, text = cards.schema_file()
+    frozen = json.loads(text)
+    for row in frozen["workloads"]:
+        for name in ("accuracy", "speedup", "microseconds"):
+            row.pop(name, None)
+    frozen = json.dumps(frozen)
+    at = world / "job"
+    plan = at / "inputs/c1/measure_plan"
+    cards.write(plan, {f"schemas/{path}": frozen})
+    rows = [{"m": m} for m in (4, 5, 6, 7, 8)]
+    entry = {"schema": path, "sha256": hashlib.sha256(frozen.encode()).hexdigest(), "rows": rows}
+    (plan / "plan.json").write_text(json.dumps({"entries": [entry]}))
+    server = {"server": cards.server_of(), "aiter": cards.SAMPLE_AITER}
+    (plan / "server.json").write_text(json.dumps(server))
+    (at / "inputs/sample").mkdir(parents=True)
+    env = {"launch": {"profile": {"env": {"HF_HUB_OFFLINE": "1"}}}}
+    (at / "inputs/sample/manifest.json").write_text(json.dumps(env))
+    job = {
+        "candidates": {"c1": {"measure_plan": "inputs/c1/measure_plan"}},
+        "goal": {"metric": "total_token_throughput", "repeats": 1, "points": [4]},
+        "workload": "w",
+        "concurrency": 4,
+        "sample": {"manifest": "inputs/sample/manifest.json"},
+        "image_ref": THE_IMAGE,
+        "sites": {"c1": {"gemm@1.0": "sglang.srt.model.Model.moe"}},
+    }
+    (at / "job.json").write_text(json.dumps(job))
+    said = {"contract": "gemm@1.0", "schema": path, "rows": rows, "suggested": True, "failed": "", "why": ""}
+    said["native_check"] = [{"said": {"status": "same"}}]
+    said["accepted"] = {
+        "file": path,
+        "tree": path,
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "rows": rows,
+    }
+    said |= result or {}
+    said = {name: value for name, value in said.items() if value is not None}
+    files = {"results.json": json.dumps([said]), f"accepted/{path}": accepted or text}
+    programs, hub = stand_ins(world)
+    (world / "stand_kernels.py").write_text(KERNELS)
+    (world / "measured.json").write_text(json.dumps({"image": THE_IMAGE, "files": files}))
+    program = json.loads(programs.read_text())
+    program["kernels"] = [sys.executable, "-B", str(world / "stand_kernels.py")]
+    programs.write_text(json.dumps(program))
+    return at / "job.json", programs, hub, path, text
+
+
+def machine_of(world, job, programs, hub):
+    """(exit code, what it printed, OUT)."""
+    env = {name: value for name, value in os.environ.items() if not machine.shut.CREDENTIAL.search(name)}
+    env |= {"HF_HUB_CACHE": str(hub), "PYTHONPATH": os.pathsep.join([str(world / "image"), str(REPO)])}
+    env |= git_of("safe.directory", "*")
+    words = command_of(world, job, world / "out", programs)
+    done = subprocess.run(words, capture_output=True, text=True, timeout=900, env=env)
+    return done.returncode, done.stdout + done.stderr, world / "out"
+
+
+def test_a_candidate_that_lacks_a_measurement_is_measured_carded_and_compared(real_world):
+    job, programs, hub, path, text = to_be_measured(real_world)
+    code, said, out = machine_of(real_world, job, programs, hub)
+    assert code == 0, said
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    assert (out / "card/c1.json").is_file(), said
+    record = json.loads((out / "card/c1.json").read_text())
+    assert record["schemas"] == {path: digest} and "patch_sha256" not in record, record
+    assert record["hit"]["served"] is True and record["precision"] == {"above_native": False}, (record, said)
+    assert record["vram"]["fits"] is True and record["server_stopped"] is True, record
+    compared = json.loads((out / "compare/c1.json").read_text())
+    assert compared["candidate"] == {"patches": [], "schemas": {path: digest}}
+    assert (out / "measured/c1/accepted" / path).read_text() == text
+    assert json.loads((out / "measured/c1/results.json").read_text())[0]["accepted"]["sha256"] == digest
+
+
+def test_where_no_file_is_accepted_no_server_is_started(world):
+    lost = {"suggested": False, "failed": "speed", "why": "1.01x", "accepted": None}
+    job, programs, hub, path, _ = to_be_measured(world, lost)
+    code, said, out = machine_of(world, job, programs, hub)
+    assert code == 0, said
+    record = json.loads((out / "card/c1.json").read_text())
+    assert record["measure"] == {"suggested": False, "failed": "speed", "why": f"{path}: 1.01x"}, record
+    assert record["server_stopped"] is True and "hit" not in record
+    assert not (out / "compare").exists() and not (out / "measured/c1/accepted").exists()
+    assert not list((out / "logs").glob("card-*")) and not list((out / "logs").glob("measure-*"))
+
+
+@pytest.mark.parametrize(
+    "result, accepted, said",
+    [
+        ({}, "something else", "is not the one the result names"),
+        ({"schema": "aklr/plugins/impls/other.json"}, None, "no entry of the plan"),
+        ({"accepted": {"file": "../x", "tree": "../x", "sha256": "0"}}, None, "is not named or not there"),
+    ],
+    ids=["other bytes", "another name", "a path of its own"],
+)
+def test_an_accepted_file_that_is_not_the_named_one_is_not_taken(world, result, accepted, said):
+    job, programs, hub, _, _ = to_be_measured(world, result, accepted)
+    code, printed, out = machine_of(world, job, programs, hub)
+    assert code == 0, printed
+    assert said in printed and not (out / "card/c1.json").exists(), printed
+    assert not (out / "measured/c1/accepted").exists() and not (out / "compare").exists()
