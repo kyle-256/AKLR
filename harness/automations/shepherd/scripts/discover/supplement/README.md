@@ -47,6 +47,11 @@ same place of the same operator, is a point of its own. A point's scalars are th
 their arguments. Where the sample does not give one of them as one value the point is `unkeyed` and says which: the
 contract's default stands in for none.
 
+A point that needs a kernel written (none is near, or the one there is too slow) carries `target`, what a writer of one
+starts from: the error bounds the contract holds each output to, what the sample launched there with which scalars and
+how long a launch and a step it took, the bytes any kernel has to read and write, and the tree's nearest kernels, each
+with what keeps it from serving. The triage of the flow keeps these points in `<candidate>.kernels.json`.
+
 ## The kernel has to replace what the sample ran
 
 A kernel as accurate as another implementation may be less accurate than the engine's, so an entry is measured only

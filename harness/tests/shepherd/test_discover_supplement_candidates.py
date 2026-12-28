@@ -364,3 +364,37 @@ def test_every_shape_the_sample_called_the_contract_with_is_a_point(tree, monkey
     assert "a is float16" in others[0]["why"]
     # what the sample launched for a shape is what that shape's own launches were
     assert [w["records"][0]["correlation"] for w in wanted] == [1, 2, 3, 5]
+
+
+def test_a_point_that_needs_a_kernel_says_what_a_writer_of_one_starts_from(tree, monkeypatch, tmp_path):
+    guarded = made(tree, GEMM, {"m": 64, "n": 50000, "k": 6144}, 1.8, source="GUARD = 50000\n")
+    narrow = made(tree, GEMM, {"m": 64, "n": 4096, "k": 1536}, 1.4, source="GUARD = 4096\n")
+    hold_made(tree, monkeypatch, GEMM, [narrow, guarded])
+    ranks = [
+        {"rank": 0, "launches": 4, "us": 40.0, "launches_per_step": 1.0, "us_per_step": 10.0, "share": 0.3},
+        {"rank": 1, "launches": 4, "us": 36.0, "launches_per_step": 1.0, "us_per_step": 9.0, "share": 0.2},
+    ]
+    items = {"h1": gemm_item(1, 46080, 6144) | {"time": {"ranks": ranks}}}
+    reviewed, evidence = diagnosed(tmp_path, gemm_row(), items, ["h1"])
+    measure, tries, [one] = candidates.classify(
+        tree, list(candidates.from_reviewed(tree, reviewed, evidence, []))
+    )
+    assert (measure, tries, one["tier"]) == ([], [], "write")
+    target = one["target"]
+    assert [bound["kind"] for bound in target["reference"]["error_bounds"]["out"]]
+    assert "Baseline" in target["reference"]["and"]
+    assert target["sample"] == {
+        "launched": ["aiter::gemm_a16w16"],
+        "scalars": {},
+        "time": [
+            {"item": "h1", "us_per_launch": 10.0, "launches_per_step": 1.0, "us_per_step": 10.0, "share": 0.3}
+        ],
+    }
+    # two bytes an element: a and b are read, out is written
+    assert target["bytes"] == {"read": 2 * (48 * 6144 + 46080 * 6144), "written": 2 * 48 * 46080}
+    first, second = target["nearest"]
+    assert (first["from"], second["from"]) == (guarded[0], narrow[0])
+    assert first["keeps_it_from_serving"] == ["n is 50000, not 46080", "its code writes 50000"]
+    assert first["measured"] == {"axes": {"m": 64}, "speedup": 1.8}
+    assert "k is 1536, not 6144" in second["keeps_it_from_serving"]
+    json.dumps(one)  # it goes into a file

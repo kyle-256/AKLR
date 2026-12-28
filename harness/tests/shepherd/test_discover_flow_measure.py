@@ -102,6 +102,7 @@ class Run:
         check = {"gate": ["{python}", str(fake / "gate.py")], "image": str(root / "image")}
         check |= {"image_ref": image_ref} if image_ref else {}
         self.runner, self.fixed = {"tree": str(tree), "check": check}, {"tree": "c" * 40}
+        self.config = {"workload": "m/mi355x/sglang/x", "concurrency": 8}
         self.redo, self.rehearsal, self.log = set(), False, lambda text: None
         command = ["python3", "-m", "sglang.launch_server", "--model-path", "${E2E_MODEL_PATH}"]
         manifest = {"workload": "m/mi355x/sglang/x", "launch": {"baseline": {"command": command}}}
@@ -156,9 +157,13 @@ def test_a_candidate_that_can_be_measured_takes_its_own_rows_on(tmp_path, monkey
 
 
 def test_points_that_need_a_kernel_do_not_hold_back_those_that_can_be_measured(tmp_path, monkeypatch):
-    said = Run(tmp_path, monkeypatch).to("triage", ("try", "write"))
+    run = Run(tmp_path, monkeypatch)
+    said = run.to("triage", ("try", "write"))
     assert (said.status, said.facts["class"]) == (PASSED, "measure")
     assert said.facts["to_write"] == [{"contract": "x@1.0", "axes": {"width": 64}}]
+    held = json.loads(run.output("triage", "kernels", "decode-Q1").read_text())
+    assert (held["candidate"], held["workload"], held["concurrency"]) == ("decode-Q1", "m/mi355x/sglang/x", 8)
+    assert [point["tier"] for point in held["points"]] == ["write"]
 
 
 def test_where_nothing_can_be_measured_now_the_missing_kernel_is_what_is_left(tmp_path, monkeypatch):

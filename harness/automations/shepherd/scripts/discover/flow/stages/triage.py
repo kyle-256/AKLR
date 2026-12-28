@@ -8,7 +8,8 @@ a call site and the runner names the image of the card's machine.
 
 Outputs of every candidate: "triage" (triage.json: {"class", "why", "handoff": the handoff's id or None, "points"}).
 Of a route also "case" (the handoff's directory: case.json and target.json), of one to be measured "points" (its rows of
-the listing), and of a kernel to write that was handed over "target", the kernel campaign's plugin target.
+the listing), and of a kernel to write that was handed over "target", the kernel campaign's plugin target. Of any with a
+point that needs a kernel also "kernels" (kernels.json): what a writer of each starts from (supplement/candidates.py).
 """
 
 import json
@@ -71,6 +72,8 @@ def lacked(context, out, job):
     for tier in ("measure", "try", "others"):
         for row in listed[tier]:
             said = {name: row.get(name) for name in ("contract", "axes", "dtypes", "attrs", "layout", "why")}
+            if "target" in row:
+                said["target"] = row["target"]
             for source in row["sources"]:
                 phase, _, question = source.partition(":")
                 points.setdefault((phase, question), []).append(said | {"tier": row.get("tier", tier)})
@@ -99,11 +102,10 @@ def judged(context, out, item, row, handed, points):
     place = routing.place(row, passed, tiers, held)
     measuring = place.kind == routing.MEASURE and place.reason == "unmeasured"
     not_now = measurable(context, out, item, row) if measuring else ""
-    to_write = [
-        {"contract": one["contract"], "axes": one["axes"]}
-        for one in listed
-        if one["tier"] in routing.NEEDS_WRITING
-    ]
+    lacking = [one for one in listed if one["tier"] in routing.NEEDS_WRITING]
+    to_write = [{"contract": one["contract"], "axes": one["axes"]} for one in lacking]
+    # a writer's starting point is a file of its own; the triage lists the points
+    listed = [{name: value for name, value in one.items() if name != "target"} for one in listed]
     if not_now and to_write:
         # nothing of it can be measured now, so what is left to do is the kernel
         place, measuring = routing.Place(routing.KERNEL, "kernel_missing", routing.KERNEL_LACKS), False
@@ -112,6 +114,11 @@ def judged(context, out, item, row, handed, points):
         facts["to_write"] = to_write
     state.write_json(out / f"{item}.json", facts | {"why": place.why, "points": listed})
     outputs = {"triage": f"{item}.json"}
+    if lacking:
+        where = {name: context.config[name] for name in ("workload", "concurrency")}
+        said = {"candidate": item, "call_site": row.get("call_site")} | where | {"points": lacking}
+        state.write_json(out / f"{item}.kernels.json", said)
+        outputs["kernels"] = f"{item}.kernels.json"
     if place.kind == routing.ROUTE:
         outputs["case"] = str(here.relative_to(out))
         return Outcome(PASSED, outputs=outputs, facts=facts)

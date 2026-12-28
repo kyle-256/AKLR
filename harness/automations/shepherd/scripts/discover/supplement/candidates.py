@@ -26,6 +26,10 @@ fallbacks for a missing point are only counted. Every status is read from --tree
 A checked question stands for every call its items hold, so each shape the sample called the contract with in the same
 way is a point of its own. Scalars are those the sample's calls passed, never the contract's defaults.
 
+A point that needs a kernel (faster, write) carries "target", what a writer of one starts from: the bounds the
+contract holds its outputs to, what the sample launched there and how long it took, the bytes any kernel has to read
+and write, and the kernels of the tree nearest to it, each with what keeps it from serving.
+
 What gets measured is decided by measuring: this list only says what is worth a card.
 """
 
@@ -55,6 +59,8 @@ NO_KERNEL = ("no_schema", "no_workload", "no_point_same_precision")
 WIRED = ("points_missing", "declined")
 # kernels of another size tried at a point, at most
 NEIGHBOURS = 3
+# kernels named as the nearest ones to a point that needs a kernel written
+CLOSEST = 3
 
 
 def checker():
@@ -329,6 +335,117 @@ def workload_at(contract, point, given):
     return contract.workload_for(point, {n: next(iter(given[n])) for n in present})
 
 
+def reference_of(contract, point):
+    """What a kernel's outputs are held to at the point."""
+    bounds = {}
+    for name, spec in contract.outputs.items():
+        if point.dtypes.get(name):
+            bounds[name] = [
+                ({"when": when} if when else {}) | bound.model_dump(mode="json")
+                for when, bound in spec.error_bounds
+            ]
+    floor = "no metric of error against the reference above the Baseline's, both measured on the card"
+    return {"error_bounds": bounds, "and": floor}
+
+
+def bytes_of(contract, point, side):
+    """The bytes of the tensors of one side (inputs or outputs) at the point: the least a kernel reads or writes."""
+    from aklr.core.contract.semantics import DTYPE_TRAITS
+    from aklr.core.contract.spec import TensorSpec
+
+    total = 0
+    for name, spec in side.items():
+        if isinstance(spec, TensorSpec) and point.dtypes.get(name):
+            # a 4-bit dtype is stored two values a byte, which its stored shape already counts
+            bits = max(DTYPE_TRAITS[point.dtypes[name]].bits, 8)
+            total += math.prod(contract.storage_shape_of(name, point)) * bits // 8
+    return total
+
+
+def closest(tree, contract, point, most=CLOSEST):
+    """The tree's kernels of the contract nearest the point, whether or not one could be tried there, each with what
+    keeps it from serving it."""
+    rows = var_axes(contract, point)
+    found = []
+    for path, schema in tree.schemas(contract):
+        if list(schema.var_axes) != list(rows):
+            continue
+        theirs = schema.point(rows)
+        passing = [w for w in schema.workloads if qualified(w)]
+
+        def off(workload):
+            return sum(
+                abs(math.log2(v / workload.axes[n])) for n, v in rows.items() if v and workload.axes[n]
+            )
+
+        beside = min(passing, key=off, default=None)
+        why, other_keys = [], 0
+        if theirs.attrs != point.attrs:
+            why.append("other attributes")
+        if theirs.layout_variant_name != point.layout_variant_name:
+            why.append("another layout")
+        why += [
+            f"{n} is {theirs.dtypes[n]}, not {d}" for n, d in point.dtypes.items() if d != theirs.dtypes[n]
+        ]
+        other_keys, far = len(why), 0.0
+        for name, value in point.axes.items():
+            if name in rows or theirs.axes[name] == value:
+                continue
+            why.append(f"{name} is {theirs.axes[name]}, not {value}")
+            if theirs.axes[name] > 0 and value > 0:
+                far += abs(math.log2(value / theirs.axes[name]))
+            if writes(schema.kernel, theirs.axes[name]):
+                why.append(f"its code writes {theirs.axes[name]}")
+        if not passing:
+            why.append("nothing of it passed here")
+        elif nearest(schema, rows) is None:
+            why.append("it passed at no size within a factor of 2 per axis of these")
+        said = {"from": path, "keeps_it_from_serving": why}
+        if beside:
+            said["measured"] = {"axes": dict(beside.axes), "speedup": beside.speedup}
+        # its own sizes first, then what was measured nearest these rows, then the faster
+        rank = (
+            other_keys,
+            far,
+            off(beside) if beside else math.inf,
+            -(beside.speedup if beside else 0),
+            path,
+        )
+        found.append((rank, schema.kernel.content_hash, said))
+    once = {}
+    for _, content, said in sorted(found, key=lambda x: x[0]):
+        once.setdefault(content, said)
+    return list(once.values())[:most]
+
+
+def target_of(tree, contract, point, one):
+    """What a writer of a kernel for the point starts from."""
+    records = one.get("records") or []
+    return {
+        "reference": reference_of(contract, point),
+        "sample": {
+            "launched": handoff.native_of(records).get("ops", []),
+            "scalars": {name: sorted(values) for name, values in one["scalars"].items()},
+            "time": one.get("native_time") or [],
+        },
+        "bytes": {
+            "read": bytes_of(contract, point, contract.inputs),
+            "written": bytes_of(contract, point, contract.outputs),
+        },
+        "nearest": closest(tree, contract, point),
+    }
+
+
+def time_of(item):
+    """What the sample spent in the launches of an item, on the rank that spent the most: a launch and a step."""
+    ranks = [r for r in ((item or {}).get("time") or {}).get("ranks") or [] if r.get("launches")]
+    if not ranks:
+        return None
+    top = max(ranks, key=lambda r: r.get("us") or 0)
+    said = {"item": str(item.get("id")), "us_per_launch": round((top.get("us") or 0) / top["launches"], 1)}
+    return said | {k: top[k] for k in ("launches_per_step", "us_per_step", "share") if k in top}
+
+
 def from_records(tree, directory):
     """Wanted points of AKLR's call records."""
     from aklr.core.contract.export import read_calls
@@ -432,6 +549,7 @@ def from_reviewed(tree, reviewed, evidence, left):
             continue
         covers = question.get("covers") or []
         items = list(handoff.items_of(evidence, covers))
+        held = {str(one.get("id")): one for one in items}
         for row in listed:
             members = list(members_of(items, row))
             if not any(axes == row["axes"] for axes, *_ in members):
@@ -450,6 +568,7 @@ def from_reviewed(tree, reviewed, evidence, left):
                     "covers": [item] if item else covers,
                     "records": records,
                     "unkeyed": why,
+                    "native_time": [t for i in ([item] if item else held) if (t := time_of(held.get(i)))],
                 }
 
 
@@ -500,6 +619,8 @@ def classify(tree, wanted, most=NEIGHBOURS):
         held["sources"] = sorted({*held["sources"], one["source"]})
         held["covers"] = sorted({*held["covers"], *one["covers"]})
         held["records"] = [*held.get("records", []), *one.get("records", [])]
+        times = [*held.get("native_time", []), *one.get("native_time", [])]
+        held["native_time"] = list({t["item"]: t for t in times}.values())
         held["unkeyed"] = held.get("unkeyed") or one.get("unkeyed")
         for name, values in one["scalars"].items():
             held["scalars"][name] = held["scalars"].get(name, set()) | values
@@ -542,6 +663,7 @@ def classify(tree, wanted, most=NEIGHBOURS):
                 why = f"the unmeasured rows there are written for other scalars: {elsewhere}"
                 others.append(said | {"tier": "other_scalars", "why": why[:200]})
         elif status == "not_qualified":
+            said["target"] = target_of(tree, contract, point, one)
             others.append(said | {"tier": "faster", "why": f"measured {found.get('speedup')}"})
         elif status in NO_KERNEL and (near := neighbours(tree, contract, point, most)):
             pinned = {n: v for n, v in point.axes.items() if n not in var_axes(contract, point)}
@@ -558,6 +680,7 @@ def classify(tree, wanted, most=NEIGHBOURS):
                 if beside := nearest(schema, var_axes(contract, point)):
                     row["nearby"].append({"axes": dict(beside[1].axes), "speedup": beside[1].speedup})
         elif status in NO_KERNEL:
+            said["target"] = target_of(tree, contract, point, one)
             others.append(said | {"tier": "write", "why": f"{status}, and no neighbouring kernel"})
         else:
             others.append(said | {"tier": status, "why": "neither a measurement nor a new point"})
