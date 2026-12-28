@@ -6,6 +6,7 @@ So that the tests of both can run in one pytest process, those two names are the
 this directory is imported or one of its tests runs: before and after, they, and these directories' places on
 sys.path, are as they were."""
 
+import importlib.util
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -48,4 +49,16 @@ def pytest_make_collect_report(collector):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item):
     with own_modules():
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def declared_tree():
+    """These tests read the checkout they are part of: they declare it, as a program started on it does."""
+    spec = importlib.util.spec_from_file_location("trusted_tree", HERE.parents[1] / "trusted_tree.py")
+    trusted = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trusted)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(trusted.DECLARED, "")
+        trusted.declare(HERE.parents[6])
         yield

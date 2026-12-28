@@ -94,14 +94,23 @@ def test_the_whole_chain_keeps_one_candidate_and_rolls_one_back(done):
 )
 def test_a_candidate_that_fails_a_stage_stops_alone(done, tmp_path, fault, stage, expected):
     place = copy_of(done, tmp_path)
-    rehearse(place, "--resume", "--redo", stage, "--break", fault)
+    unconfirmed = fault == "decide:restore"  # to the end, and something is left to be confirmed
+    rehearse(place, "--resume", "--redo", stage, "--break", fault, ends=3 if unconfirmed else 0)
     destination, reason = candidate(place, KEPT)
     assert destination == expected[0] and (not expected[1] or reason == expected[1])
     assert report(place)["decisions"]["kept"] == []
     assert candidate(place, "prefill-Q1")[0] == "kernel_target"  # the others went their way
-    if fault == "decide:restore":
+    if unconfirmed:
         decided = report(place)["decisions"]["candidates"][KEPT]
         assert decided["reason"] == "machine_not_seen_gone"
+        row = stages(place)["decide"]
+        assert (row["status"], row["level"], row["reason"]) == (
+            "failed",
+            "unconfirmed",
+            "machine_not_seen_gone",
+        )
+        assert "the machine was not seen to be gone" in row["error"]
+        assert "Why: machine_not_seen_gone." in (place / "run/report.md").read_text()
     attempts = {name: row["attempt"] for name, row in stages(place).items()}
     assert [attempts[name] for name in EARLY] == [1, 1, 1, 1]
     # mended, the stage is run again by name, what was before it is not
@@ -140,8 +149,10 @@ def test_a_fault_before_the_analysis_stops_the_run_there_and_goes_on_from_there(
     rows = stages(tmp_path)
     assert (rows[stage]["status"], rows[stage]["level"], rows[stage]["reason"]) == ("failed", "chain", reason)
     before = {name: row["attempt"] for name, row in rows.items() if row["status"] == "passed"}
-    # a sample whose measurements will not do is taken again; anything else goes on as it is
-    again = ["--redo", "preflight", "--redo", "sample"] if fault == "baseline:noisy" else []
+    # a sample whose measurements will not do is taken again, as the stop says; anything else goes on as it is
+    again = ["--redo", "sample"] if fault == "baseline:noisy" else []
+    if again:
+        assert "--resume --redo sample" in rows["baseline"]["error"]
     rehearse(tmp_path, "--resume", "--until", "baseline", *again)
     rows = stages(tmp_path)
     assert [rows[name]["status"] for name in ("preflight", "sample", "baseline")] == ["passed"] * 3
@@ -175,6 +186,52 @@ def test_a_limit_stops_before_a_machine_is_asked_for(tmp_path):
     rehearse(tmp_path, "--until", "baseline", ends=1)
     rows = stages(tmp_path)
     assert (rows["sample"]["reason"], report(tmp_path)["used"]["machine_starts"]) == ("limit_card_hours", 0)
+
+
+@pytest.mark.parametrize("fault", ["sample:admission", "card:precision", "compare:noise"])
+def test_a_fault_that_does_not_show_makes_the_rehearsal_fail(done, tmp_path, fault):
+    """Nothing is run again here, so what was asked to be broken is not: that must never read as a rehearsal passed."""
+    place = copy_of(done, tmp_path)
+    ran = rehearse(place, "--resume", "--break", fault, ends=4)
+    assert f"asked to break {fault}" in ran.stderr
+
+
+def test_every_fault_has_a_reason_its_stage_has_to_give():
+    from discover.flow import rehearse as setting
+    from discover.flow.stages import stages as made
+
+    assert set(setting.FAULTS) == {stage.name for stage in made()}
+    assert all(reason for faults in setting.FAULTS.values() for reason in faults.values())
+
+
+def test_a_tree_is_imported_only_at_a_declared_commit(tmp_path, monkeypatch):
+    from discover import trusted_tree
+
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=test", "-c", "user.email=test@invalid"]
+    (tmp_path / "aklr").mkdir()
+    (tmp_path / "aklr/__init__.py").write_text("")
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+        subprocess.run(git + command, check=True, capture_output=True)
+    monkeypatch.setenv(trusted_tree.DECLARED, "")
+    with pytest.raises(trusted_tree.NotBase, match="no commit is declared"):
+        trusted_tree.base_tree(tmp_path)
+    trusted_tree.declare(tmp_path)
+    assert trusted_tree.base_tree(tmp_path) == str(tmp_path.resolve())
+    # a change that was committed leaves the tree clean, and is still not the tree that was declared
+    (tmp_path / "aklr/added.py").write_text("")
+    for command in (["add", "-A"], ["commit", "-q", "-m", "more"]):
+        subprocess.run(git + command, check=True, capture_output=True)
+    trusted_tree.declare(tmp_path)  # what is declared stays
+    with pytest.raises(trusted_tree.NotBase, match="was started on"):
+        trusted_tree.base_tree(tmp_path)
+
+
+def test_a_tree_that_is_not_at_the_pinned_commit_is_not_run(done, tmp_path):
+    shutil.copytree(done / "setup", tmp_path / "setup", symlinks=True)
+    config = tmp_path / "setup/flow.json"
+    config.write_text(json.dumps(json.loads(config.read_text()) | {"base_commit": "0" * 40}))
+    ran = flow("--rehearse", "--out", tmp_path / "run", "--setup", tmp_path / "setup")
+    assert ran.returncode == 2 and "not at base_commit" in ran.stderr, ran.stderr[-2000:]
 
 
 def test_what_a_resumed_run_refuses(done, tmp_path):

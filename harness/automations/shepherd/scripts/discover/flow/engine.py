@@ -15,6 +15,8 @@ from pathlib import Path
 from discover.flow import report, state
 from discover.flow.interface import DESTINATIONS, FAILED, JUDGED, PASSED, Outcome, Stop
 
+# how a run ended, for whoever called: to the end with everything confirmed; stopped by a stage; not started; to the end
+# with something left unconfirmed (a candidate no stage could judge, a restore nothing shows)
 COMPLETE, STOPPED, REFUSED, UNFINISHED = 0, 1, 2, 3
 
 
@@ -185,28 +187,45 @@ class _Attempt:
         self.record["status"] = PASSED
         self.save()
 
+    def unconfirmed(self, reason, error, step):
+        self.record |= {
+            "status": FAILED,
+            "level": "unconfirmed",
+            "reason": reason,
+            "step": step,
+            "error": error,
+        }
+        self.save()
+
     def stopped(self, reason, step, error):
         self.record |= {"status": FAILED, "level": "chain", "reason": reason, "step": step, "error": error}
         self.save()
 
 
+# all of an earlier stage's word on a candidate that a later one may read: not only the files, what it said with them
+READ = ("status", "destination", "reason", "outputs", "facts")
+
+
 def _inputs(context, stage, earlier_items, item=None):
-    """What a stage, or a stage for one item, reads: {stage/output: digest}."""
+    """What a stage, or a stage for one item, reads: {stage/output or stage/facts: digest}."""
     found = {}
     for name in stage.needs:
         record, _ = context.record(name)
         if "table" in record:
             found[name] = state.digest_value(
-                {key: [e["status"], e["outputs"]] for key, e in sorted(record["items"].items())}
+                {key: [e[n] for n in READ] for key, e in record["items"].items()}
             )
             continue
+        found[f"{name}/facts"] = state.digest_value(record["facts"])
         for output, held in record["outputs"].items():
             found[f"{name}/{output}"] = held["sha256"]
         if record.get("candidates") is not None:
             found[f"{name}/candidates"] = state.digest_value(record["candidates"])
     if item is not None:
         for name in earlier_items:
-            for output, held in context.items(name)[item]["outputs"].items():
+            entry = context.items(name)[item]
+            found[f"{name}/facts"] = state.digest_value(entry["facts"])
+            for output, held in entry["outputs"].items():
                 found[f"{name}/{output}"] = held["sha256"]
     return found
 
@@ -231,7 +250,10 @@ def _whole(context, index, stage, programs, redo):
         attempt.record["facts"] = done.facts
         if done.items is not None:
             attempt.record["candidates"] = list(done.items)
-        attempt.passed()
+        if done.unconfirmed:
+            attempt.unconfirmed(*done.unconfirmed, stage.name)
+        else:
+            attempt.passed()
     except Stop as stop:
         attempt.stopped(stop.reason, stop.step, stop.error)
     except Exception:  # a fault of the stage itself: nothing of it can be trusted
@@ -344,7 +366,10 @@ def run(stages, context, fixed, resume=False, allow_new_programs=False, redo=(),
             record = _by_item(context, index, stage, programs, redo, candidates, earlier)
         else:
             record = _whole(context, index, stage, programs, redo)
-        if record["status"] != PASSED:
+        if record["status"] != PASSED and record["level"] == "unconfirmed":
+            context.log(f"{stage.label} {stage.name}: not confirmed: {record['error']}")
+            ended = UNFINISHED
+        elif record["status"] != PASSED:
             context.log(f"stopped at {stage.label} {stage.name}: {record['reason']} ({record['step']})")
             ended = STOPPED
             break

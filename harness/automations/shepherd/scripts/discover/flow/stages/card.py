@@ -103,6 +103,8 @@ class Card(ItemStage):
         if (machine / "combined.json").is_file():
             outputs["combined"] = "machine/combined.json"
         facts = {"machine_gone": bool(record.get("gone_verified"))}
+        if said and "server_stopped" in said:
+            facts["server_stopped"] = said["server_stopped"] is True
         if said is None or "card" not in outputs:
             return Outcome(FAILED, "no_card_record", "the card check", facts=facts)
         if said.get("stand_in") and not context.rehearsal:

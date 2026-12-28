@@ -884,6 +884,10 @@ def planted(tree, first=""):
     for directory in (tree / "aklr", tree / "aklr/core", package):
         (directory / "__init__.py").touch()
     (package / "registry.py").write_text(first + TREE)
+    # a tree whose Python this program imports has to be a clean checkout (discover/trusted_tree.py)
+    git = ["git", "-C", str(tree), "-c", "user.name=test", "-c", "user.email=test@invalid"]
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "tree"]):
+        subprocess.run(git + command, check=True, capture_output=True)
     return tree
 
 
@@ -903,6 +907,13 @@ def test_the_contracts_are_read_in_a_process_of_their_own(tmp_path):
         "exact@1.0": {"outputs": ["ids"], "optional": [], "written_in_place": [], "bounds": []},
     }
     assert loaded() == before
+
+
+def test_a_tree_with_a_change_in_it_is_not_read(tmp_path):
+    tree = planted(tmp_path / "tree")
+    (tree / "aklr/core/added.py").write_text("")
+    with pytest.raises(SystemExit, match="cannot be read"):
+        rank.facts_of(tree)
 
 
 def test_a_directory_that_is_no_tree_stops_it(tmp_path, capsys):

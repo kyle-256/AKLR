@@ -31,11 +31,14 @@ class Stop(Exception):
 @dataclass
 class Done:
     """How a stage of the whole run ended. ``outputs``: {name: path below the attempt's directory}; the engine holds
-    them to their digests from then on. ``items``: the candidates, from the stage that finds them."""
+    them to their digests from then on. ``items``: the candidates, from the stage that finds them. ``unconfirmed``:
+    ``(reason, what)`` where the stage did its work and something it has to be sure of is not: it is recorded as
+    failed, its outputs stand as what they are, and the run ends as one that leaves something to be confirmed."""
 
     outputs: dict = field(default_factory=dict)
     facts: dict = field(default_factory=dict)
     items: list | None = None
+    unconfirmed: tuple | None = None
 
 
 @dataclass

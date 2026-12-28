@@ -1262,6 +1262,10 @@ def main():
     parser.add_argument("traces", nargs="+")
     args = parser.parse_args()
     tree = Path(args.tree).resolve()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from discover.trusted_tree import declare
+
+    declare(tree)  # the tree named to this program is the one it may import
     framework = args.framework
     if args.sglang_version is None:
         if framework == "vllm":

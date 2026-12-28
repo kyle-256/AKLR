@@ -10,9 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from discover import new_sample  # noqa: E402
 from discover.flow import engine, rehearse, state  # noqa: E402
 from discover.flow.stages import stages  # noqa: E402
-from discover.trusted_tree import DECLARED  # noqa: E402
+from discover.trusted_tree import declare  # noqa: E402
 
 REPOSITORY = Path(__file__).resolve().parents[6]
+FAULT_IDLE = 4  # a rehearsal whose fault did not take effect
 GOAL = {"metric": "total_token_throughput", "repeats": 2, "max_noise": 0.05}
 METRICS = ("total_token_throughput", "p90_ttft_ms", "p90_tpot_ms")
 
@@ -42,6 +43,8 @@ def arguments(argv):
         parser.error("give --config, or --rehearse which writes its own")
     if args.broken and not args.rehearse:
         parser.error("--break is for a rehearsal")
+    if "sample" in args.redo:  # a sample is taken again only where ① is asked again for one
+        args.redo.append("preflight")
     args.faults = {}
     for said in args.broken:
         name, _, fault = said.partition(":")
@@ -97,11 +100,20 @@ def main(argv=None):
             "runner": state.digest(config["runner"]),
             "tree": engine.tree_commit(runner["tree"]),
         }
+        pinned = config.get("base_commit")
+        if not pinned and not runner.get("rehearsal"):
+            raise engine.Refused(
+                "a real run names the commit of its AKLR tree: base_commit in the configuration"
+            )
+        if pinned and pinned != fixed["tree"]:
+            raise engine.Refused(
+                f"the runner's tree is at {fixed['tree'][:12]}, not at base_commit {pinned[:12]}"
+            )
         # the programs this starts are run as modules of this package, and import only the tree the run is on
         os.environ["PYTHONPATH"] = os.pathsep.join(
             [str(rehearse.SCRIPTS), *filter(None, [os.environ.get("PYTHONPATH")])]
         )
-        os.environ[DECLARED] = fixed["tree"]
+        declare(runner["tree"], fixed["tree"])
         context = engine.Context(
             state.Records(args.out),
             config,
@@ -124,6 +136,11 @@ def main(argv=None):
         print(f"refused: {refused}", file=sys.stderr)
         return engine.REFUSED
     print(f"report: {context.out / 'report.md'}", flush=True)
+    order = [stage.name for stage in stages()]
+    if args.faults and ended != engine.STOPPED and (idle := rehearse.idle_faults(context, order, args.until)):
+        said = f"asked to break {', '.join(idle)} and nothing shows it: this rehearsal shows nothing"
+        print(said, file=sys.stderr)
+        return FAULT_IDLE
     return ended
 
 

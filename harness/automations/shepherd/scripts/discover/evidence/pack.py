@@ -367,6 +367,10 @@ def main(argv=None):
         "--evidence-only", action="store_true", help="write the evidence without prompts and checker"
     )
     args = ap.parse_args(argv)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from discover.trusted_tree import declare
+
+    declare(args.tree)  # the tree named to this program is the one it may import
     args.tree = args.tree.resolve()
     # the source directories keep their links until the check has seen where they lead
     args.aiter, args.framework_source = args.aiter.absolute(), args.framework_source.absolute()

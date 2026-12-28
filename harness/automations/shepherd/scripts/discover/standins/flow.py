@@ -8,6 +8,7 @@ As a provider of machines (provider.py) it is fake_machine's, which isolates not
 
 import hashlib
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ from discover.flow.rehearse import fault_of  # noqa: E402
 from discover.standins import admission, capture, preflight  # noqa: E402
 
 THROUGHPUT, TTFT, TPOT = 1000.0, 500.0, 20.0
+FAILS = "capture/rehearsal_fails_admission"  # in a sample that is not to pass admission
 
 
 def point(conc, scale):
@@ -49,10 +51,19 @@ def sample(fault, argv):
     plan, out = json.loads(Path(argv[0]).read_text()), Path(argv[1])
     # two samplings are never the same files, and a kept sample is named by them
     (out / "capture/rehearsal_taken.txt").write_text(f"{time.time_ns()}\n")
+    if fault.get("sample") == "admission":
+        (out / FAILS).write_text("disturbance_gate\n")
     scales = {"A": (1.0, 1.2 if fault.get("baseline") == "noisy" else 1.004)}
     said = {"outcome": "measured", "stand_in": True, "repetitions": repetitions(plan["concurrency"], scales)}
     write(out / "baseline/results.json", said)
     return code
+
+
+def admit(argv):
+    """The stand-in of admission. It runs confined and reads only the run, so that a sample is to fail it stands in the
+    sample itself."""
+    marker = Path(argv[1]) / FAILS
+    return admission.main(argv + (["--fail", marker.read_text().strip()] if marker.is_file() else []))
 
 
 def compared(conc, patches, scale):
@@ -61,7 +72,8 @@ def compared(conc, patches, scale):
 
 
 def card(fault, argv):
-    """The first candidate gains 8 %, the second less than the spread of its repetitions."""
+    """A candidate with an odd number gains 8 %, one with an even number less than the spread of its repetitions: what
+    one gains does not depend on which others came along."""
     job, out = json.loads(Path(argv[0]).read_text()), Path(argv[1])
     checks = {"stand_in": "no server is started"}
     passed = fault.get("card") != "isolation"
@@ -76,7 +88,8 @@ def card(fault, argv):
         record["hit"] = {"served": True, "evidence": "stand-in"}
         record["precision"] = {"above_native": broken == "precision"}
         write(out / f"card/{item}.json", record)
-        scale = 1.001 if fault.get("compare") == "noise" or index else 1.08
+        number = int(re.sub(r"\D", "", item.rsplit("-", 1)[-1]) or 0)
+        scale = 1.08 if number % 2 and fault.get("compare") != "noise" else 1.001
         write(out / f"compare/{item}.json", compared(conc, [digest], scale))
         if scale > 1.01:
             gained.append(digest)
@@ -87,13 +100,12 @@ def card(fault, argv):
 
 def run(argv):
     setup, program, rest = argv[0], argv[1], argv[2:]
+    if program == "admission":
+        return admit(rest)
     fault = fault_of(setup)
     if program == "preflight":
         extra = ["--block", "image"] if fault.get("preflight") == "image" else []
         return preflight.main(rest + extra)
-    if program == "admission":
-        extra = ["--fail", "disturbance_gate"] if fault.get("sample") == "admission" else []
-        return admission.main(rest + extra)
     return {"capture": sample, "card": card}[program](fault, rest)
 
 

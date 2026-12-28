@@ -54,6 +54,7 @@ def main(argv=None):
     )
     trusted = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(trusted)
+    trusted.declare(args.tree)  # the tree named to this program is the one it may import
     sys.path.insert(0, trusted.base_tree(args.tree))
     from aklr.core.contract.registry import ContractRegistry
 

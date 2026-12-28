@@ -19,19 +19,20 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 STAND_INS = SCRIPTS / "discover/standins/flow.py"
 # what the synthetic sample stands in for
 WORKLOAD, CONCURRENCY = "glm52-fp8/mi355x/sglang/8k1k", 48
-# STAGE:FAULT, at least one for each of the ten stages of the acceptance rules
+# STAGE:FAULT, at least one for each of the ten stages of the acceptance rules, with the reason the records of that
+# stage then have to give. A fault asked for that does not show makes the rehearsal worth nothing.
 FAULTS = {
-    "preflight": ("image",),
-    "sample": ("admission", "machine"),
-    "baseline": ("noisy",),
-    "discover": ("analysis",),
-    "triage": ("unknown",),
-    "patch": ("core",),
-    "verify": ("guard", "tests"),
-    "review": ("refuse",),
-    "card": ("precision", "memory", "isolation"),
-    "compare": ("noise",),
-    "decide": ("restore",),
+    "preflight": {"image": "preflight"},
+    "sample": {"admission": "admission", "machine": "machine"},
+    "baseline": {"noisy": "noisy_baseline"},
+    "discover": {"analysis": "analysis_failed"},
+    "triage": {"unknown": "unknown_contract"},
+    "patch": {"core": "out_of_scope"},
+    "verify": {"guard": "guard_changed", "tests": "tests_failed"},
+    "review": {"refuse": "not_allowed"},
+    "card": {"precision": "precision", "memory": "memory", "isolation": "isolation"},
+    "compare": {"noise": "no_gain"},
+    "decide": {"restore": "machine_not_seen_gone"},
 }
 WALKED = 2
 
@@ -123,7 +124,11 @@ def patch(context, out, items):
         below = "aklr/core" if context.fault.get("patch") == "core" and index == 0 else "aklr/plugins"
         name = f"{below}/rehearsal_{item.replace('-', '_').lower()}.py"
         lines = [f"diff --git a/{name} b/{name}", "new file mode 100644", "--- /dev/null", f"+++ b/{name}"]
-        lines += ["@@ -0,0 +1 @@", f"+# a rehearsal's stand-in for the change of {item}"]
+        lines += [
+            "@@ -0,0 +1,2 @@",
+            f"+# a rehearsal's stand-in for the change of {item}",
+            f'+REHEARSED = "{item}"',
+        ]
         state.provider.put(out / f"{item}.patch", "\n".join(lines) + "\n")
         outcomes[item] = Outcome(PASSED, outputs={"patch": f"{item}.patch"})
     return outcomes
@@ -145,23 +150,39 @@ def verify(context, out, items):
     return outcomes
 
 
-def review(context, out, items):
-    outcomes = {}
-    for index, item in enumerate(sorted(items)):
-        if context.fault.get("review") == "refuse" and index == 0:
-            said = "the reviewer did not allow it"
-            outcomes[item] = Outcome(JUDGED, "not_allowed", "the review", said, "waits_for_person")
-            continue
-        held = context.items("patch")[item]["outputs"].get("patch", {})
-        record = {"patch_sha256": held.get("sha256", ""), "reviewer": "stand-in"}
-        record |= {"conclusion": "isolated_run_ok", "why": "stand-in", "stand_in": True}
-        state.write_json(out / f"{item}.json", record)
-        outcomes[item] = Outcome(PASSED, outputs={"record": f"{item}.json"})
-    return outcomes
+def shown_by(stage, record, reason):
+    """Whether a stage's record gives ``reason``: as why it stopped, for one of its candidates or in a decision. For
+    ⑨ for every candidate it judged: the stand-ins give one of them nothing to gain without any fault, and the fault
+    takes the gain of all."""
+    if not record:
+        return False
+    if stage == "compare" and record.get("items"):
+        return all(entry.get("reason") == reason for entry in record["items"].values())
+    decided = record.get("facts", {}).get("candidates", {})
+    entries = [record, *record.get("items", {}).values(), *(decided.values() if decided else ())]
+    return any(entry.get("reason") == reason for entry in entries)
+
+
+def idle_faults(context, order, until):
+    """The faults that were asked for and do not show, of the stages the run was to reach."""
+    last = order.index(until) if until in order else len(order) - 1
+    idle = []
+    for stage, fault in context.fault.items():
+        if order.index(stage) <= last and not shown_by(stage, context.record(stage)[0], FAULTS[stage][fault]):
+            idle.append(f"{stage}:{fault}")
+    return idle
+
+
+def review_answers(context, asked):
+    """The stand-in for the reviewing agent: it allows everything, or refuses the first (review:refuse)."""
+    answers = {}
+    for index, (item, (digest, _)) in enumerate(sorted(asked.items())):
+        refuse = context.fault.get("review") == "refuse" and index == 0
+        said = {"patch_sha256": digest, "conclusion": "refused" if refuse else "isolated_run_ok"}
+        answers[item] = json.dumps(said | {"why": "stand-in"}).encode()
+    return answers
 
 
 def fault_of(setup):
-    try:
-        return json.loads((Path(setup) / "fault.json").read_text())
-    except (OSError, ValueError):
-        return {}
+    """What a set-up says to break. One that cannot be read is an error, never "nothing"."""
+    return json.loads((Path(setup) / "fault.json").read_text())

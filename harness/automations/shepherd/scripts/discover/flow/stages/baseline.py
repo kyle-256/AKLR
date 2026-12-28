@@ -10,6 +10,8 @@ from discover.flow import state
 from discover.flow.interface import Done, Stage, Stop
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[7] / "benchmarks"))
+# ② only reads what ③ measured: asking ② again reads the same numbers
+AGAIN = "this stage reads what the sample holds; to sample again, at the cost of a machine: --resume --redo sample"
 
 
 class Baseline(Stage):
@@ -21,7 +23,7 @@ class Baseline(Stage):
         entry = state.read_json(context.output("sample", "entry"))
         kept = Path(entry["sha256"]).parent / "baseline_results.json"
         if not kept.is_file() or kept.is_symlink():
-            said = "the kept sample holds no measurements to compare against: sample it again"
+            said = f"the kept sample holds no measurements to compare against. {AGAIN}"
             raise Stop("no_baseline", "reading the kept sample", said)
         data = kept.read_bytes()
         goal = context.config["goal"]
@@ -35,13 +37,13 @@ class Baseline(Stage):
             noise = {str(c): measured[str(c)][goal["metric"]]["noise"] for c in goal["points"]}
         except (ValueError, KeyError, TypeError) as error:
             said = f"{type(error).__name__}: {error}"
-            raise Stop("baseline_incomplete", "reading the measurements", said) from error
+            raise Stop("baseline_incomplete", "reading the measurements", f"{said}. {AGAIN}") from error
         if len(whole) < goal["repeats"] or any(value is None for value in noise.values()):
             said = f"{len(whole)} whole repetitions, {goal['repeats']} are needed"
-            raise Stop("baseline_incomplete", "counting the repetitions", said)
+            raise Stop("baseline_incomplete", "counting the repetitions", f"{said}. {AGAIN}")
         if loud := {point: value for point, value in noise.items() if value > goal["max_noise"]}:
             said = f"the two differ by {loud} of their mean, above {goal['max_noise']}"
-            raise Stop("noisy_baseline", "comparing the repetitions", said)
+            raise Stop("noisy_baseline", "comparing the repetitions", f"{said}. {AGAIN}")
         state.provider.put(out / "results.json", data)
         state.write_json(out / "baseline.json", measured)
         return Done({"results": "results.json", "baseline": "baseline.json"}, {"noise": noise})

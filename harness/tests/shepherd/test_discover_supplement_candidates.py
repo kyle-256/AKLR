@@ -24,7 +24,12 @@ def tree():
         pytest.skip("this checkout does not have discover/campaign/check, which the tree is read with")
     for needed in ("torch", "pydantic"):  # the tree's contracts are imported
         pytest.importorskip(needed)
-    return candidates.Tree(REPO)
+    from discover import trusted_tree
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(trusted_tree.DECLARED, "")
+        trusted_tree.declare(REPO)
+        return candidates.Tree(REPO)
 
 
 @pytest.fixture(scope="module")

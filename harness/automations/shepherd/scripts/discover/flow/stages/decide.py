@@ -4,15 +4,42 @@ runner's tree: what is kept is written as a list of patches the next round start
 A candidate is kept only where all five hold: it was served by the new path, no error is above the engine's, the memory
 holds the load, the workload is faster end to end by more than the spread, and that was measured in service, not on a
 kernel alone. Two or more kept are also measured together; where that does not hold, only the best one is kept.
+
+After a card was used, what it ran on has to be seen restored: the server stopped, the machine gone and the runner's
+tree as it was. Where one of them is not seen, this stage fails as unconfirmed and says which.
 """
 
 from discover.flow import state
 from discover.flow.interface import PASSED, Done, Stage
 from discover.flow.stages.card import read
 from discover.flow.stages.compare import judge
+from discover.trusted_tree import NotBase, base_tree
 
 ITEM_STAGES = ("triage", "patch", "verify", "review", "card", "compare")
 NOT_REACHED = "not reached"
+
+
+def _not_restored(facts):
+    """``[(reason, what)]`` of what was not seen restored after the card job that left ``facts``."""
+    missing = []
+    if facts.get("server_stopped") is False:
+        missing.append(("server_not_stopped", "the server was not seen to stop"))
+    if not facts.get("machine_gone"):
+        missing.append(("machine_not_seen_gone", "the machine was not seen to be gone"))
+    return missing
+
+
+def _unconfirmed(context, cards):
+    """``(reason, what)`` where something is not seen restored, else None."""
+    missing = [found for entry in cards.values() for found in _not_restored(entry["facts"])]
+    try:
+        base_tree(context.runner["tree"])
+    except NotBase as changed:
+        missing.append(("base_tree_changed", f"the runner's tree is not as it was: {changed}"))
+    if not missing:
+        return None
+    what = "; ".join(dict.fromkeys(said for _, said in missing))
+    return missing[0][0], f"the restore is not confirmed: {what}"
 
 
 class Decide(Stage):
@@ -43,8 +70,8 @@ class Decide(Stage):
             elif last:
                 decision |= {"destination": last["destination"], "reason": last["reason"]}
             if card and decision["destination"] in ("kept", "rolled_back"):
-                if not card["facts"].get("machine_gone"):
-                    decision |= {"destination": "waits_for_person", "reason": "machine_not_seen_gone"}
+                if missing := _not_restored(card["facts"]):
+                    decision |= {"destination": "waits_for_person", "reason": missing[0][0]}
             decisions[item] = decision
         self._together(context, decisions)
         kept = []
@@ -61,6 +88,7 @@ class Decide(Stage):
         return Done(
             {"decision": "decision.json", "kept": "kept.json"},
             {"candidates": decisions, "kept": [held["candidate"] for held in kept]},
+            unconfirmed=_unconfirmed(context, tables["card"]),
         )
 
     def _together(self, context, decisions):

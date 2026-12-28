@@ -983,6 +983,10 @@ def main(argv=None):
     parser.add_argument("admission", type=Path)
     parser.add_argument("--tree", required=True, type=Path, help="the AKLR checkout of the plan's commit")
     args = parser.parse_args(argv)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from discover.trusted_tree import declare
+
+    declare(args.tree)  # the tree named to this program is the one it may import
     try:
         run = Run(args.plan, args.out, args.tree)
     except Unjudged as error:

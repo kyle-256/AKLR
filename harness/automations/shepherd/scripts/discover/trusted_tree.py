@@ -11,7 +11,7 @@ from pathlib import Path
 
 # left in the root of every checkout a candidate change was applied to; nothing below such a directory is imported
 CANDIDATE_MARK = ".aklr-candidate"
-# the commit of the tree a run was started on, where an orchestrator declares one (discover/flow)
+# the commit of the tree a run was started on (declare)
 DECLARED = "DISCOVER_BASE_COMMIT"
 
 
@@ -38,13 +38,24 @@ def not_candidate(tree):
     return str(root)
 
 
+def declare(tree, commit=None):
+    """The commit that trees of this run are to be at, for ``base_tree``. Only the main() of a program that was started
+    on ``tree`` calls this, on that tree, before anything of the run can have changed it: ``commit`` where a
+    configuration pins one, else what a caller declared already, else the tree's HEAD."""
+    if commit:
+        os.environ[DECLARED] = commit
+    elif not os.environ.get(DECLARED):
+        os.environ[DECLARED] = _git(not_candidate(tree), "rev-parse", "HEAD").strip()
+
+
 def base_tree(tree):
     """``tree`` with every link resolved, where it may be imported: not a candidate's checkout, nothing under aklr/
-    changed or added beside its commit, and at the declared commit where one is declared."""
+    changed or added beside its commit, and at the declared commit. Where none is declared it may not."""
     root = Path(not_candidate(tree))
     if changed := _git(root, "status", "--porcelain", "--untracked-files=all", "--", "aklr").strip():
         raise NotBase(f"{root}/aklr differs from its commit, so it is not imported: {changed[:200]}")
-    declared = os.environ.get(DECLARED)
-    if declared and (head := _git(root, "rev-parse", "HEAD").strip()) != declared:
+    if not (declared := os.environ.get(DECLARED)):
+        raise NotBase(f"no commit is declared for {root}, so it is not imported")
+    if (head := _git(root, "rev-parse", "HEAD").strip()) != declared:
         raise NotBase(f"{root} is at {head[:12]} and the run was started on {declared[:12]}")
     return str(root)

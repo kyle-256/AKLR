@@ -3,7 +3,7 @@
 from discover.flow import state
 from discover.flow.interface import FAILED, JUDGED, PASSED
 
-ENDED = {0: "complete", 1: "stopped", 3: "complete, but some candidates did not run to a judgement"}
+ENDED = {0: "complete", 1: "stopped", 3: "complete, with something not confirmed"}
 
 
 def collect(records, stages, ended, reached):
@@ -40,7 +40,7 @@ def collect(records, stages, ended, reached):
                 held["destination"] = entry["destination"]
     last, _ = records.latest(len(stages) - 1, stages[-1])
     # a decision stands for the records it was made from: not for a run that stopped since, or ended early
-    if last and last["status"] == PASSED and said["ran_to_the_end"]:
+    if last and (last["status"] == PASSED or last["level"] == "unconfirmed") and said["ran_to_the_end"]:
         said["decisions"] = last["facts"]
         for item, decision in last["facts"].get("candidates", {}).items():
             if item in said["candidates"]:
@@ -72,11 +72,14 @@ def markdown(said):
         lines += ["| Candidate | Reached | Status | Goes to | Why |", "| --- | --- | --- | --- | --- |"]
         for item, held in sorted(said["candidates"].items()):
             last = held["history"][-1] if held["history"] else {}
-            why = last.get("reason", "")
+            decided = said.get("decisions", {}).get("candidates", {}).get(item, {})
+            why = decided.get("reason") or last.get("reason", "")
             status = {PASSED: "passed", JUDGED: "judged", FAILED: "not judged"}[held["status"]]
             lines.append(f"| {item} | {held['stage']} | {status} | {held['destination']} | {why} |")
     for item, decision in sorted(said.get("decisions", {}).get("candidates", {}).items()):
         lines += ["", f"### {item}: {decision['destination']}", ""]
+        if decision["reason"]:
+            lines.append(f"Why: {decision['reason']}.")
         lines += [f"- {name}: {value}" for name, value in decision["rules"].items()]
     if said["interventions"]:
         lines += ["", "## What a person did", ""]

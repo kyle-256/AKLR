@@ -1329,6 +1329,10 @@ def main(argv=None):
         ap.error("pass exactly one of " + " and ".join(f"--{name}" for name in capture.FRAMEWORKS))
     if args.json and args.json.exists():
         ap.error(f"--json {args.json} is there: it is not written over")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from discover.trusted_tree import declare
+
+    declare(args.tree)  # the tree named to this program is the one it may import
     report, _ = run(args.capture, args.tree, roots_of(args), args.phase, args.aiter_stack, args.regression)
     document = report.document()
     if args.json:

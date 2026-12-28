@@ -381,6 +381,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     out = Path(args.out).resolve()
     out.mkdir(parents=True)
+    from discover.trusted_tree import declare
+
+    declare(args.tree)  # the tree named to this program is the one it may import
     tree = Tree(args.tree)
 
     wanted, not_wired = [], []

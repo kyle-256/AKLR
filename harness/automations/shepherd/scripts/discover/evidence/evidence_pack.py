@@ -1352,6 +1352,10 @@ def main(argv=None):
     )
     ap.add_argument("--min-share", type=float, default=0.002)
     a = ap.parse_args(argv)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from discover.trusted_tree import declare
+
+    declare(a.tree.resolve())  # the tree named to this program is the one it may import
     if not a.check_only and a.out is None:
         ap.error("--out is needed")
     if not a.check_only and any((a.out / x).exists() for x in ("index.json", "items", "source_frames.json")):
