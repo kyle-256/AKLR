@@ -23,7 +23,10 @@ The order, each step only after the one before:
    here.
 3. For each candidate, shut in: the card check of its patch (plan.py, job.py; the verdicts are made again out here) and,
    where a kernel served and no error was above the engine's, the workload without and with it (`workload measure`),
-   with the cards' memory watched from outside.
+   with the cards' memory watched from outside. What such a run says is held against what it could not write
+   (crosscheck.py): the memory of the version with the change against the cards' readings and against step 2's server,
+   and results.json against the client's own files and the time the run took; a comparison that does not add up is
+   marked "unverified" and judges nothing.
 4. combined.json, where two or more candidates gained on their own.
 
 With no candidate, step 2 has no run that compiles beforehand, and the workload on the unchanged checkout is run once,
@@ -40,6 +43,7 @@ the tree's own, and {"homes": [...], "shared": "..."} for where the disk is look
 then says "stand_in": true, and a real run takes none of them."""
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -57,7 +61,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent))
 
 from discover import sandbox, warm_cache  # noqa: E402
-from discover.card import memory, shut  # noqa: E402
+from discover.card import crosscheck, memory, shut  # noqa: E402
+from discover.card.crosscheck import read  # noqa: E402
 from discover.flow.stages.compare import judge as gain_of  # noqa: E402
 
 SYSTEM = (
@@ -91,7 +96,8 @@ TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # the seconds a step may take; the runner's deadline for the whole job ends it sooner
 INSTALL_S, FETCH_S, CARD_S, MEASURE_S, SHORT_S = 1800, 900, 3600, 7200, 300
 SERVED, UNCHECKED = "wired_served", "wired_numbers_unchecked"
-RECORDS_BYTES = 4 * 1024 * 1024
+# of the server without a change, what one with it is held against
+REFERENCE = ("steady_gb", "peak_gb", "kv_tokens", "gb_per_token", "kv_left_gb", "free_gb")
 # the files a shut-in run leaves that are read out here
 RECORD_SUFFIXES = (".json", ".jsonl", ".log")
 # what the sample's plan says of the workload, which the workload resolved here has to say too
@@ -221,22 +227,64 @@ def holds_something(path):
     return bool(unread)
 
 
+PR_SET_CHILD_SUBREAPER = 36
+
+
+def subreaper():
+    """A process below this one that leaves its parent's session still ends up below this one, and can be ended."""
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
+        raise OSError(ctypes.get_errno(), "this process could not be made a subreaper")
+
+
+def below(kept):
+    """The processes below this one, those of ``kept`` and all below them left out."""
+    children = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                said = Path("/proc", entry, "stat").read_text()
+                children.setdefault(int(said.rsplit(")", 1)[1].split()[1]), []).append(int(entry))
+            except (OSError, ValueError, IndexError):
+                continue
+    found, todo = [], [os.getpid()]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in kept and child not in found:
+                found.append(child)
+                todo.append(child)
+    return found
+
+
+def sweep(kept):
+    """Ends what a step left below this process: a server or a helper of it that left the group it was started in."""
+    for _ in range(50):
+        if not (left := below(kept)):
+            return
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, os.WNOHANG)
+            except (ProcessLookupError, ChildProcessError):
+                pass
+        time.sleep(0.1)
+    raise Broke(f"{len(left)} processes of a step could not be ended")
+
+
+def logs_of(out, results):
+    """{version: the texts of its servers' logs} of a run's directory."""
+    logs = {}
+    for number, repetition in enumerate(results.get("repetitions") or [], 1):
+        log = out / "repetitions" / f"{number}-{repetition.get('version')}" / "server.log"
+        if log.is_file():
+            logs.setdefault(repetition.get("version"), []).append(log.read_text(errors="replace"))
+    return logs
+
+
 def write(path, said):
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
     part.write_text(json.dumps(said, indent=1) + "\n")
     part.replace(path)
-
-
-def read(path):
-    """A record a shut-in process may have written, or None: a plain file of a sane size that holds an object."""
-    try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > RECORDS_BYTES:
-            return None
-        said = json.loads(path.read_text())
-    except (OSError, ValueError, RecursionError):
-        return None
-    return said if isinstance(said, dict) else None
 
 
 class Machine:
@@ -274,6 +322,8 @@ class Machine:
             self.env["AKLR_EXECUTION_FILE"] = str(self.trusted / "execution.json")
         self.cover = True
         self.toolchain_read = []
+        # the server without any change, as read before anything of one ran
+        self.reference = None
 
     def path(self, name):
         return (self.at / name).resolve()
@@ -289,6 +339,7 @@ class Machine:
         log.parent.mkdir(exist_ok=True)
         print(f"== {step}", flush=True)
         began = time.monotonic()
+        kept = set(below(()))
         with open(log, "w") as held:
             process = subprocess.Popen(
                 [str(w) for w in argv],
@@ -309,6 +360,7 @@ class Machine:
                 except ProcessLookupError:
                     pass
                 process.wait()
+                sweep(kept)
         print(f"== {step}: exit {code} after {time.monotonic() - began:.0f} s", flush=True)
         (self.out / "logs").mkdir(exist_ok=True)
         shutil.copyfile(log, self.out / "logs" / log.name)
@@ -535,21 +587,44 @@ class Machine:
             (self.work / "home/.rustup").symlink_to(home / ".rustup")
             self.toolchain_read = [str(home / ".rustup"), str(home / ".cargo/bin")]
 
+    def watched(self, step, words, env):
+        """A measurement run with the cards' memory watched from outside: (the looks, what a card holds, when the run
+        began and ended)."""
+        samples = self.base / f"memory-{step}.jsonl"
+        watch = self.words("watch", sys.executable, "-I", "-B", HERE / "memory.py", "watch")
+        watcher = subprocess.Popen(
+            [*watch, "--tree", str(self.tree), "--out", str(samples)], env=self.env, start_new_session=True
+        )
+        began = time.time()
+        try:
+            self.run(step, words, MEASURE_S, self.tree / "benchmarks", env)
+        except Broke as broke:
+            print(broke, flush=True)  # results.json says what came of it
+        finally:
+            window = (began, time.time())
+            os.killpg(watcher.pid, signal.SIGKILL)
+            watcher.wait()
+        if not samples.is_file():
+            return [], None, window
+        return memory.looks(samples), memory.total_gb(samples), window
+
     def warm(self):
         """One run of the workload on the unchanged checkout, out here: what it compiles without a candidate is then
-        not compiled again in each shut-in run. Nothing of a patch is imported."""
+        not compiled again in each shut-in run, and what its server holds is what one with a change is held against.
+        Nothing of a patch is imported."""
         version = self.trusted / "version-warm.json"
         write(
             version,
             {"checkout": str(self.tree), "new_kernels": [], "overrides": self.job.get("overrides", {})},
         )
+        out = self.work / "warm"
         words = self.words("warm", sys.executable, "-B", "-m", "workload", "measure")
-        words += self.measured_words([version], 1, self.work / "warm")
+        words += self.measured_words([version], 1, out)
         env = self.env | {"PYTHONPATH": str(self.tree / "benchmarks")}
-        try:
-            self.run("warm", words, MEASURE_S, self.tree / "benchmarks", env)
-        except Broke as broke:
-            print(f"nothing was compiled beforehand: {broke}", flush=True)
+        looked, total, _ = self.watched("warm", words, env)
+        if results := read(out / "results.json"):
+            side = memory.record(looked, results, logs_of(out, results), 0, with_it="A")
+            self.reference = {name: side[name] for name in REFERENCE if name in side} | {"total_gb": total}
 
     def measured_words(self, versions, repeats, out):
         """The arguments of `workload measure`."""
@@ -641,33 +716,35 @@ class Machine:
         self.fresh()
         words = self.words("measure", sys.executable, "-B", "-m", "workload", "measure")
         words += self.measured_words(versions.values(), self.job["goal"]["repeats"], out)
-        samples = self.base / f"memory-{label}.jsonl"
-        watch = self.words("watch", sys.executable, "-I", "-B", HERE / "memory.py", "watch")
-        watcher = subprocess.Popen(
-            [*watch, "--tree", str(self.tree), "--out", str(samples)], env=self.env, start_new_session=True
-        )
         env = self.shut_env() | {"PYTHONPATH": str(self.tree / "benchmarks")}
-        try:
-            self.run(
-                f"measure-{label}", self.shut(words, self.work), MEASURE_S, self.tree / "benchmarks", env
-            )
-        except Broke as broke:
-            print(broke, flush=True)  # results.json says what came of it
-        finally:
-            os.killpg(watcher.pid, signal.SIGKILL)
-            watcher.wait()
+        looked, total, window = self.watched(f"measure-{label}", self.shut(words, self.work), env)
         out = self.take(out, f"compare-{label}")
         results = read(out / "results.json")
         if results is None:
             raise Broke("the measurement left no results")
-        logs = {}
-        for number, repetition in enumerate(results.get("repetitions") or [], 1):
-            log = out / "repetitions" / f"{number}-{repetition.get('version')}" / "server.log"
-            if log.is_file():
-                logs.setdefault(repetition.get("version"), []).append(log.read_text(errors="replace"))
-        looked = memory.looks(samples) if samples.is_file() else []
-        with_it = "B" if b_tree else "A"
-        return results, memory.record(looked, results, logs, load_tokens(out), with_it=with_it), logs
+        logs, with_it = logs_of(out, results), "B" if b_tree else "A"
+        vram = memory.record(looked, results, logs, 0, with_it=with_it) | {"total_gb": total}
+        unserved = crosscheck.unserved(out, results, plan)
+        for version, why in crosscheck.restarted(logs).items():
+            unserved.setdefault(version, []).extend(why)
+        # with no change at all, the run is its own reference
+        reference = self.reference if b_tree else vram
+        load = crosscheck.load_tokens(plan, self.job["concurrency"])
+        vram = crosscheck.judged(vram, reference, unserved.get(with_it, []), load)
+        if b_tree:
+            vram["without"] = reference
+            vram["more"] = {
+                name: round(vram[name] - reference[name], 2)
+                if reference and vram.get(name) is not None and reference.get(name) is not None
+                else None
+                for name in ("steady_gb", "peak_gb", "kv_left_gb", "free_gb")
+            }
+        faults = crosscheck.unadded(out, results, window) + [
+            why for found in unserved.values() for why in found
+        ]
+        if faults and results.get("outcome") == "measured":
+            results |= {"outcome": "unverified", "error": "; ".join(faults)[:2000]}
+        return results, vram, logs
 
     def candidate(self, item, files, weights, plan):
         patch = self.path(files["patch"])
@@ -809,19 +886,6 @@ def served_calls(verdict):
     return counted
 
 
-def load_tokens(out):
-    """What the load holds at once: the concurrency times a request's input and output, at the largest point."""
-    most = 0
-    for file in out.glob("repetitions/*/*/c*/result.json"):
-        if said := read(file):
-            try:
-                each = (said["total_input_tokens"] + said["total_output_tokens"]) / said["num_prompts"]
-                most = max(most, int(said["max_concurrency"] * each))
-            except (KeyError, TypeError, ZeroDivisionError):
-                continue
-    return most or float("inf")  # what could not be read never fits
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -831,6 +895,7 @@ def main(argv=None):
     parser.add_argument("--tree", required=True, type=Path)
     parser.add_argument("--programs", type=Path)
     args = parser.parse_args(argv)
+    subreaper()
     programs = json.loads(args.programs.read_text()) if args.programs else None
     machine = Machine(args.job.resolve(), args.tree.resolve(), args.out.resolve(), programs)
     try:

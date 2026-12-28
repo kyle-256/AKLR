@@ -9,7 +9,8 @@ the same of the one without it under "without", and how much the two differ unde
 is None, and ``fits`` is then False.
 
 The steady value is the median over the later half of each load, the peak the largest look between a server's start and
-its end; both are per GPU, of the fullest one.
+its end; both are per GPU, of the fullest one. These are what the engine says and the cards show; what of it is believed
+of a server with a change in it is crosscheck.py's.
 """
 
 import argparse
@@ -35,11 +36,12 @@ def watch(tree, out, every):
     mine = job_gpus()
     with open(out, "a") as lines:
         while True:
-            used = {}
+            used, total = {}, {}
             for gpu in amd_smi("metric", "--mem-usage"):
                 if int(gpu["gpu"]) in mine:
                     used[gpu["gpu"]] = float(gpu["mem_usage"]["used_vram"]["value"])
-            lines.write(json.dumps({"t": time.time(), "used_mb": used}) + "\n")
+                    total[gpu["gpu"]] = float(gpu["mem_usage"]["total_vram"]["value"])
+            lines.write(json.dumps({"t": time.time(), "used_mb": used, "total_mb": total}) + "\n")
             lines.flush()
             time.sleep(every)
 
@@ -54,6 +56,17 @@ def looks(path):
         except (ValueError, KeyError, TypeError):
             continue
     return found
+
+
+def total_gb(path):
+    """What a card holds, the smallest the looks say, or None."""
+    found = []
+    for line in Path(path).read_text().splitlines():
+        try:
+            found += [float(v) for v in json.loads(line)["total_mb"].values()]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return round(min(found) / 1024, 2) if found else None
 
 
 def epoch(stamp):
@@ -106,6 +119,8 @@ def pool_of(logs, load_tokens):
         return {
             "kv_left_gb": None,
             "kv_needed_gb": None,
+            "kv_tokens": None,
+            "gb_per_token": None,
             "free_gb": None,
             "out_of_memory": any(s["out_of_memory"] for s in said),
         }
@@ -113,6 +128,8 @@ def pool_of(logs, load_tokens):
     return {
         "kv_left_gb": round(least["kv_tokens"] * least["gb_per_token"], 2),
         "kv_needed_gb": round(load_tokens * least["gb_per_token"], 2),
+        "kv_tokens": least["kv_tokens"],
+        "gb_per_token": least["gb_per_token"],
         "free_gb": min(s["free_gb"] for s in said),
         "out_of_memory": any(s["out_of_memory"] for s in said),
     }

@@ -37,11 +37,14 @@ if "-c" in words and "def unreached" in words[words.index("-c") + 1]:
     sys.exit(0)
 os.execv(words[0], words)
 """
-# in place of `workload measure`: B is faster than A by what STAND_IN_GAIN says, in the files it leaves
+# in place of `workload measure`, for the run that compiles beforehand ("warm") and the measured ones: B is faster than
+# A by what STAND_IN_GAIN says, in the files it leaves; STAND_IN_WRONG makes the run with a change say something untrue
 MEASURE = """
-import json, os, sys
+import json, os, sys, time
+from datetime import datetime, timezone
 from pathlib import Path
 words = sys.argv[1:]
+warming = words[0] == "warm"
 given = lambda name: [words[k + 1] for k, word in enumerate(words) if word == name]
 out, repeats = Path(given("--out")[0]), int(given("--repeats")[0])
 versions = [json.loads(Path(p).read_text()) for p in given("--version")]
@@ -50,54 +53,59 @@ patched = [(Path(v["checkout"]) / "aklr/plugins/routes/decode_q1.py").is_file() 
 work = Path(given("--work")[0])
 alone = len(versions) == 1
 assert patched == ([False] if alone else [False, True]), patched
-assert not (work.parent / "left-by-a-run").exists(), list(work.parent.iterdir())
-if alone:
-    # nothing was compiled beforehand; what a first start compiles goes where the install says
-    assert not (work / "compiled-before").exists()
-    cache = work.parent / "cache/install"
-    for name in ("flydsl-runtime/k/x.pkl", "flydsl-runtime/k/x.lock", "flydsl-runtime/k/y.lock",
-                 "aklr-kernels/hip/k/d/built", "aklr-kernels/hip/k/d.lock"):
-        (cache / name).parent.mkdir(parents=True, exist_ok=True)
-        (cache / name).write_text("x")
+if warming:
+    (work / "inferencex/inferencex-e2e/__pycache__").mkdir(parents=True)
+    (work / "compiled-before").write_text("x")
 else:
-    # what was compiled before anything was shut in is there again, and the client's checkout is as it was fetched
-    assert (work / "compiled-before").is_file()
-    assert not list((work / "inferencex").rglob("__pycache__"))
-(work.parent / "left-by-a-run").write_text("x")
+    # nothing an earlier shut-in run left
+    assert not (work.parent / "left-by-a-run").exists(), list(work.parent.iterdir())
+    (work.parent / "left-by-a-run").write_text("x")
+    if alone:
+        # nothing was compiled beforehand; what a first start compiles goes where the install says
+        assert not (work / "compiled-before").exists()
+        cache = work.parent / "cache/install"
+        for name in ("flydsl-runtime/k/x.pkl", "flydsl-runtime/k/x.lock", "flydsl-runtime/k/y.lock",
+                     "aklr-kernels/hip/k/d/built", "aklr-kernels/hip/k/d.lock"):
+            (cache / name).parent.mkdir(parents=True, exist_ok=True)
+            (cache / name).write_text("x")
+    else:
+        # what was compiled before anything was shut in is there again, and the client's checkout is as it was fetched
+        assert (work / "compiled-before").is_file()
+        assert not list((work / "inferencex").rglob("__pycache__"))
 gain = float(os.environ.get("STAND_IN_GAIN", "0.1"))
+wrong = os.environ.get("STAND_IN_WRONG", "")
+stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 repetitions = []
 for repeat in range(repeats):
     for label in ("A" if alone else "AB" if repeat % 2 == 0 else "BA"):
         n = len(repetitions)
-        at = lambda s: f"2026-01-01T{n:02d}:00:{s:02d}Z"
-        base = 100.0 + repeat
-        raw = {"total_token_throughput": base * (1 + gain if label == "B" else 1), "p90_ttft_ms": 1.0,
-               "p90_tpot_ms": 1.0}
-        repetitions.append({"version": label, "started_at": at(0), "finished_at": at(50), "error": None,
-                            "points": [{"conc": 4, "status": "ok", "started_at": at(10), "raw": raw}]})
+        began = time.time()
+        time.sleep(1.2)
+        duration = 1.0 / (1 + repeat / 100) / (1 + gain if label == "B" else 1)
+        lied = label == "B" and wrong
+        returned = [100, 100, 100, 7 if lied == "failed requests" else 100]
+        raw = {"total_token_throughput": (3600 + sum(returned)) / duration, "p90_ttft_ms": 1.0, "p90_tpot_ms": 1.0}
+        if lied == "throughput":
+            raw["total_token_throughput"] *= 1.5
+        repetitions.append({"version": label, "started_at": stamp(began), "finished_at": stamp(time.time()),
+                            "error": None, "points": [{"workload": "w", "conc": 4, "status": "ok",
+                                                       "started_at": stamp(began), "raw": raw}]})
         folder = out / "repetitions" / f"{n + 1}-{label}"
         (folder / "w/c4").mkdir(parents=True)
+        tokens = 1100000 if lied == "bigger pool" else 1000000
         (folder / "server.log").write_text(
-            "KV Cache is allocated. dtype: x, #tokens: 1000000, K size: 50.00 GB, V size: 50.00 GB\\n"
-            "max_total_num_tokens=1000000, chunked_prefill_size=16384, available_gpu_mem=8.0 GB\\n"
+            "server_args={}\\n"
+            f"KV Cache is allocated. dtype: x, #tokens: {tokens}, K size: {tokens / 20000} GB, V size: "
+            f"{tokens / 20000} GB\\n"
+            f"max_total_num_tokens={tokens}, chunked_prefill_size=16384, available_gpu_mem=8.0 GB\\n"
             "Init Unified Radix Cache. Components: (x). Tree Core: RustUnifiedTreeCore\\n"
             "[pid=1] start build [module_a] under /x\\n\\x1b[32mfinish build [module_a], cost 1.0s \\x1b[0m\\n")
-        said = {"total_input_tokens": 90000, "total_output_tokens": 10000, "num_prompts": 100, "max_concurrency": 4}
+        said = {"duration": duration, "input_lens": [900] * 4, "output_lens": returned, "num_prompts": 4,
+                "completed": 4, "total_output_tokens": sum(returned), "benchmark_outcome": {"failed": 0}}
         (folder / "w/c4/result.json").write_text(json.dumps(said))
+out.mkdir(parents=True, exist_ok=True)
 (out / "results.json").write_text(json.dumps({"outcome": "measured", "repetitions": repetitions}))
 (out / "not-a-record").symlink_to("/etc/hostname")
-"""
-# in place of the run that compiles beforehand: only the unchanged checkout, and it leaves what it compiled
-WARM = """
-import json, sys
-from pathlib import Path
-words = sys.argv[1:]
-given = lambda name: [words[k + 1] for k, word in enumerate(words) if word == name]
-[version] = [json.loads(Path(p).read_text()) for p in given("--version")]
-assert not (Path(version["checkout"]) / "aklr/plugins/routes/decode_q1.py").exists()
-work = Path(given("--work")[0])
-(work / "inferencex/inferencex-e2e/__pycache__").mkdir(parents=True)
-(work / "compiled-before").write_text("x")
 """
 # job.py, leaving something behind that the next shut-in run must not find
 JOB = """
@@ -109,15 +117,13 @@ os.execv(sys.executable, [sys.executable, "-B", *words])
 """
 WATCH = """
 import json, sys, time
-from datetime import datetime, timezone
 out = sys.argv[sys.argv.index("--out") + 1]
-stamp = lambda text: datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp()
 with open(out, "w") as lines:
-    for hour in range(8):
-        for second in range(51):
-            t = stamp(f"2026-01-01T{hour:02d}:00:{second:02d}")
-            lines.write(json.dumps({"t": t, "used_mb": {"0": 20480}}) + "\\n")
-time.sleep(600)
+    while True:
+        said = {"t": time.time(), "used_mb": {"0": 20480}, "total_mb": {"0": 196608}}
+        lines.write(json.dumps(said) + "\\n")
+        lines.flush()
+        time.sleep(0.1)
 """
 
 
@@ -129,7 +135,7 @@ def free_port():
 
 def stand_ins(at):
     """(the programs file, HF_HUB_CACHE) of a machine that needs no card."""
-    for name, text in (("shut", SHUT), ("measure", MEASURE), ("watch", WATCH), ("warm", WARM), ("job", JOB)):
+    for name, text in (("shut", SHUT), ("measure", MEASURE), ("watch", WATCH), ("job", JOB)):
         (at / f"stand_{name}.py").write_text(text)
     hub = at / "hub"
     repo = hub / "models--org--m"
@@ -141,6 +147,16 @@ def stand_ins(at):
         "recipe": {},
         "client": {"repo": "o/c", "sha": "0" * 40},
         "weights": {"repo": "org/m"},
+        "workloads": [
+            {
+                "id": "w",
+                "isl": 900,
+                "osl": 100,
+                "num_prompts_per_conc": 1,
+                "min_num_prompts": 4,
+                "random_range_ratio": 1.0,
+            }
+        ],
     }
     nothing = [sys.executable, "-c", "pass"]
     python = [sys.executable, "-B"]
@@ -158,7 +174,7 @@ def stand_ins(at):
             "--port",
             str(free_port()),
         ],
-        "warm": [*python, str(at / "stand_warm.py")],
+        "warm": [*python, str(at / "stand_measure.py"), "warm"],
         "measure": [*python, str(at / "stand_measure.py")],
         "watch": [*python, str(at / "stand_watch.py")],
         "homes": [str(at / "home")],
@@ -225,12 +241,38 @@ def test_a_served_kernel_gets_its_record_the_comparison_and_the_memory(real_worl
     assert record["precision"] == {"above_native": False}, record
     assert record["vram"]["fits"] is True and record["vram"]["steady_gb"] == 20.0, record
     assert record["vram"]["more"]["steady_gb"] == 0.0
+    assert record["vram"]["why_not"] == [] and record["vram"]["unproven"] == [], record
+    assert record["vram"]["total_gb"] == 192.0 and record["vram"]["without"]["kv_tokens"] == 1000000
+    assert "the server without it" in record["vram"]["from"]["kv_left_gb"]
     compared = json.loads((out / "compare/c1.json").read_text())
     assert compared["candidate"] == {"patches": [digest]} and compared["outcome"] == "measured"
     assert not (out / "combined.json").exists()  # one candidate
     # the next stage's own reading of it
     goal = json.loads(job.read_text())["goal"]
     assert machine.gain_of(compared, goal, [digest], True)[0] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("wrong", "fits", "compared"),
+    [
+        ("bigger pool", None, "measured"),
+        ("failed requests", False, "unverified"),
+        ("throughput", True, "unverified"),
+    ],
+)
+def test_what_the_run_with_the_change_says_of_itself_is_held_against_the_rest(
+    real_world, wrong, fits, compared
+):
+    job, patch = job_of(real_world, cards.real_route())
+    code, said, out = on_the_machine(real_world, job, STAND_IN_WRONG=wrong)
+    assert code == 0, said
+    record = json.loads((out / "card/c1.json").read_text())
+    assert record["vram"]["fits"] is fits, record["vram"]
+    found = json.loads((out / "compare/c1.json").read_text())
+    assert found["outcome"] == compared, found.get("error")
+    digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+    goal = json.loads(job.read_text())["goal"]
+    assert (machine.gain_of(found, goal, [digest], True)[0] == "passed") is (compared == "measured")
 
 
 def test_with_no_candidate_the_unchanged_checkout_is_run_once_shut_in(world):
@@ -411,16 +453,30 @@ def test_the_two_that_gained_are_measured_together(tmp_path, monkeypatch):
     shutil.rmtree(made.base)
 
 
-def test_a_load_that_cannot_be_read_never_fits(tmp_path):
-    assert machine.load_tokens(tmp_path) == float("inf")
-    folder = tmp_path / "repetitions/1-A/w/c4"
-    folder.mkdir(parents=True)
-    (folder / "result.json").write_text(
-        json.dumps(
-            {"total_input_tokens": 90, "total_output_tokens": 10, "num_prompts": 10, "max_concurrency": 4}
-        )
-    )
-    assert machine.load_tokens(tmp_path) == 40
+def test_a_helper_that_left_its_group_is_ended_with_the_step_and_nothing_else(tmp_path):
+    script = f"""
+import importlib.util, os, subprocess, sys
+spec = importlib.util.spec_from_file_location("card_machine", {str(CARD / "machine.py")!r})
+machine = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(machine)
+machine.subreaper()
+keeper = subprocess.Popen(["sleep", "60"])
+kept = set(machine.below(()))
+quiet = "stdout=s.DEVNULL, stderr=s.DEVNULL"
+leave = f"import subprocess as s; print(s.Popen(['sleep', '60'], start_new_session=True, {{quiet}}).pid)"
+left = int(subprocess.check_output([sys.executable, "-c", leave]))
+assert left in machine.below(kept) and keeper.pid not in machine.below(kept)
+machine.sweep(kept)
+try:
+    os.kill(left, 0)
+    raise SystemExit("it lives")
+except ProcessLookupError:
+    pass
+assert keeper.poll() is None
+keeper.kill()
+"""
+    done = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_calls_served_count_only_where_the_patch_was_in(tmp_path):
