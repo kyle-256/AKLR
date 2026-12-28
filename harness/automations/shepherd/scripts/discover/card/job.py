@@ -15,7 +15,13 @@ judged, and the machine is free to be given back.
 Before any server, the AITER a server of the plan would import is asked its commit (installed.py, in the server's
 environment; NEW_DIR/aiter.json). Where that is not the commit the sample ran, nothing is served.
 
+NEW_DIR/timing.json says how long each step took.
+
 Exit 0: every question that was given a card ended wired, alone and together. 1: one did not. 2: there is no verdict.
+
+A plan made with --trial tries the tool and accepts nothing. Every group whose graph server got ready gets its S
+server and shadow.py, whatever was served, no question gets servers of its own, and the exit is never 0: 4 where every server ran and answered and what
+they left was judged, 5 where the run broke off on the way.
 """
 
 import argparse
@@ -23,11 +29,13 @@ import json
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 PASSED = ("wired_native", "wired_served")
+TRIAL_DONE, TRIAL_BROKEN = 4, 5
 
 
 def said(text):
@@ -59,6 +67,12 @@ def served(run_directory, contracts):
             if any(c in contracts and a == "served" and m in ("dispatch", "serving") for c, m, a in asked):
                 return True
     return False
+
+
+def came_up(run_directory):
+    """Whether this server got ready, whatever it did after."""
+    file = run_directory / "facts.json"
+    return file.is_file() and bool(json.loads(file.read_text()).get("ready"))
 
 
 def other_aiter(plan_dir, plan, out):
@@ -99,13 +113,40 @@ def main(argv=None):
     parser.add_argument("--deadline", type=float, default=3600.0)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args(argv)
-    end = time.monotonic() + args.deadline
     args.plan, args.out = args.plan.resolve(), args.out.resolve()
     plan = json.loads((args.plan / "plan.json").read_text())
+    if not plan.get("trial"):
+        return checked(args, plan, server_env)
+    try:
+        return checked(args, plan, server_env)
+    except Exception:  # noqa: BLE001  a trial that breaks off says so by its own exit
+        traceback.print_exc()
+        return TRIAL_BROKEN
+
+
+def checked(args, plan, server_env):
+    """The job itself: its exit code."""
+    trial = bool(plan.get("trial"))
+    end = time.monotonic() + args.deadline
     args.out.mkdir(parents=True)
-    if why := other_aiter(args.plan, plan, args.out):
+    spent = []
+
+    def took(step, started, code):
+        spent.append({"step": step, "seconds": round(time.monotonic() - started, 1), "exit": code})
+        (args.out / "timing.json").write_text(json.dumps(spent, indent=1) + "\n")
+
+    def timed(step, words, seconds, env=None):
+        started = time.monotonic()
+        code = run(words, seconds, env)
+        took(step, started, code)
+        return code
+
+    started = time.monotonic()
+    why = other_aiter(args.plan, plan, args.out)
+    took("aiter", started, 1 if why else 0)
+    if why:
         said(f"{why}: nothing is served")
-        return 2
+        return TRIAL_BROKEN if trial else 2
 
     stopped = []
 
@@ -117,7 +158,7 @@ def main(argv=None):
             return None
         out = args.out / f"g{number}-{arm}"
         words = ["serve.py", "--plan", args.plan, "--group", number, "--arm", arm, "--tree", args.tree]
-        code = run([*words, "--weights", args.weights, "--out", out, "--port", args.port], left)
+        code = timed(out.name, [*words, "--weights", args.weights, "--out", out, "--port", args.port], left)
         said(f"group {number} arm {arm}: exit {code}")
         facts = out / "facts.json"
         if facts.is_file() and (comm := json.loads(facts.read_text()).get("comm")):
@@ -134,15 +175,16 @@ def main(argv=None):
         serve(number, "N")
         if group["patches"]:
             serve(number, "F")
-        if graphs and served(graphs, group["contracts"]):
+        if graphs and (served(graphs, group["contracts"]) or (trial and came_up(graphs))):
             shadow = serve(number, "S")
-            if shadow and (shadow / "dumps").is_dir():
+            if shadow and (trial or (shadow / "dumps").is_dir()):
                 words = ["shadow.py", "--plan", args.plan, "--run", shadow, "--device", args.device]
-                code = run(words, max(end - time.monotonic(), 1), env=server_env(args.plan, plan))
+                left, env = max(end - time.monotonic(), 1), server_env(args.plan, plan)
+                code = timed(f"{shadow.name} shadow", words, left, env)
                 said(f"group {number} comparison of numbers: exit {code}")
 
     def verdicts():
-        if run(["judge.py", "--plan", args.plan, "--runs", args.out], 600):
+        if timed("judge", ["judge.py", "--plan", args.plan, "--runs", args.out], 600):
             return None
         file = args.out / "judge.json"
         return json.loads(file.read_text()) if file.is_file() else None
@@ -151,7 +193,19 @@ def main(argv=None):
     for number in shared:
         check(number)
     if (found := verdicts()) is None:
-        return 2
+        return TRIAL_BROKEN if trial else 2
+    if trial:
+        steps = [
+            f"g{number}-{arm}"
+            for number in shared
+            for arm in ("P", "N", *(["F"] if plan["groups"][number]["patches"] else []), "S")
+        ]
+        wanted = {*steps, *(f"g{number}-S shadow" for number in shared)}
+        complete = (
+            bool(shared) and not stopped and wanted <= {one["step"] for one in spent if not one["exit"]}
+        )
+        said(f"the trial {'ran to its end' if complete else 'broke off'}: it accepts nothing")
+        return TRIAL_DONE if complete else TRIAL_BROKEN
     own = {group["alone"]: number for number, group in enumerate(plan["groups"]) if "alone" in group}
     apart = []
     for number in shared:

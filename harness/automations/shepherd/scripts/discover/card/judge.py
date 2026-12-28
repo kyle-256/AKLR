@@ -23,6 +23,9 @@ from pathlib import Path
 FAILED, UNDECIDED, REFUSED = "failed", "undecided", "refused"
 UNSERVED, UNCHECKED, SERVED = "wired_native", "wired_numbers_unchecked", "wired_served"
 COMM = "comm_incomplete"
+# of a plan made with --trial: every question that got a card ends so, and no outcome of such a run is a pass
+TRIAL = "trial_only"
+TRIAL_WHY = "a trial of the tool: what it found is listed, and it accepts nothing"
 TABLES = ("served", "handed_back", "sampled")
 
 
@@ -322,6 +325,10 @@ def of_group(plan, runs, number, name, question):
         found.append(wiring(graphs, question))
         if found[-1][0] == UNCHECKED and (shadow / "facts.json").is_file():
             found[-1] = shadowed(plan, Run(shadow), native, name, question)
+        elif plan.get("trial") and (shadow / "facts.json").is_file():
+            found.append(
+                shadowed(plan, Run(shadow), native, name, question)
+            )  # nothing served: nothing to compare
         if graphs.facts["tracebacks"] > native.facts["tracebacks"]:
             found.append((FAILED, "the patched server logs tracebacks the unpatched one does not"))
     alone = len(plan["groups"][number]["questions"]) == 1
@@ -385,8 +392,14 @@ def main(argv=None):
         if released := question.get("released"):
             said[name] |= {"released": released, "why": [*released, *said[name]["why"]]}
         if review := question.get("review"):
-            by = f"undecided without a card: on a card by the review of {review['reviewer']}"
+            how = (
+                "on a card" if review["conclusion"] != "safe_to_trial" else "on a card for this trial alone,"
+            )
+            by = f"undecided without a card: {how} by the review of {review['reviewer']}"
             said[name] |= {"review": review, "why": [by, *said[name]["why"]]}
+        if plan.get("trial") and said[name]["outcome"] != REFUSED:
+            why = [TRIAL_WHY, *said[name]["why"]]
+            said[name] |= {"outcome": TRIAL, "together": TRIAL, "why": why}
         print(name, said[name]["outcome"], "; ".join(said[name]["why"]))
     (args.runs / "judge.json").write_text(json.dumps(said, indent=1, ensure_ascii=False) + "\n")
     return 0

@@ -12,7 +12,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "campaign" / "rank"))
 import verified  # noqa: E402
 
-REPOSITORY = HERE.parents[5]
 COMMIT = re.compile(r"[0-9a-f]{9,40}")
 METRICS = ("max_abs", "mean_abs", "relative_l2", "rmse")
 UNREAD = ("unchecked", "unread")
@@ -237,8 +236,10 @@ def measured_faults(said, case, sample, files, tree, floor_rows):
     if not same_commit(commit_of(said), sample):
         faults.append(f"it ran AITER {commit_of(said) or 'it does not name'}, the sample {sample}")
     script = said.get("compare") or {}
-    path = REPOSITORY / str(script.get("script"))
-    if not (path.resolve().is_relative_to(REPOSITORY) and path.is_file()):
+    # the checkout this module is in: a plan is written in one, a machine that runs it may have the scripts alone
+    repository = HERE.parents[5]
+    path = repository / str(script.get("script"))
+    if not (path.resolve().is_relative_to(repository) and path.is_file()):
         faults.append("it does not name the script that compared")
     elif sha256(path.read_bytes()) != script.get("sha256"):
         faults.append(f"{script['script']} is not the script that compared")

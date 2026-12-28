@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -171,6 +172,8 @@ class FallbackReason(str, Enum):
 
 
 class Contract:
+    mutable_inputs = ()
+
     def __init__(self, contract_id):
         self.contract_id = contract_id
 
@@ -1014,6 +1017,42 @@ def test_the_job_runs_the_arms_and_ends_by_the_verdict(world, patch_file, option
     assert arms(runs) == served
 
 
+@pytest.mark.parametrize(
+    ("patch_file", "code", "arms_run"),
+    [
+        # nothing is served: S runs all the same, and there is nothing to compare
+        (route(), 4, ["g0-F", "g0-N", "g0-P", "g0-S"]),
+        # a server of the plan does not run the patch: the trial breaks off, and nothing of it passes either
+        ("raise ImportError('a plugin that does not load')\n", 5, ["g0-F", "g0-N", "g0-P"]),
+    ],
+    ids=["runs to its end", "breaks off"],
+)
+def test_a_trial_of_the_tool_never_passes(world, patch_file, code, arms_run):
+    done, plan = planned(world, *chain_of(world, patch_file), words=["--trial"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    ended, said, runs = job(world, plan)
+    why = "; ".join(said["decode-q1"]["why"])
+    assert (ended, arms(runs)) == (code, arms_run), why
+    assert said["decode-q1"]["outcome"] == "trial_only" == said["decode-q1"]["together"], said
+    assert "accepts nothing" in why, why
+    spent = {one["step"]: one for one in json.loads((runs / "timing.json").read_text())}
+    assert {"aiter", "g0-P", "g0-N", "g0-F", "judge"} <= set(spent), spent
+    assert all(one["seconds"] >= 0 for one in spent.values())
+    facts = json.loads((runs / "g0-N/facts.json").read_text())
+    assert facts["requests_s"] >= 0 and facts["stop_s"] >= 0
+    if code == 4:
+        assert "no served call was compared" in why and {"g0-S", "g0-S shadow"} <= set(spent), why
+
+
+def test_a_trial_with_a_served_kernel_is_no_pass_either(real_world):
+    done, plan = planned(real_world, *chain_of(real_world, real_route(), function="score"), words=["--trial"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    ended, said, _ = job(real_world, plan, paths=[REPO])
+    why = "; ".join(said["decode-q1"]["why"])
+    assert (ended, said["decode-q1"]["outcome"]) == (4, "trial_only"), why
+    assert "calls compared:" in why, why  # what was found is said
+
+
 def test_the_server_gets_the_image_environment_of_the_plan(world):
     image = world / "config.json"
     paths = f"PYTHONPATH={world / 'image'}"
@@ -1123,6 +1162,7 @@ NOTHING_DECIDED = {
         (None, {}, "no review record is of this patch"),
         ({"patch_sha256": "0" * 64}, {}, "no review record is of this patch"),
         ({"conclusion": "do_not_verify"}, {}, "says do_not_verify"),
+        ({"conclusion": "safe_to_trial"}, {}, "says safe_to_trial"),
         ({"cause": "patch"}, {}, "puts it down to patch"),
         ({"reviewer": None}, {}, "is not a review record"),
         ({}, {"checked": {"verdict": "not_taken", "aiter": SAMPLE_AITER}}, "not found taken: not_taken"),
@@ -1134,6 +1174,7 @@ NOTHING_DECIDED = {
         "no record",
         "another patch",
         "says no",
+        "for a trial alone",
         "the patch's fault",
         "no reviewer",
         "not taken",
@@ -1146,6 +1187,57 @@ def test_a_review_record_stands_for_an_undecided_check_and_nothing_else(world, r
     chain, patch = chain_of(world, route(), **{"checked": NOTHING_DECIDED} | sample)
     done, _ = planned(world, chain, patch, words=() if record is None else review(world, patch, **record))
     assert done.returncode != 0 and said in done.stdout + done.stderr, done.stdout + done.stderr
+
+
+OF_A_TRIAL = {"conclusion": "safe_to_trial", "cause": "no_reference_coverage"}
+
+
+@pytest.mark.parametrize(
+    ("record", "sample", "said"),
+    [
+        (OF_A_TRIAL, {}, None),
+        ({}, {}, None),
+        (OF_A_TRIAL | {"patch_sha256": "0" * 64}, {}, "no review record is of this patch"),
+        (OF_A_TRIAL, {"checked": NOTHING_DECIDED | {"numbers": {"status": "differ"}}}, "not found taken"),
+        (OF_A_TRIAL, {"tests": 1}, "its tests did not pass"),
+        ({"conclusion": "not_verify_on_card"}, {}, "says not_verify_on_card"),
+    ],
+    ids=["safe to trial", "verify on card", "another patch", "numbers differ", "tests", "says no"],
+)
+def test_what_a_trial_takes_of_a_review_record(world, record, sample, said):
+    chain, patch = chain_of(world, route(), **{"checked": NOTHING_DECIDED} | sample)
+    done, plan = planned(world, chain, patch, words=["--trial", *review(world, patch, **record)])
+    if said is not None:
+        assert done.returncode != 0 and said in done.stdout + done.stderr, done.stdout + done.stderr
+        return
+    assert done.returncode == 0, done.stdout + done.stderr
+    carried = json.loads((plan / "plan.json").read_text())["questions"]["decode-q1"]["review"]
+    assert carried["conclusion"] == record.get("conclusion", "verify_on_card")
+
+
+def test_a_machine_that_has_the_scripts_alone_runs_the_job(world, monkeypatch):
+    # a machine gets the scripts directory and no checkout around it
+    done, plan = planned(world, *chain_of(world, route()), words=["--trial"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    with tempfile.TemporaryDirectory(dir="/tmp") as alone:
+        shutil.copytree(
+            CARD.parents[1], Path(alone) / "scripts", ignore=shutil.ignore_patterns("__pycache__")
+        )
+        monkeypatch.setattr(sys.modules[__name__], "CARD", Path(alone) / "scripts/discover/card")
+        ended, said, _ = job(world, plan)
+    assert (ended, said["decode-q1"]["outcome"]) == (4, "trial_only"), said["decode-q1"]["why"]
+
+
+def test_a_trial_on_a_record_of_its_own_says_so_and_passes_nothing(world):
+    chain, patch = chain_of(world, route(), checked=NOTHING_DECIDED)
+    done, plan = planned(world, chain, patch, words=["--trial", *review(world, patch, **OF_A_TRIAL)])
+    assert done.returncode == 0, done.stdout + done.stderr
+    ended, said, _ = job(world, plan)
+    why = said["decode-q1"]["why"]
+    assert (ended, said["decode-q1"]["outcome"]) == (4, "trial_only"), why
+    assert (
+        why[1] == "undecided without a card: on a card for this trial alone, by the review of a-reviewer"
+    ), why
 
 
 def test_a_reviewed_patch_goes_on_a_card_and_the_outcome_says_by_whose_review(world):

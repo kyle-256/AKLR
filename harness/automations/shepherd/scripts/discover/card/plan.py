@@ -5,7 +5,7 @@
         [--measured DIR] [--concurrency N] [--settle SECONDS] [--glue FAR] [--every N] [--compared N] [--image-env config.json]
         [--review-record FILE ...] [--compare FILE ...]
         [--constants-record FILE ... --constants-review FILE ... --source PACKAGE=DIR ...]
-        [--first-seconds SECONDS] [--collective module.Class.method ...]
+        [--first-seconds SECONDS] [--collective module.Class.method ...] [--trial]
 
 Two kinds of change go on a card, in one plan or each in its own:
 
@@ -60,6 +60,9 @@ MOST_SIZES, LARGEST = 8, 65536
 # what a review record says, and what it has to say for a patch the check decided nothing about to get a card
 RECORD = ("patch_sha256", "reviewer", "conclusion", "cause", "why")
 CARRIED = {"conclusion": "verify_on_card", "cause": "check_environment"}
+# what a trial (--trial) also takes: the patch is safe to serve on a machine, hands back what it does not take and
+# passes its tests. It says nothing of the numbers, and a plan that can accept anything never takes it.
+TRIAL_ONLY = "safe_to_trial"
 
 
 def read(path):
@@ -116,10 +119,10 @@ def review_records(paths):
     return records
 
 
-def verdict_faults(verdict, records, sample):
+def verdict_faults(verdict, records, sample, trial=False):
     """(what the check without a card leaves against a patch, the review record that stood for the check). ``sample`` is
     the commit of the AITER the sample ran: a check on another one, or on one it does not name, decided nothing. A
-    record stands for a check that decided nothing, and for no other."""
+    record stands for a check that decided nothing, and for no other; a ``trial`` also takes TRIAL_ONLY."""
     found, status = verdict.get("verdict"), (verdict.get("numbers") or {}).get("status")
     ran = release.commit_of(verdict)
     other = None
@@ -136,6 +139,8 @@ def verdict_faults(verdict, records, sample):
     if not records:
         return [f"nothing was decided without a card ({why}) and no review record is of this patch"], None
     for record in records:
+        if trial and record["conclusion"] == TRIAL_ONLY:
+            continue
         if record["conclusion"] != CARRIED["conclusion"]:
             return [f"a review record of this patch says {record['conclusion']}"], None
         if record["cause"] != CARRIED["cause"]:
@@ -163,7 +168,7 @@ def target_of(site):
     return f"{site['file'].removesuffix('.py').replace('/', '.')}.{site['function']}"
 
 
-def patch_questions(chain, tree, reviewed, records, readings, compared, files):
+def patch_questions(chain, tree, reviewed, records, readings, compared, files, trial=False):
     """{id: what the plan says of the question}, {sha256: patch file}, the servers the sample ran and the commits of
     their AITER. ``compared`` is {contract: comparisons on one card}, ``files`` the schema files of the plan."""
     questions, patches, servers, samples = {}, {}, [], []
@@ -191,7 +196,7 @@ def patch_questions(chain, tree, reviewed, records, readings, compared, files):
             continue
         said["patch"] = sha256(patch.read_bytes())
         sample = release.commit_of(case)
-        undecided, review = verdict_faults(verdict, records.get(said["patch"], []), sample)
+        undecided, review = verdict_faults(verdict, records.get(said["patch"], []), sample, trial)
         said["refused"] = patch_faults(tree, patch) + undecided + question_faults(row, handed, verdict)
         if not sample:
             said["refused"].append(
@@ -386,6 +391,7 @@ def main(argv=None):
     for name in ("review-record", "compare", "constants-record", "constants-review"):
         parser.add_argument(f"--{name}", action="append", default=[], type=Path, metavar="FILE")
     parser.add_argument("--source", action="append", default=[], metavar="PACKAGE=DIR")
+    parser.add_argument("--trial", action="store_true", help="try the tool: the job accepts nothing")
     parser.add_argument("--tokens", default="")
     parser.add_argument("--concurrency", type=int, default=48)
     parser.add_argument("--settle", type=float, default=3.0)
@@ -415,7 +421,7 @@ def main(argv=None):
         records = review_records(args.review_record)
         readings = release.Readings(args.constants_record, args.constants_review, args.source, tree)
         questions, patches, servers, samples = patch_questions(
-            args.chain.resolve(), tree, reviewed, records, readings, compared, files
+            args.chain.resolve(), tree, reviewed, records, readings, compared, files, args.trial
         )
     if stray := sorted(set(compared) - {q.get("contract") for q in questions.values()}):
         raise SystemExit(f"--compare names a contract no question takes: {', '.join(stray)}")
@@ -455,6 +461,7 @@ def main(argv=None):
     (out / "requests.json").write_text(json.dumps(said) + "\n")
     plan = {
         "schema": "discover-card-plan/2",
+        "trial": args.trial,
         "base": base,
         "server": servers[0] if servers else None,
         # the commit of the AITER the sample ran: the card has to have that one installed (job.py)

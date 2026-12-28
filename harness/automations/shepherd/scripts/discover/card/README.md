@@ -67,6 +67,11 @@ a patch changed by a byte is reviewed again. A record stands for the check alone
 numbers that differ, constants, tests and the reviewer's list count as without it. `plan.json` and `judge.json` carry the record with what the
 check itself said, and the outcome says that the question was undecided without a card and went on one by that review.
 
+A plan made with `--trial` also takes `"conclusion": "safe_to_trial"`, whatever its `cause` says: the person holds
+that the patch can be served on a machine, hands back what it does not take and passes its tests, and says nothing of
+its numbers. A plan without `--trial` refuses it. The rest is as above: the record is of one sha256, and it stands for a
+check that decided nothing alone.
+
 ### A question held on a small constant
 
 Where the engine's function and the contract's reference do not show the same floors and epsilons, the question is held.
@@ -158,12 +163,21 @@ after the op shows there and nowhere else. Then the numbers, against the contrac
 - Every compared call is also held to the contract's error bound.
 - Of schema files, only the calls those files served are judged.
 
+## A trial of the tool
+
+`plan.py --trial` makes a plan that tries the check itself on a machine: does a server start, are the labels and the
+calls what they should be, are the results collected, how long does each step take (`timing.json`). The gate is the same.
+Every group whose graph server got ready also gets its S server and `shadow.py`, even where nothing was served, and then
+says that nothing could be compared. No question gets servers of its own. Whatever was found is listed, every question that got a card ends
+`trial_only`, and `job.py` exits 4 where the run got to its end and 5 where it broke off on the way: never 0.
+
 ## What `judge.py` says
 
 | Outcome | Meaning |
 | --- | --- |
 | `refused` | `plan.py` kept it off the card; why is listed |
 | `comm_incomplete` | a server's ranks no longer went in step and a request did not return |
+| `trial_only` | a plan made with `--trial`: what was found is listed and nothing is accepted |
 | `failed` | the server did not start or answer, the route raised or never asked its contract, an output differs, or a kernel is less exact |
 | `undecided` | nothing decides it: no call, the engine differs from itself, the new files served nothing, or nothing could be compared |
 | `wired_native` | a patch is wired, and AKLR handed every call back (no kernel there yet) |

@@ -380,6 +380,7 @@ def main(argv=None):
             facts["ready"], facts["ready_s"] = True, round(time.monotonic() - started)
             first(args, plan, said, args.port)
             drive(args, plan, said, args.port, facts)
+            facts["requests_s"] = round(time.monotonic() - started) - facts["ready_s"]
             if (code := process.poll()) is not None:
                 facts["fault"] = f"the server ended with {code} under the requests"
         elif process.poll() is None and (why := incomplete(rank_states(calls))):
@@ -394,7 +395,9 @@ def main(argv=None):
     except (OSError, urllib.error.URLError) as error:
         facts["fault"] = f"the server could not be driven: {type(error).__name__}: {error}"[:300]
     finally:
+        stopping = time.monotonic()
         stop(process)
+        facts["stop_s"] = round(time.monotonic() - stopping)
         lines = (args.out / "server.log").read_text(errors="replace").splitlines()
         facts["tracebacks"] = sum(line.startswith("Traceback (most recent call last)") for line in lines)
         facts["log_tail"] = lines[-40:]
