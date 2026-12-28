@@ -47,14 +47,38 @@ def scope_faults(tree, patch):
     return module.patch_faults(Path(tree), Path(patch))
 
 
+def check_faults(runner):
+    """What the runner's "check" lacks, a sentence each; [] where ⑥ has what it needs to start the check. Nothing is run:
+    whether the guard list takes the sandbox's files and its boundary holds is asked when ⑥ starts."""
+    check = runner.get("check")
+    if not isinstance(check, dict):
+        return ['it needs "gate", a command, and "image", a directory']
+    faults = []
+    gate, image = check.get("gate"), check.get("image")
+    if not (isinstance(gate, list) and gate and all(isinstance(word, str) for word in gate)):
+        faults.append('it needs "gate", a command as a list of words')
+    if not isinstance(image, str):
+        faults.append('it needs "image", a directory')
+    else:
+        there = {
+            "rootfs": Path(image, "rootfs").is_dir(),
+            "config.json": Path(image, "config.json").is_file(),
+        }
+        faults += [f'"image" has no {name}' for name, held in there.items() if not held]
+    repo, parallel = check.get("aiter_repo"), check.get("parallel", PARALLEL)
+    if repo and not (isinstance(repo, str) and Path(repo).is_dir()):
+        faults.append('"aiter_repo" is not a directory')
+    if check.get("target_python") and not isinstance(check["target_python"], str):
+        faults.append('"target_python" is not a command')
+    if type(parallel) is not int or parallel < 1:
+        faults.append('"parallel" is not a number of chains, 1 or more')
+    return faults
+
+
 def settings(context):
-    check = context.runner.get("check")
-    gate = check.get("gate") if isinstance(check, dict) else None
-    words = isinstance(gate, list) and gate and all(isinstance(word, str) for word in gate)
-    if not words or not isinstance(check.get("image"), str):
-        said = 'it needs "gate", a command, and "image", a directory'
-        raise Stop("check_not_configured", 'reading the runner\'s "check"', said)
-    return check
+    if faults := check_faults(context.runner):
+        raise Stop("check_not_configured", 'reading the runner\'s "check"', "; ".join(faults))
+    return context.runner["check"]
 
 
 def command_of(check, *words):

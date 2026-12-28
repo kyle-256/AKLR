@@ -175,7 +175,7 @@ class Run:
         tree = root / "tree"
         tree.mkdir()
         subprocess.run(["git", "-C", str(tree), "init", "-q"], check=True)
-        (root / "image").mkdir()
+        (root / "image/rootfs").mkdir(parents=True)
         (root / "image/config.json").write_text("{}")
         check = {"gate": ["{python}", str(fake / "gate.py")], "image": str(root / "image")}
         self.runner = {"tree": str(tree), "check": check}
@@ -312,6 +312,32 @@ def test_a_runner_that_does_not_say_how_to_check_starts_nothing(tmp_path, monkey
     with pytest.raises(Stop) as stopped:
         run.patch(1)
     assert stopped.value.reason == "check_not_configured" and not run.chains()
+
+
+@pytest.mark.parametrize(
+    ("change", "faults"),
+    [
+        ({}, []),
+        ({"gate": []}, ['it needs "gate", a command as a list of words']),
+        ({"gate": "python gate.py"}, ['it needs "gate", a command as a list of words']),
+        ({"image": None}, ['it needs "image", a directory']),
+        ({"image": "{tmp}"}, ['"image" has no rootfs', '"image" has no config.json']),
+        ({"aiter_repo": "{tmp}/absent"}, ['"aiter_repo" is not a directory']),
+        ({"target_python": 3}, ['"target_python" is not a command']),
+        ({"parallel": 0}, ['"parallel" is not a number of chains, 1 or more']),
+        ({"parallel": True}, ['"parallel" is not a number of chains, 1 or more']),
+    ],
+)
+def test_what_a_runner_s_check_lacks_is_said_without_running_anything(tmp_path, change, faults):
+    (tmp_path / "image/rootfs").mkdir(parents=True)
+    (tmp_path / "image/config.json").write_text("{}")
+    check = {"gate": ["gate"], "image": str(tmp_path / "image")}
+    check |= {k: v.replace("{tmp}", str(tmp_path)) if isinstance(v, str) else v for k, v in change.items()}
+    assert patch.check_faults({"check": check}) == faults
+
+
+def test_a_runner_without_a_check_lacks_both_of_what_it_needs():
+    assert patch.check_faults({}) == ['it needs "gate", a command, and "image", a directory']
 
 
 def test_the_check_of_each_change_is_judged_and_its_chain_goes_with_it(tmp_path, monkeypatch):
