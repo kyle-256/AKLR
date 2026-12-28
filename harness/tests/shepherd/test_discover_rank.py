@@ -1098,3 +1098,97 @@ def test_a_file_of_another_schema_stops_it_and_records_need_the_tree(world, read
         world(held_for_constants(), extra=read(schema="other"))
     with pytest.raises(SystemExit, match="needs --tree"):
         world(held_for_constants(), extra=read()[2:])
+
+
+# 240 x 5120 and 40000 x 6400 bfloat16: 514.5 MB, of which the 256 MiB cache cannot hold 246.0 MB, 30.75 us at 8 TB/s
+BIG = [{"name": "w", "shape": [40000, 6400], "dtype": "bfloat16"}]
+READ_US = (240 * 5120 * 2 + 40000 * 6400 * 2 - (256 << 20)) / 8e6
+
+
+def dense(name, covers, weight=BIG, contract="gemm@1.0", **more):
+    takeover = {"contract": contract, "params": {"a": "x", "b": "w"}, "change": "attach a route"}
+    return question(name, covers, one={"args": ARGS + weight, "takeover": takeover}, **more)
+
+
+def on_card(pack, card="mi355x"):
+    workload = f"a-model/{card}/sglang/a-load"
+    (pack / "index.json").write_text(json.dumps({"load_info": {"workload": workload}}))
+
+
+def only(got):
+    (one,) = [q for name in (*rank.LISTS,) for q in got[name]]
+    return one
+
+
+def test_a_matrix_product_takes_no_shorter_than_it_reads_what_the_cache_cannot_hold(world):
+    on_card(world.pack)
+    got, text = world(dense("Q2", ["h2"]))
+    one = only(got)
+    assert got["card"] == "mi355x" and one["read_floor"]["us_per_launch"] == pytest.approx(READ_US, abs=1e-3)
+    assert one["gain_bound_of_step"] == pytest.approx(0.04 * (1 - READ_US / 40), abs=1e-5)
+    assert one["gain_bound_by_launch_floor_of_step"] == pytest.approx(0.04 * (1 - 4 / 40))
+    assert "**Read floor**: 30.8 us a launch" in text and "would be 3.60% of the step" in text
+    # read whole, nothing from the cache: the 514.5 MB take 64.3 us, longer than the launch, which keeps its floor
+    assert one["gain_bound_if_read_whole_of_step"] == pytest.approx(0.04 * (1 - 4 / 40))
+
+
+def test_a_launch_shorter_than_the_read_keeps_the_launch_floor(world):
+    on_card(world.pack)
+    got, _ = world(dense("Q1", ["h1"]))
+    assert only(got)["gain_bound_of_step"] == pytest.approx(0.02 * (1 - 4 / 5))
+
+
+@pytest.mark.parametrize(
+    "card, weight, said",
+    [
+        ("mi355x", [{"name": "w", "shape": [64, 5120], "dtype": "bfloat16"}], "fit in the last-level cache"),
+        ("another", BIG, "names no card"),
+        (None, BIG, "names no card"),
+        (
+            "mi355x",
+            [{"name": "w", "shape": [40000, 6400], "dtype": "a-dtype"}],
+            "of its operand w is not read",
+        ),
+        ("mi355x", [{"name": "w", "shape": None, "dtype": "bfloat16"}], "of its operand w is not read"),
+    ],
+)
+def test_where_the_read_floor_is_not_known_nothing_is_taken_off(world, card, weight, said):
+    if card:
+        on_card(world.pack, card)
+    got, text = world(dense("Q2", ["h2"], weight=weight))
+    assert only(got)["gain_bound_of_step"] == pytest.approx(0.04 * (1 - 4 / 40))
+    assert said in text
+
+
+def test_a_call_that_is_not_a_matrix_product_has_no_read_floor(world):
+    on_card(world.pack)
+    got, text = world(dense("Q2", ["h2"], contract="rmsnorm@1.0"))
+    assert only(got)["read_floor"] is None and "Read floor" not in text
+    assert only(got)["gain_bound_of_step"] == pytest.approx(0.04 * (1 - 4 / 40))
+
+
+def test_the_sum_over_the_questions_takes_the_read_floor_too(world):
+    on_card(world.pack)
+    _, plain = world(question("Q2", ["h2"]))
+    _, read = world(dense("Q2", ["h2"]))
+    assert "3.60%" in plain and f"{0.04 * (1 - READ_US / 40):.2%}" in read
+
+
+def test_the_figure_of_operands_read_whole_stands_beside_the_bound_and_orders_nothing(world):
+    on_card(world.pack)
+    # 248 MB fit in the cache: the bound keeps the launch floor, and read whole they take 31.3 us
+    held = [{"name": "w", "shape": [19360, 6400], "dtype": "bfloat16"}]
+    got, text = world(dense("Q2", ["h2"], weight=held))
+    one = only(got)
+    whole = 0.04 * (1 - (240 * 5120 * 2 + 19360 * 6400 * 2) / 8e6 / 40)
+    assert one["gain_bound_of_step"] == pytest.approx(0.04 * (1 - 4 / 40))
+    assert one["gain_bound_if_read_whole_of_step"] == pytest.approx(whole, abs=1e-5)
+    assert f"| {0.04 * 0.9:.2%} | {whole:.2%}; the bound takes 256 MiB of cache off |" in text
+    assert "that one is not a bound" in text
+
+
+def test_no_column_where_no_question_has_a_second_figure(world):
+    on_card(world.pack)
+    got, text = world(question("Q2", ["h2"]))
+    assert only(got)["gain_bound_if_read_whole_of_step"] is None
+    assert "If read whole" not in text and "| At most of the step | Note |" in text

@@ -44,6 +44,7 @@ aiter/ops/topk.py:41 biased_grouped_topk
 
 #### P2 · Q2 · ExampleAttention.project_queries
 - **Upper bound of the gain**: at most 6.00% of the step, at most 5.40% of the whole request. It takes 8.00% of the step (960 us a step, 16.0 us a launch); step 12.00 ms (baseline), launch floor 4.0 us. A bound, not a forecast
+- **Read floor**: none, its operands (18 MB a launch) fit in the last-level cache
 - **Call site**: `sglang/srt/models/example.py:210` `ExampleAttention.project_queries`
 - **Arguments**: `x` [240, 5120] bfloat16; `weight` [1536, 5120] bfloat16
 - **How AKLR takes it**: contract `gemm@1.0`. Add a route on the function that projects the queries.
