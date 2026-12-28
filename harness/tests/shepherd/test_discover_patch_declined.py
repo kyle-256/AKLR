@@ -729,7 +729,7 @@ def test_a_row_the_builder_could_not_serve_says_why(tmp_path, monkeypatch, asks)
     why = "the check without the patch did not run" if asks else f"{chain.NEEDS_BUILDER} 'self' of L.f"
     rows = [{"id": "q", "verdict": "undecided", "why": why} | asks]
     args = argparse.Namespace(
-        tree="t", engine_source="e", image="i", parallel=1, sandbox_uid=None, aiter_repo=None
+        tree="t", engine_source="e", image="i", parallel=1, sandbox_uid=None, aiter_repo=None, budget=None
     )
     assert chain.with_built_arguments(args, "base", tmp_path, rows) == {}
     assert rows[0]["why"].endswith("2 tries, the last: the run does not reproduce the record")

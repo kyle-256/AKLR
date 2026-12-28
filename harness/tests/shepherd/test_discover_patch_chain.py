@@ -406,3 +406,57 @@ def test_every_module_the_check_imports_inside_the_image_is_copied_there():
                 todo += [n for n in names if n and (here / f"{n}.py").is_file() and f"{n}.py" not in found]
     assert found == set(verify.IN_IMAGE)
     assert baseline_check.VIEWS and callable(baseline_check.baseline_check)
+
+
+def test_no_agent_is_started_where_the_check_cannot_import_the_routes(tmp_path, monkeypatch):
+    (tmp_path / "targets/a-q1").mkdir(parents=True)
+    (tmp_path / "targets/a-q1/case.json").write_text("{}")
+    args = argparse.Namespace(only=None, tree="t", image="i", aiter_repo=None)
+    index = [{"id": "a-q1", "handed_over": True}]
+    failing = [
+        {"verdict": "undecided", "why": "the tree's routes do not import in the image", "log": ["E: x"]},
+        {
+            "verdict": "undecided",
+            "why": "the AITER of the check is not the sample's",
+            "aiter": {"from": None},
+        },
+        {"verdict": "undecided", "why": "the check ended with exit 1", "aiter": {"from": "image"}},
+    ]
+    for said in failing:
+        monkeypatch.setattr(chain.verify, "check", lambda *a, said=said, **k: said)
+        with pytest.raises(SystemExit, match="no agent was started"):
+            chain.check_environment(args, "base", tmp_path, index)
+    # a question the check cannot put together is that question's own
+    said = {"verdict": "undecided", "why": "no function 'f' in the image", "aiter": {"from": "image"}}
+    monkeypatch.setattr(chain.verify, "check", lambda *a, **k: said)
+    chain.check_environment(args, "base", tmp_path, index)
+    assert json.loads((tmp_path / "environment.json").read_text()) == said
+
+
+def test_the_writers_are_not_started_before_the_environment_is_checked(tmp_path, monkeypatch):
+    wrote = []
+    monkeypatch.setattr(chain, "image_fault", lambda image: None)
+    monkeypatch.setattr(chain, "head_of", lambda tree: "0" * 40)
+    monkeypatch.setattr(chain, "hand_over", lambda args, ran, out: [])
+
+    def cannot(*a):
+        raise SystemExit("the check cannot run here")
+
+    monkeypatch.setattr(chain, "check_environment", cannot)
+    monkeypatch.setattr(chain.write, "main", wrote.append)
+    given = ["--capture", "c", "--tree", str(tmp_path), "--image", "i", "--engine-source", "e"]
+    with pytest.raises(SystemExit, match="cannot run here"):
+        chain.main([*given, "--pack", "p", "--run", "r", "--out", str(tmp_path / "out")])
+    assert not wrote
+
+
+def test_the_builders_get_what_the_writers_left_of_the_budget(tmp_path):
+    weights = {"cache_read": 0.1}
+    limits = {"requests": 10, "weighted_input_tokens": 100, "weights": weights}
+    (tmp_path / "budget.json").write_text(json.dumps(limits))
+    used = {"requests": 4, "weighted_input_tokens": 40}
+    (tmp_path / "rows.json").write_text(json.dumps({"model_use": {"used": used}}))
+    left = chain.budget_left(tmp_path / "budget.json", tmp_path / "rows.json")
+    assert left == {"requests": 6, "weighted_input_tokens": 60, "weights": weights}
+    (tmp_path / "rows.json").write_text(json.dumps({"model_use": {"used": {"requests": 10}}}))
+    assert chain.budget_left(tmp_path / "budget.json", tmp_path / "rows.json") is None

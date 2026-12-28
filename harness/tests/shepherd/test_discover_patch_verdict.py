@@ -235,3 +235,32 @@ def test_compared_numbers_name_nothing_in_the_way():
 def test_a_match_against_the_question_alone_says_so():
     result = verdict.judge(CASE, facts(values=values(compared(against="question"))), TOUCHED)
     assert result["verdict"] == "taken" and "statement of the call only" in result["why"]
+
+
+def unchecked(why="w", **numbers):
+    return {"verdict": "undecided", "numbers": {"status": "unchecked", "why": why} | numbers}
+
+
+@pytest.mark.parametrize(
+    ("said", "cause"),
+    [
+        ({"verdict": "undecided", "why": "x", "aiter": {"from": None}}, "aiter_version"),
+        ({"verdict": "undecided", "raised": {"said": "failed jit build for module_x"}}, "missing_module"),
+        (unchecked(verdict.TOO_BIG, cannot="host"), "too_large_here"),
+        (unchecked(cannot="no_reference"), "no_reference"),
+        (unchecked(cannot="host"), None),
+        ({"verdict": "undecided", "why": "the call raised ValueError: bad shape"}, None),
+        ({"verdict": "taken", "numbers": {"status": "match"}, "aiter": {"from": None}}, None),
+        ({"verdict": "not_taken", "why": "x", "aiter": {"from": None}}, None),
+        ({"verdict": "undecided", "numbers": {"status": "differ"}, "aiter": {"from": None}}, None),
+    ],
+)
+def test_only_a_reason_of_the_environment_gets_a_cause_code(said, cause):
+    assert verdict.cause_of(said) == cause
+
+
+def test_the_cause_codes_are_the_ones_the_card_takes():
+    check = (Path(verdict.__file__).parent / "verify_in_image.py").read_text()
+    assert f'TOO_BIG = "{verdict.TOO_BIG}"' in check
+    plan = (Path(verdict.__file__).parents[1] / "card/plan.py").read_text()
+    assert f"ENVIRONMENT = {verdict.CAUSES}".replace("'", '"') in plan

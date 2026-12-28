@@ -118,6 +118,7 @@ def arguments(argv):
         "--sandbox-uid", type=int, help="another unprivileged user than nobody for the agents"
     )
     parser.add_argument("--parallel", type=int, default=5, help="how many agents at once")
+    parser.add_argument("--budget", help="what this program may ask of the model (JSON), else budget.json")
     return parser.parse_args(argv)
 
 
@@ -137,7 +138,7 @@ def main(argv=None):
         if fault := agents.startup_fault(stage, "claude"):
             raise SystemExit(f"the agents' client does not start in its sandbox: {fault}")
         url, key, subscription = endpoint.credentials(os.environ)
-        budget = endpoint.Budget.of()
+        budget = endpoint.Budget.of(args.budget) if args.budget else endpoint.Budget.of()
         budget.keep(out / "model_use.jsonl")
         socket = stage.root / "model.sock"
         server = endpoint.start_endpoint(socket, url, key, agents.MODEL, budget, subscription)

@@ -113,6 +113,33 @@ def cannot_of(values):
     return said if isinstance(said, str) and said in CANNOT else "other"
 
 
+# the only reasons of the check's environment for which a change it did not decide may still go on a card (card/plan.py)
+CAUSES = ("missing_module", "aiter_version", "too_large_here", "no_reference")
+# how a module that the image holds no build of shows: AITER tries to compile it on its first call, which fails here
+NOT_BUILT = ("failed jit build", "raise_build_error", "] build [module_")
+# verify_in_image.TOO_BIG, which this process does not import
+TOO_BIG = "the sampled shapes are too large to run here"
+
+
+def cause_of(result):
+    """Which of ``CAUSES`` left ``result``, the record of a check, undecided; None where it decided, or where what
+    left it open is not the environment's. What it goes by comes from the interpreter that ran the patched tree."""
+    numbers = result.get("numbers") or {}
+    if result.get("verdict") != "undecided" or numbers.get("status") == "differ":
+        return None
+    aiter = result.get("aiter") or {}
+    if aiter and aiter.get("from") is None:
+        return "aiter_version"  # the sample's AITER could not be put there
+    said = json.dumps([result.get(name) for name in ("why", "raised", "log")] + [numbers.get("why")])
+    if any(one in said for one in NOT_BUILT):
+        return "missing_module"
+    if numbers.get("why") == TOO_BIG:
+        return "too_large_here"
+    if numbers.get("cannot") == "no_reference":
+        return "no_reference"
+    return None
+
+
 def judge(case, facts, touched):
     """The verdict on ``case`` from ``facts``. ``touched``: the files the patch changes, None without a patch."""
     if not isinstance(facts, dict):

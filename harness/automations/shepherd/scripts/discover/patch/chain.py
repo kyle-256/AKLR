@@ -3,11 +3,12 @@
     python3 chain.py --capture CAPTURE --tree AKLR --image IMAGE --out NEW_DIR
         [--aiter-stack image] [--regression] [--engine-source DIR] [--pack PACK] [--run RUN_OUT]
         [--target-python PYTHON] [--verified RECORDS] [--only ID ...] [--minutes N] [--parallel N] [--sandbox-uid UID]
-        [-- arguments of run.py]
+        [--aiter-repo REPO] [--budget FILE] [-- arguments of run.py]
 
 The steps: the evidence pack of the sample (evidence/pack.py, unless ``--pack`` gives one; the engine's and AITER's
 sources are those the sample carries), its diagnosis (run.py, unless ``--run`` gives its output), the handoff of the questions it
-confirms (handoff.py), one agent per question writing the plugin change (write.py), the card-less check of each
+confirms (handoff.py), a check that the tree's routes import in the image with the sample's AITER (no agent is
+started where they do not), one agent per question writing the plugin change (write.py), the card-less check of each
 change (verify.py, after calls.py where the sample does not give the call's outer arguments), and for a change whose
 route is taken but that no kernel serves yet, the kernel target of the calls it recorded (target.py), with the schema
 points that are missing. A kernel target does not wait for the numbers: they stay a column of their own. Nothing is pushed and
@@ -113,6 +114,10 @@ def arguments(argv):
     parser.add_argument(
         "--sandbox-uid", type=int, help="another unprivileged user than nobody for the agents"
     )
+    parser.add_argument(
+        "--budget",
+        help="what the diagnosis, the writers and the builders may together ask of the model (JSON)",
+    )
     args = parser.parse_args(argv)
     args.rest = rest
     if not args.engine_source:
@@ -172,6 +177,14 @@ def build_pack(args, out):
         raise SystemExit(f"no pack of the sample: {error.why}") from None
 
 
+def sampled_aiter(capture):
+    """The AITER commit the sample records that it was served on, or None."""
+    try:
+        return json.loads(Path(capture, "manifest.json").read_text())["aiter"]["commit"] or None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def diagnose(args, out):
     command = [sys.executable, str(HERE.parent / "run.py"), "--pack", args.pack, "--out", str(out)]
     command += ["--tree", args.tree, "--capture", args.capture]
@@ -181,6 +194,10 @@ def diagnose(args, out):
         command += ["--verified", args.verified]
     if args.sandbox_uid:
         command += ["--sandbox-uid", str(args.sandbox_uid)]
+    if args.aiter_repo and "--aiter-repo" not in args.rest and (commit := sampled_aiter(args.capture)):
+        command += ["--aiter-repo", args.aiter_repo, "--aiter-commit", commit]
+    if args.budget:
+        command += ["--budget", args.budget]
     if subprocess.run(command + args.rest).returncode:
         raise SystemExit(
             f"the diagnosis did not finish: {why_stopped(out)}\nResume it with run.py --resume {out}"
@@ -215,13 +232,46 @@ def hand_over(args, ran, out):
     return index
 
 
+def import_fault(said):
+    """Why nothing can be checked here, from the record of a check of the unpatched tree; None where its routes and
+    the sample's AITER import."""
+    aiter, why = said.get("aiter") or {}, str(said.get("why"))
+    if aiter and aiter.get("from") is None:
+        return why
+    if "routes do not import" in why or "the check ended with exit" in why or "did not end in" in why:
+        return why + "".join(f"\n{line}" for line in said.get("log") or [])
+    return None  # a question the check cannot put together is that question's own
+
+
+def check_environment(args, base, out, index):
+    """Stop before an agent is asked where the check could not judge what it writes."""
+    wanted = [r["id"] for r in index if r.get("handed_over") and (not args.only or r["id"] in args.only)]
+    if not wanted:
+        return
+    case = json.loads((out / "targets" / wanted[0] / "case.json").read_text())
+    said = verify.check(args.tree, base, case, None, args.image, **write.taking(args.aiter_repo))
+    (out / "environment.json").write_text(json.dumps(said, indent=1) + "\n")
+    if why := import_fault(said):
+        raise SystemExit(f"the check cannot run here, so no agent was started: {why}")
+
+
 def agents_options(args):
     options = ["--engine-source", args.engine_source, "--image", args.image, "--parallel", str(args.parallel)]
     if args.sandbox_uid:
         options += ["--sandbox-uid", str(args.sandbox_uid)]
     if args.aiter_repo:
         options += ["--aiter-repo", args.aiter_repo]
+    if args.budget:
+        options += ["--budget", args.budget]
     return options
+
+
+def budget_left(budget, ledger_of):
+    """``budget`` less what ``ledger_of``, a record with "model_use", says was used; None where a limit is reached."""
+    limits = json.loads(Path(budget).read_text())
+    used = (json.loads(Path(ledger_of).read_text()).get("model_use") or {}).get("used") or {}
+    left = {name: said if name == "weights" else said - used.get(name, 0) for name, said in limits.items()}
+    return None if any(said <= 0 for name, said in left.items() if name != "weights") else left
 
 
 def with_built_arguments(args, base, out, rows):
@@ -234,6 +284,14 @@ def with_built_arguments(args, base, out, rows):
     ]
     if not wanted:
         return {}
+    if args.budget:
+        if (left := budget_left(args.budget, out / "write" / "rows.json")) is None:
+            for row in rows:
+                if row["id"] in wanted:
+                    row["why"] = f"{row['why']}; no builder was asked: the model budget is used up"
+            return {}
+        (out / "builders_budget.json").write_text(json.dumps(left, indent=1) + "\n")
+        args = argparse.Namespace(**vars(args) | {"budget": str(out / "builders_budget.json")})
     options = [
         "--repo",
         args.tree,
@@ -260,7 +318,16 @@ def with_built_arguments(args, base, out, rows):
         asked = case | {"builder": built[row["id"]]}
         checked = write.checked_change(args.tree, base, asked, patch, args.image, args.aiter_repo)
         (out / "write" / row["id"] / "verify_built.json").write_text(json.dumps(checked, indent=1) + "\n")
-        kept = ("applied", "verdict", "wiring", "numbers", "why", "kernel_state", "needs_builder")
+        kept = (
+            "applied",
+            "verdict",
+            "wiring",
+            "numbers",
+            "why",
+            "cause_code",
+            "kernel_state",
+            "needs_builder",
+        )
         row |= {k: checked.get(k) for k in kept}
         row["outcome"] = write.outcome_of(True, checked)
         row |= write.widening(out / "write", row, checked)
@@ -472,6 +539,8 @@ def main(argv=None):
             diagnose(args, ran)
     with step("handoff"):
         index = hand_over(args, ran, out)
+    with step("environment check"):
+        check_environment(args, base, out, index)
     options = [
         "--repo",
         args.tree,

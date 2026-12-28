@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from discover import agents, endpoint, sandbox
-from discover.patch import gates, op_doubles, verify
+from discover.patch import gates, op_doubles, verdict, verify
 
 HERE = Path(__file__).resolve().parent
 ALLOWED = ("aklr/plugins/", "tests/plugins/")
@@ -299,17 +299,24 @@ def taking(aiter_repo):
 
 
 def checked_change(repo, base, case, patch, image, aiter_repo=None):
+    """``checked`` with, where the environment of the check left it undecided, its "cause_code" (verdict.py)."""
+    said = change_check(repo, base, case, patch, image, aiter_repo)
+    cause = verdict.cause_of(said)
+    return said | ({"cause_code": cause} if cause else {})
+
+
+def change_check(repo, base, case, patch, image, aiter_repo=None):
     """verify.check of ``patch``. Where a route declined the sampled call, a wiring counts only if the call is handed
     back without the patch and the patched route is then tried at values the sample does not show: still handed back
     at all of them, the change stands; taken at some, "widened" lists them for a person to decide; taken at some
     with no hand-back left that reads the value, the condition is gone and "removed" lists them."""
     more = taking(aiter_repo)
-    checked = verify.check(repo, base, case, patch, image, **more)
-    if not case.get("declined") or checked.get("wiring") != "taken":
-        return checked
+    first = verify.check(repo, base, case, patch, image, **more)
+    if not case.get("declined") or first.get("wiring") != "taken":
+        return first
 
     def not_shown(why, **more):
-        return checked | {"verdict": "undecided", "wiring": None, "why": why} | more
+        return first | {"verdict": "undecided", "wiring": None, "why": why} | more
 
     before = verify.check(repo, base, case, None, image, **more)
     if before.get("verdict") == "taken":
@@ -333,18 +340,18 @@ def checked_change(repo, base, case, patch, image, aiter_repo=None):
             widened.append(probe)  # the route did not take this value before the patch
     if not widened:
         if not untried:
-            return checked
+            return first
         why = f"the condition at values not sampled could not be checked: {untried[0]}"
         return not_shown(why, needs_builder=not case.get("builder"))
     at = ", ".join(f"{name}={value!r}" for probe in widened for name, value in probe.items())
     names = sorted({name for probe in widened for name in probe})
     if gone := no_longer_asked(repo, base, case, patch, names):
         why = f"no hand-back reads {', '.join(gone)} any more, and the call is taken with {at}"
-        return checked | {"verdict": "not_taken", "wiring": None, "why": why, "removed": widened}
+        return first | {"verdict": "not_taken", "wiring": None, "why": why, "removed": widened}
     why = f"taken at values the sample does not show ({at}): a person decides"
     if untried:
         why = f"{why}; {len(untried)} other value(s) could not be tried: {untried[0]}"
-    return checked | {"why": why, "widened": widened}
+    return first | {"why": why, "widened": widened}
 
 
 def text_below(root):
@@ -497,7 +504,7 @@ def checked_row(args, out, change, first, i):
         else:
             checked = {"verdict": "not_taken", "why": "the agent changed nothing", "applied": False}
         (here / "verify.json").write_text(json.dumps(checked, indent=1) + "\n")
-        kept = ("applied", "verdict", "wiring", "numbers", "why", "kernel_state", "also_takes")
+        kept = ("applied", "verdict", "wiring", "numbers", "why", "cause_code", "kernel_state", "also_takes")
         row |= {k: checked.get(k) for k in (*kept, "needs_builder")}
         row["outcome"] = outcome_of(patch, checked)
         row |= widening(out, row, checked)
@@ -523,6 +530,7 @@ def arguments(argv):
         "--sandbox-uid", type=int, help="another unprivileged user than nobody for the agents"
     )
     parser.add_argument("--parallel", type=int, default=5, help="how many agents at once")
+    parser.add_argument("--budget", help="what this program may ask of the model (JSON), else budget.json")
     return parser.parse_args(argv)
 
 
@@ -549,7 +557,7 @@ def main(argv=None):
         if fault := agents.startup_fault(stage, "claude"):
             raise SystemExit(f"the agents' client does not start in its sandbox: {fault}")
         url, key, subscription = endpoint.credentials(os.environ)
-        budget = endpoint.Budget.of()
+        budget = endpoint.Budget.of(args.budget) if args.budget else endpoint.Budget.of()
         budget.keep(out / "model_use.jsonl")
         socket = stage.root / "model.sock"
         server = endpoint.start_endpoint(socket, url, key, agents.MODEL, budget, subscription)
