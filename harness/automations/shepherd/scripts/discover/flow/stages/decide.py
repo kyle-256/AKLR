@@ -3,7 +3,8 @@ runner's tree: what is kept is written as a list of patches and schema files the
 
 A candidate is kept only where all five hold: it was served by the new path, no error is above the engine's, the memory
 holds the load, the workload is faster end to end by more than the spread, and that was measured in service, not on a
-kernel alone. Two or more kept are also measured together; where that does not hold, only the best one is kept.
+kernel alone. Two or more kept are also measured together; where that does not hold, or two of them give one schema file
+different contents so that no tree holds both, only the best one is kept.
 
 After a card was used, what it ran on has to be seen restored: the server stopped, the machine gone and the runner's
 tree as it was. Where one of them is not seen, this stage fails as unconfirmed and says which.
@@ -101,21 +102,26 @@ class Decide(Stage):
             return
         made = [context.items("patch")[item]["outputs"] for item in kept]
         patches = [outputs["patch"]["sha256"] for outputs in made if "patch" in outputs]
-        schemas = {}
+        schemas, two_contents = {}, False
         for item in kept:
-            # where two change one file, the run of them together cannot hold both and is not of these candidates
-            schemas |= context.items("card")[item]["facts"].get("schemas") or {}
-        results = read(context.output("card", "combined", kept[0]))
-        status, reason, _, facts = judge(results, context.config["goal"], patches, context.rehearsal, schemas)
+            for name, digest in (context.items("card")[item]["facts"].get("schemas") or {}).items():
+                two_contents |= schemas.setdefault(name, digest) != digest
         points = [str(point) for point in context.config["goal"]["points"]]
         gains = {
             item: min(context.items("compare")[item]["facts"][p]["gain"] for p in points) for item in kept
         }
         best = max(kept, key=gains.get)
-        together = min(facts[p]["gain"] for p in points) if facts and status == PASSED else None
-        if together is not None and together >= gains[best] - max(facts[p]["noise"] for p in points):
-            return
+        if two_contents:
+            why = "same_schema_file_with_other_content"
+        else:
+            results = read(context.output("card", "combined", kept[0]))
+            status, reason, _, facts = judge(
+                results, context.config["goal"], patches, context.rehearsal, schemas
+            )
+            together = min(facts[p]["gain"] for p in points) if facts and status == PASSED else None
+            if together is not None and together >= gains[best] - max(facts[p]["noise"] for p in points):
+                return
+            why = reason or ("lost_when_combined" if results else "not_measured_together")
         for item in kept:
             if item != best:
-                why = "lost_when_combined" if results else "not_measured_together"
-                decisions[item] |= {"destination": "rolled_back", "reason": reason or why}
+                decisions[item] |= {"destination": "rolled_back", "reason": why}

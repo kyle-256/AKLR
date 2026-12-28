@@ -271,24 +271,28 @@ def test_b_has_to_differ_from_a_by_exactly_the_patches_and_files(held, patches, 
     assert said[0] == status, said
 
 
-def test_a_measured_candidate_is_kept_as_the_files_it_was_measured_with(tmp_path):
+def decided(tmp_path, gains):
+    """⑩ of kept candidates, each ``name: (its schema files, its gain)``: (the decisions, kept.json's list)."""
     tree = tmp_path / "tree"
     tree.mkdir()
     git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@localhost"]
     for command in (["init", "-q"], ["commit", "-qm", "base", "--allow-empty"]):
         subprocess.run([*git, *command], check=True)
     passed = {"status": PASSED, "reason": "", "destination": "", "outputs": {}}
-    card = passed | {"facts": {"rules": {"hit": True, "precision": True, "vram": True}, "machine_gone": True}}
-    card["facts"]["schemas"] = {NAME: "1"}
+    rules = {"rules": {"hit": True, "precision": True, "vram": True}, "machine_gone": True}
     tables = {
-        "card": {ITEM: card},
-        "compare": {ITEM: passed | {"facts": {"4": {"gain": 0.2, "noise": 0.01}}}},
+        "card": {item: passed | {"facts": rules | {"schemas": files}} for item, (files, _) in gains.items()},
+        "compare": {
+            item: passed | {"facts": {"4": {"gain": gain, "noise": 0.01}}}
+            for item, (_, gain) in gains.items()
+        },
     }
-    tables |= {name: {ITEM: passed | {"facts": {}}} for name in ("triage", "patch", "verify", "review")}
+    for name in ("triage", "patch", "verify", "review"):
+        tables[name] = {item: passed | {"facts": {}} for item in gains}
     context = SimpleNamespace(
         items=lambda name: tables[name],
-        record=lambda _: ({"candidates": [ITEM]}, None),
-        output=lambda stage, name, item: tmp_path / "run/08-card/attempt-1/machine/measured" / item,
+        record=lambda _: ({"candidates": list(gains)}, None),
+        output=lambda stage, name, item: tmp_path / "run/08-card/attempt-1/machine" / name / item,
         out=tmp_path / "run",
         runner={"tree": str(tree)},
         config={"goal": GOAL},
@@ -298,9 +302,26 @@ def test_a_measured_candidate_is_kept_as_the_files_it_was_measured_with(tmp_path
     out = tmp_path / "decide"
     out.mkdir()
     Decide().run(context, out)
-    kept = json.loads((out / "kept.json").read_text())["kept"]
+    said = json.loads((out / "decision.json").read_text())
+    return said, json.loads((out / "kept.json").read_text())["kept"]
+
+
+def test_a_measured_candidate_is_kept_as_the_files_it_was_measured_with(tmp_path):
+    _, kept = decided(tmp_path, {ITEM: ({NAME: "1"}, 0.2)})
     accepted = f"08-card/attempt-1/machine/measured/{ITEM}/accepted"
     assert kept == [{"candidate": ITEM, "schemas": {NAME: "1"}, "accepted": accepted}]
+
+
+@pytest.mark.parametrize(
+    "other, reason",
+    [("2", "same_schema_file_with_other_content"), ("1", "no_comparison")],
+)
+def test_two_kept_that_give_one_file_two_contents_are_not_taken_for_measured_together(
+    tmp_path, other, reason
+):
+    said, kept = decided(tmp_path, {"a": ({NAME: "1"}, 0.3), "b": ({NAME: other}, 0.2)})
+    assert [one["candidate"] for one in kept] == ["a"]
+    assert (said["b"]["destination"], said["b"]["reason"]) == ("rolled_back", reason)
 
 
 def test_the_report_names_the_frozen_schema_files_and_the_measured_ones(tmp_path):
