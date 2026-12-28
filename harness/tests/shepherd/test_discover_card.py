@@ -1173,6 +1173,22 @@ def test_a_server_is_held_to_what_the_sample_was_launched_with(tmp_path, monkeyp
     assert serve.unlike_sample(plan | {"sampled_env": None}, group, "P", {}) == []
 
 
+def test_the_network_the_ranks_meet_on_is_the_machines_and_not_the_samples(tmp_path, monkeypatch):
+    serve = card_serve()
+    plan = {"server": {}, "sampled_env": {"GLOO_SOCKET_IFNAME": "eth0"}}
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+    monkeypatch.delenv("NCCL_SOCKET_IFNAME", raising=False)
+    assert serve.server_env(tmp_path, plan)["GLOO_SOCKET_IFNAME"] == "eth0"
+    for name in serve.NETWORK:
+        monkeypatch.setenv(name, "lo")
+    env = serve.server_env(tmp_path, plan)
+    assert {env[name] for name in serve.NETWORK} == {"lo"}
+    assert serve.unlike_sample(plan, {"contracts": []}, "P", env) == []
+    # where the image's environment is given too, which carries none of this process's
+    (tmp_path / "image_env.json").write_text("{}")
+    assert serve.server_env(tmp_path, {"server": {}})["NCCL_SOCKET_IFNAME"] == "lo"
+
+
 def test_the_environment_is_what_each_process_recorded_and_a_missing_record_does_not_stand(tmp_path):
     serve = card_serve()
     plan = {"sampled_env": {"HF_HUB_OFFLINE": "1"}}

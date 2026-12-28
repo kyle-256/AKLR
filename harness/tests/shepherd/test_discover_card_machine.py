@@ -1,0 +1,326 @@
+"""discover/card/machine.py end to end against the card check's stand-in engine (test_discover_card.py), with stand-ins
+for what needs a card or a machine: the install, the confinement, the measurement of the workload and the memory watch.
+The card check itself is the real plan.py, job.py and judge.py."""
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("card_tests", HERE / "test_discover_card.py")
+cards = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cards)
+
+CARD = cards.CARD
+REPO = cards.REPO
+world, real_world, real_tree = cards.world, cards.real_world, cards.real_tree
+spec = importlib.util.spec_from_file_location("card_machine", CARD / "machine.py")
+machine = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(machine)
+
+# in place of userns.py and shut.py: what is looked at from inside is said to hold, anything else runs as it is
+SHUT = """
+import json, os, sys
+words = sys.argv[1:]
+if "-c" in words and "def unreached" in words[words.index("-c") + 1]:
+    names = ("egress", "metadata_and_token", "outside_hidden", "weights_read_only")
+    bad = os.environ.get("STAND_IN_OPEN", "")
+    print("LOOK " + json.dumps({name: [name != bad, ["as the stand-in says"]] for name in names}))
+    sys.exit(0)
+os.execv(words[0], words)
+"""
+# in place of `workload measure`: B is faster than A by what STAND_IN_GAIN says, in the files it leaves
+MEASURE = """
+import json, os, sys
+from pathlib import Path
+words = sys.argv[1:]
+given = lambda name: [words[k + 1] for k, word in enumerate(words) if word == name]
+out, repeats = Path(given("--out")[0]), int(given("--repeats")[0])
+versions = [json.loads(Path(p).read_text()) for p in given("--version")]
+assert all(Path(v["checkout"], "aklr").is_dir() for v in versions)
+patched = [(Path(v["checkout"]) / "aklr/plugins/routes/decode_q1.py").is_file() for v in versions]
+assert patched == [False, True], patched
+gain = float(os.environ.get("STAND_IN_GAIN", "0.1"))
+repetitions = []
+for repeat in range(repeats):
+    for label in ("AB" if repeat % 2 == 0 else "BA"):
+        n = len(repetitions)
+        at = lambda s: f"2026-01-01T{n:02d}:00:{s:02d}Z"
+        base = 100.0 + repeat
+        raw = {"total_token_throughput": base * (1 + gain if label == "B" else 1), "p90_ttft_ms": 1.0,
+               "p90_tpot_ms": 1.0}
+        repetitions.append({"version": label, "started_at": at(0), "finished_at": at(50), "error": None,
+                            "points": [{"conc": 4, "status": "ok", "started_at": at(10), "raw": raw}]})
+        folder = out / "repetitions" / f"{n + 1}-{label}"
+        (folder / "w/c4").mkdir(parents=True)
+        (folder / "server.log").write_text(
+            "KV Cache is allocated. dtype: x, #tokens: 1000000, K size: 50.00 GB, V size: 50.00 GB\\n"
+            "max_total_num_tokens=1000000, chunked_prefill_size=16384, available_gpu_mem=8.0 GB\\n")
+        said = {"total_input_tokens": 90000, "total_output_tokens": 10000, "num_prompts": 100, "max_concurrency": 4}
+        (folder / "w/c4/result.json").write_text(json.dumps(said))
+(out / "results.json").write_text(json.dumps({"outcome": "measured", "repetitions": repetitions}))
+"""
+WATCH = """
+import json, sys, time
+from datetime import datetime, timezone
+out = sys.argv[sys.argv.index("--out") + 1]
+stamp = lambda text: datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp()
+with open(out, "w") as lines:
+    for hour in range(8):
+        for second in range(51):
+            t = stamp(f"2026-01-01T{hour:02d}:00:{second:02d}")
+            lines.write(json.dumps({"t": t, "used_mb": {"0": 20480}}) + "\\n")
+time.sleep(600)
+"""
+
+
+def free_port():
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        return free.getsockname()[1]
+
+
+def stand_ins(at):
+    """(the programs file, HF_HUB_CACHE) of a machine that needs no card."""
+    for name, text in (("shut", SHUT), ("measure", MEASURE), ("watch", WATCH)):
+        (at / f"stand_{name}.py").write_text(text)
+    hub = at / "hub"
+    repo = hub / "models--org--m"
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs/main").write_text("r1\n")
+    (repo / "snapshots/r1").mkdir(parents=True)
+    plan = {
+        "framework": {"id": "sglang"},
+        "recipe": {},
+        "client": {"repo": "o/c", "sha": "0" * 40},
+        "weights": {"repo": "org/m"},
+    }
+    nothing = [sys.executable, "-c", "pass"]
+    python = [sys.executable, "-B"]
+    programs = {
+        "install": nothing,
+        "fetch": nothing,
+        "resolve": [sys.executable, "-c", f"print('RESOLVED ' + {json.dumps(json.dumps(plan))})"],
+        "shut": [sys.executable, str(at / "stand_shut.py")],
+        "job": [*python, str(CARD / "job.py"), "--device", "cpu", "--port", str(free_port())],
+        "measure": [*python, str(at / "stand_measure.py")],
+        "watch": [*python, str(at / "stand_watch.py")],
+        "homes": [str(at / "home")],
+        "shared": str(at / "no-such-shared-disk"),
+    }
+    (at / "programs.json").write_text(json.dumps(programs))
+    return at / "programs.json", hub
+
+
+def job_of(world, patch_file, function="score", repeats=2):
+    """A job directory as the card stage makes it, with one candidate."""
+    chain, patch = cards.chain_of(world, patch_file, function=function)
+    at = world / "job"
+    shutil.copytree(chain, at / "inputs/c1/chain")
+    shutil.copyfile(patch, at / "inputs/c1/patch")
+    (at / "inputs/sample").mkdir(parents=True)
+    said = {"launch": {"profile": {"env": {"HF_HUB_OFFLINE": "1"}}}}
+    (at / "inputs/sample/manifest.json").write_text(json.dumps(said))
+    job = {
+        "candidates": {"c1": {"patch": "inputs/c1/patch", "chain": "inputs/c1/chain"}},
+        "goal": {"metric": "total_token_throughput", "repeats": repeats, "points": [4]},
+        "workload": "w",
+        "concurrency": 4,
+        "sample": {"manifest": "inputs/sample/manifest.json"},
+    }
+    (at / "job.json").write_text(json.dumps(job))
+    return at / "job.json", patch
+
+
+def command_of(world, job, out, programs):
+    words = [sys.executable, "-I", "-B", CARD / "machine.py", job, out, "--tree", world / "tree"]
+    return [str(word) for word in (*words, "--programs", programs)]
+
+
+def on_the_machine(world, job, **more):
+    """(exit code, what it printed, OUT)."""
+    programs, hub = stand_ins(world)
+    env = {name: value for name, value in os.environ.items() if not machine.shut.CREDENTIAL.search(name)}
+    env |= {"HF_HUB_CACHE": str(hub), "PYTHONPATH": os.pathsep.join([str(world / "image"), str(REPO)])} | more
+    out = world / "out"
+    words = command_of(world, job, out, programs)
+    done = subprocess.run(words, capture_output=True, text=True, timeout=900, env=env)
+    return done.returncode, done.stdout + done.stderr, out
+
+
+def test_a_served_kernel_gets_its_record_the_comparison_and_the_memory(real_world):
+    job, patch = job_of(real_world, cards.real_route())
+    code, said, out = on_the_machine(real_world, job)
+    digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+    assert code == 0, said
+    check = json.loads((out / "isolation_check.json").read_text())
+    assert check["passed"] is True and check["stand_in"] is True, check
+    record = json.loads((out / "card/c1.json").read_text())
+    assert (
+        record["patch_sha256"] == digest and record["stand_in"] is True and record["server_stopped"] is True
+    )
+    assert record["hit"]["served"] is True and record["hit"]["evidence"]["served_calls"] > 0, record
+    assert record["precision"] == {"above_native": False}, record
+    assert record["vram"]["fits"] is True and record["vram"]["steady_gb"] == 20.0, record
+    assert record["vram"]["more"]["steady_gb"] == 0.0
+    compared = json.loads((out / "compare/c1.json").read_text())
+    assert compared["candidate"] == {"patches": [digest]} and compared["outcome"] == "measured"
+    assert not (out / "combined.json").exists()  # one candidate
+    # the next stage's own reading of it
+    goal = json.loads(job.read_text())["goal"]
+    assert machine.gain_of(compared, goal, [digest], True)[0] == "passed"
+
+
+def test_a_route_that_hands_back_is_not_hit_and_is_not_measured(world):
+    job, _ = job_of(world, cards.route(), function="mlp")
+    code, said, out = on_the_machine(world, job)
+    assert code == 0, said
+    record = json.loads((out / "card/c1.json").read_text())
+    assert record["hit"]["served"] is False and record["hit"]["evidence"]["outcome"] == "wired_native", record
+    assert record["precision"] == {"above_native": True} and record["vram"]["fits"] is None
+    assert not (out / "compare").exists()
+
+
+@pytest.mark.parametrize(
+    ("more", "check"),
+    [({"STAND_IN_OPEN": "egress"}, "egress"), ({"SOME_API_KEY": "x"}, "credentials_environment")],
+    ids=["the network is reached", "a credential in the environment"],
+)
+def test_no_server_is_started_where_isolation_does_not_hold(world, more, check):
+    job, _ = job_of(world, cards.route(), function="mlp")
+    programs, hub = stand_ins(world)
+    env = {name: value for name, value in os.environ.items() if not machine.shut.CREDENTIAL.search(name)}
+    env |= {"HF_HUB_CACHE": str(hub)} | more
+    out = world / "out"
+    words = command_of(world, job, out, programs)
+    done = subprocess.run(words, capture_output=True, text=True, timeout=300, env=env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    said = json.loads((out / "isolation_check.json").read_text())
+    assert said["passed"] is False and said["checks"][check]["ok"] is False, said
+    assert "x" not in json.dumps(said["checks"].get("credentials_environment", {}).get("evidence"))
+    assert not (out / "card").exists() and not (out / "logs/install.log").exists()
+
+
+def test_a_credential_file_on_the_disk_stops_it_too(world):
+    job, _ = job_of(world, cards.route(), function="mlp")
+    (world / "home").mkdir()
+    (world / "home/.netrc").write_text("machine m login l password p\n")
+    code, said, out = on_the_machine(world, job)
+    assert code == 0, said
+    found = json.loads((out / "isolation_check.json").read_text())["checks"]["credentials_disk"]
+    assert found == {"ok": False, "evidence": {"present": [str(world / "home/.netrc")]}}
+
+
+@pytest.mark.parametrize("reached", [False, True], ids=["unreached", "reached"])
+def test_what_is_looked_at_from_inside(tmp_path, reached):
+    """The script itself, not shut in: what it can do it says it can."""
+    (tmp_path / "weights").mkdir()
+    (tmp_path / "canary").write_text("c")
+    (tmp_path / "token").write_text("t")
+    answer = (
+        "return type('C', (), {'close': lambda s: None})()"
+        if reached
+        else "raise OSError(101, 'unreachable')"
+    )
+    wrapped = f"import socket\ndef connect(*a, **k):\n    {answer}\nsocket.create_connection = connect\n"
+    args = [
+        tmp_path / "weights",
+        tmp_path / "canary",
+        tmp_path,
+        json.dumps(["10.0.0.1", 443]),
+        tmp_path / "token",
+    ]
+    done = subprocess.run(
+        [sys.executable, "-c", wrapped + machine.LOOK, *map(str, args)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    said = {name: ok for name, (ok, _) in json.loads(done.stdout[5:]).items()}
+    assert said == {
+        "egress": not reached,
+        "metadata_and_token": False,
+        "outside_hidden": False,
+        "weights_read_only": False,
+    }
+    assert (tmp_path / "canary").read_text() == "x" and not list((tmp_path / "weights").iterdir())
+
+
+def test_the_two_that_gained_are_measured_together(tmp_path, monkeypatch):
+    tree = tmp_path / "tree"
+    cards.write(tree, {"aklr/a.py": "A = 0\n", "aklr/b.py": "B = 0\n"})
+    cards.git(tree, "init", "-q")
+    cards.git(tree, "add", "-A")
+    cards.git(tree, "commit", "-qm", "base")
+    patches = {}
+    for name in "ab":
+        (tree / f"aklr/{name}.py").write_text(f"{name.upper()} = 1\n")
+        patches[name] = tmp_path / f"{name}.patch"
+        patches[name].write_text(cards.git(tree, "diff"))
+        cards.git(tree, "checkout", "-q", ".")
+    goal = {"metric": "total_token_throughput", "repeats": 2, "points": [4]}
+    (tmp_path / "job.json").write_text(json.dumps({"goal": goal}))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    made = machine.Machine(tmp_path / "job.json", tree, tmp_path / "out", {"homes": []})
+
+    def results(digest, gain):
+        repetitions = []
+        for repeat, label in enumerate("ABBA"):
+            raw = {
+                "total_token_throughput": 100 + repeat // 2 + (gain if label == "B" else 0),
+                "p90_ttft_ms": 1.0,
+                "p90_tpot_ms": 1.0,
+            }
+            repetitions.append({"version": label, "error": None, "points": [{"conc": 4, "raw": raw}]})
+        return {"outcome": "measured", "repetitions": repetitions, "candidate": {"patches": [digest]}}
+
+    done = {}
+    for name in "ab":
+        digest = hashlib.sha256(patches[name].read_bytes()).hexdigest()
+        done[name] = (digest, patches[name])
+        machine.write(made.out / f"compare/{name}.json", results(digest, 20))
+    seen = []
+
+    def measure(label, b_tree, plan):
+        seen.append((label, (b_tree / "aklr/a.py").read_text(), (b_tree / "aklr/b.py").read_text()))
+        return {"outcome": "measured"}, {"fits": True}
+
+    monkeypatch.setattr(made, "measure", measure)
+    made.combined(done, {})
+    assert seen == [("combined", "A = 1\n", "B = 1\n")]
+    said = json.loads((made.out / "combined.json").read_text())
+    assert said["candidate"] == {"patches": [done["a"][0], done["b"][0]]} and said["vram"] == {"fits": True}
+    assert (tree / "aklr/a.py").read_text() == "A = 0\n"  # the checkout itself is not touched
+    # one that did not gain leaves nothing to put together
+    (made.out / "combined.json").unlink()
+    machine.write(made.out / "compare/b.json", results(done["b"][0], 0))
+    made.combined(done, {})
+    assert not (made.out / "combined.json").exists() and len(seen) == 1
+    shutil.rmtree(made.base)
+
+
+def test_a_load_that_cannot_be_read_never_fits(tmp_path):
+    assert machine.load_tokens(tmp_path) == float("inf")
+    folder = tmp_path / "repetitions/1-A/w/c4"
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text(
+        json.dumps(
+            {"total_input_tokens": 90, "total_output_tokens": 10, "num_prompts": 10, "max_concurrency": 4}
+        )
+    )
+    assert machine.load_tokens(tmp_path) == 40
+
+
+def test_calls_served_count_only_where_the_patch_was_in(tmp_path):
+    ranks = {"0": {"served": {"a@1": 2}}, "1": {"served": {"a@1": 3, "b@1": 9}}}
+    verdict = {"contract": "a@1", "ranks": {"P": ranks, "N": ranks, "F": ranks, "S": ranks}}
+    assert machine.served_calls(verdict) == 10

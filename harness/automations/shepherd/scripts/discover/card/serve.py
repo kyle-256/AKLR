@@ -67,6 +67,9 @@ INSTALLED = (
 )
 # what the card itself sets in a server, whatever the sample's had: not held against what the sample's was launched with
 OWN = ("PYTHONPATH", "AKLR_TRACE", "AKLR_MEASURED_DIR")
+# which network the ranks of one machine meet on: the machine's the job runs on, not the sample's (shut in there is no
+# network but lo, shut.py)
+NETWORK = ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME")
 
 
 def command_of(command, arm, weights, port, python):
@@ -103,6 +106,7 @@ def server_env(plan_dir, plan):
     env |= {k: v for k, v in (plan["server"].get("env") or {}).items() if "${" not in str(v)}
     # the switches among them; the path of the installed checkout is each server's own
     env |= {k: v for k, v in (sampled or {}).items() if k != "PYTHONPATH"}
+    env |= {name: os.environ[name] for name in NETWORK if name in os.environ}
     return env
 
 
@@ -111,7 +115,7 @@ def unlike_sample(plan, group, arm, environ):
     Nothing where the plan says nothing of that."""
     if (sampled := plan.get("sampled_env")) is None:
         return []
-    expected = {k: v for k, v in sampled.items() if k not in OWN}
+    expected = {k: v for k, v in sampled.items() if k not in (*OWN, *NETWORK)}
     if arm in ("N", "F"):
         expected["AKLR_DISABLE"] = ",".join(group["contracts"])
     differs = {name for name, value in expected.items() if environ.get(name) != value}
