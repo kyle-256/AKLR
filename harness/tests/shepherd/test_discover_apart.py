@@ -179,6 +179,20 @@ def test_git_reads_a_checkout_whose_objects_lie_elsewhere(places):
     assert said["git"] == "held by git\n"
 
 
+def test_git_reads_a_checkout_that_borrows_of_one_that_borrows(places):
+    first, second, third = places.root / "first", places.root / "second", places.given / "checkout"
+    quiet = {"capture_output": True, "check": True}
+    subprocess.run(["git", "init", "-q", str(first)], **quiet)
+    (first / "held").write_text("held by git\n")
+    subprocess.run(["git", "-C", str(first), "add", "held"], **quiet)
+    name = ["-c", "user.name=a", "-c", "user.email=a@example.com"]
+    subprocess.run(["git", "-C", str(first), *name, "commit", "-qm", "one"], **quiet)
+    for source, clone in ((first, second), (second, third)):
+        subprocess.run(["git", "clone", "-q", "--shared", str(source), str(clone)], **quiet)
+    _, said = probe(places, {"git": str(third)}, reads=sandbox.git_places(third))
+    assert said["git"] == "held by git\n"
+
+
 def test_the_evidence_program_is_given_the_step_parser_it_loads():
     loader = job.PACK.parent / "trace_count.py"
     if not loader.is_file():

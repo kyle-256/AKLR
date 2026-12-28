@@ -262,10 +262,14 @@ def git_places(checkout):
         return []
     own, common = said
     places = [Path(own), (Path(checkout) / common).resolve()]
-    borrowed = places[-1] / "objects/info/alternates"
-    if borrowed.is_file():
-        lines = borrowed.read_text().splitlines()
-        places += [(places[-1] / "objects" / line).resolve() for line in lines if line and line[0] != "#"]
+    stores = [places[-1] / "objects"]  # one that borrows may borrow of one that does
+    while stores:
+        store = stores.pop(0)
+        if (listed := store / "info/alternates").is_file():
+            for line in listed.read_text().splitlines():
+                if line and line[0] != "#" and (borrowed := (store / line).resolve()) not in places:
+                    places.append(borrowed)
+                    stores.append(borrowed)
     return [str(place) for place in places]
 
 
