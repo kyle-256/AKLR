@@ -58,6 +58,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -65,7 +66,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent))
 
 from discover import sandbox, warm_cache  # noqa: E402
-from discover.card import crosscheck, memory, shut  # noqa: E402
+from discover.card import crosscheck, memory, server_logs, shut  # noqa: E402
 from discover.card.crosscheck import read  # noqa: E402
 from discover.flow.stages.compare import judge as gain_of  # noqa: E402
 
@@ -99,6 +100,7 @@ CREDENTIAL_FILES = (
 TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # the seconds a step may take; the runner's deadline for the whole job ends it sooner
 INSTALL_S, FETCH_S, CARD_S, MEASURE_S, SHORT_S = 1800, 900, 3600, 7200, 300
+LIVE_S = 30  # how often the end of the server log being written is put where whoever looks may read it
 SERVED, UNCHECKED = "wired_served", "wired_numbers_unchecked"
 # of the server without a change, what one with it is held against
 REFERENCE = ("steady_gb", "peak_gb", "kv_tokens", "gb_per_token", "kv_left_gb", "free_gb")
@@ -691,7 +693,7 @@ class Machine:
             (self.work / "home/.rustup").symlink_to(home / ".rustup")
             self.toolchain_read = [str(home / ".rustup"), str(home / ".cargo/bin")]
 
-    def watched(self, step, words, env):
+    def watched(self, step, words, env, made):
         """A measurement run with the cards' memory watched from outside: (the looks, what a card holds, when the run
         began and ended)."""
         samples = self.base / f"memory-{step}.jsonl"
@@ -699,6 +701,9 @@ class Machine:
         watcher = subprocess.Popen(
             [*watch, "--tree", str(self.tree), "--out", str(samples)], env=self.env, start_new_session=True
         )
+        ran = threading.Event()
+        follower = threading.Thread(target=self.follow, args=(step, made, ran), daemon=True)
+        follower.start()
         began = time.time()
         try:
             self.run(step, words, MEASURE_S, self.tree / "benchmarks", env)
@@ -708,9 +713,20 @@ class Machine:
             window = (began, time.time())
             os.killpg(watcher.pid, signal.SIGKILL)
             watcher.wait()
+            ran.set()
+            follower.join()
+            server_logs.keep(self.work, made, self.out / "logs/servers", step)
         if not samples.is_file():
             return [], None, window
         return memory.looks(samples), memory.total_gb(samples), window
+
+    def follow(self, step, made, ran):
+        """Until ``ran``: the end of the step's server log, into this program's own logs."""
+        while not ran.wait(LIVE_S):
+            try:
+                server_logs.follow(self.work, made, self.base / "logs" / f"server-{step}.log")
+            except OSError as error:  # for whoever looks only: the run does not depend on it
+                print(f"the server log could not be followed: {type(error).__name__}: {error}", flush=True)
 
     def warm(self):
         """One run of the workload on the unchanged checkout, out here: what it compiles without a candidate is then
@@ -725,7 +741,7 @@ class Machine:
         words = self.words("warm", sys.executable, "-B", "-m", "workload", "measure")
         words += self.measured_words([version], 1, out)
         env = self.env | {"PYTHONPATH": str(self.tree / "benchmarks")}
-        looked, total, _ = self.watched("warm", words, env)
+        looked, total, _ = self.watched("warm", words, env, "warm")
         if results := read(out / "results.json"):
             logs = logs_of(out, results)
             side = memory.record(looked, results, logs, 0, with_it="A")
@@ -833,7 +849,8 @@ class Machine:
         words = self.words("measure", sys.executable, "-B", "-m", "workload", "measure")
         words += self.measured_words(versions.values(), self.job["goal"]["repeats"], out)
         env = self.shut_env() | {"PYTHONPATH": str(self.tree / "benchmarks")}
-        looked, total, window = self.watched(f"measure-{label}", self.shut(words, self.work), env)
+        step, made = f"measure-{label}", f"compare-{label}"
+        looked, total, window = self.watched(step, self.shut(words, self.work), env, made)
         out = self.take(out, f"compare-{label}")
         results = read(out / "results.json")
         if results is None:

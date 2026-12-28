@@ -10,6 +10,8 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -263,6 +265,10 @@ def test_a_served_kernel_gets_its_record_the_comparison_and_the_memory(real_worl
     compared = json.loads((out / "compare/c1.json").read_text())
     assert compared["candidate"] == {"patches": [digest]} and compared["outcome"] == "measured"
     assert not (out / "combined.json").exists()  # one candidate
+    # each server's log comes back with the records: the warm-up's and both versions'
+    logs = {path.name.rsplit("-", 2)[0]: path.read_text() for path in (out / "logs/servers").iterdir()}
+    assert set(logs) == {"warm", "measure-c1"} and all("Tree Core" in text for text in logs.values()), logs
+    assert {path.name[-5] for path in (out / "logs/servers").glob("measure-c1-*")} == {"A", "B"}
     # the next stage's own reading of it
     goal = json.loads(job.read_text())["goal"]
     assert machine.gain_of(compared, goal, [digest], True)[0] == "passed"
@@ -320,6 +326,7 @@ def test_with_no_candidate_the_unchanged_checkout_is_run_once_shut_in(world):
     compared = json.loads((out / "compare/baseline.json").read_text())
     assert compared["candidate"] == {"patches": []}
     assert [one["version"] for one in compared["repetitions"]] == ["A"]
+    assert [path.name for path in (out / "logs/servers").iterdir()] == ["measure-baseline-1-A.log"]
 
 
 def test_a_route_that_hands_back_is_not_hit_and_is_not_measured(world):
@@ -896,3 +903,23 @@ def test_the_load_clients_checkout_can_be_looked_at_without_its_remote(tmp_path)
     kept = (checkout / ".git").stat().st_ino
     subprocess.run([*step, str(tmp_path / "copy")], env=shut, **quiet)
     assert (checkout / ".git").stat().st_ino == kept
+
+
+def test_the_log_being_written_is_followed_into_the_programs_own_logs(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "LIVE_S", 0.01)
+    made = object.__new__(machine.Machine)
+    made.base, made.work = tmp_path, tmp_path / "work"
+    (tmp_path / "logs").mkdir()
+    log = made.work / "compare-x/repetitions/1-A/server.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("starting\n")
+    ran = threading.Event()
+    follower = threading.Thread(target=made.follow, args=("measure-x", "compare-x", ran))
+    follower.start()
+    target, until = tmp_path / "logs/server-measure-x.log", time.monotonic() + 10
+    while not (target.is_file() and target.read_text() == "starting\nready\n") and time.monotonic() < until:
+        log.write_text("starting\nready\n")
+        time.sleep(0.02)
+    ran.set()
+    follower.join(10)
+    assert not follower.is_alive() and target.read_text() == "starting\nready\n"
