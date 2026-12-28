@@ -12,7 +12,8 @@
 
 A commit is put together in an index, so nothing of a candidate is written out as a file and nothing is imported. The
 next round (--after) takes it as its tree only on a person's record that names the commit and every patch by digest,
-and only after making the same tree again from the base and the patches. A run that kept nothing and held candidates
+and only after making the same tree again from the base and the patches. For now it does so in a rehearsal alone: the
+later stages import a run's tree on this machine, and a kept tree of a real run holds what a model wrote. A run that kept nothing and held candidates
 back for the limit on their number is gone on with on the same sample and the same list, and nobody has to say yes: the
 tree does not change.
 
@@ -38,6 +39,11 @@ MAY_CHANGE = ("aklr/plugins/", "tests/")  # where a kept change may lie
 # judged, and there is still something for somebody to do
 OPEN = ("to_measure", "kernel_target", "waits_for_person", "cannot_judge")
 NOBODY = ("discover.flow", "discover-flow@localhost")  # where the runner's checkout names no author
+WHY_NOT_ON = "the later stages import its tree on this machine, and it holds what a model wrote"
+NOT_SHUT_IN = (
+    f"going on from what was kept is not possible yet: {WHY_NOT_ON}. That step has to run shut in first; "
+    "next/next.diff is the change"
+)
 
 
 class Refused(Exception):
@@ -152,16 +158,16 @@ def _tree_of(repository, base, patches, files):
     return tree
 
 
-def _measured(directory):
-    """{path in the tree: bytes} of the schema files a measurement candidate's directory holds under accepted/."""
-    accepted, found = Path(directory) / "accepted", {}
-    for path in sorted(accepted.rglob("*.json")):
-        name = path.relative_to(accepted).as_posix()
-        below = [path, *path.parents[: len(path.relative_to(directory).parts)]]
-        if any(one.is_symlink() for one in below) or not name.startswith("aklr/plugins/"):
-            raise Refused(f"{path} is a link, or no schema file of a plugin")
-        found[name] = path.read_bytes()
-    return found
+def _accepted(path, name, digest):
+    """The bytes of ``path``, the schema file ``name`` as ⑩ kept it: of a plugin, no link, and of that digest."""
+    parts = Path(name).parts
+    below = [path, *path.parents[: len(parts) + 1]]
+    if not name.startswith("aklr/plugins/") or ".." in parts or any(one.is_symlink() for one in below):
+        raise Refused(f"{path} is a link, or no schema file of a plugin")
+    data = path.read_bytes() if path.is_file() else None
+    if data is None or state.digest_bytes(data) != digest:
+        raise Refused(f"{path} is not the schema file the run kept")
+    return data
 
 
 def _identity(tree):
@@ -184,19 +190,17 @@ def _commit(context, directory, kept):
     shutil.rmtree(repository, ignore_errors=True)
     _beside(repository, tree, "--bare")
     patches, files, measured, lines = [], {}, [], []
-    for held_one in kept:
+    for held_one in kept:  # ⑩'s list: the patch of a candidate, or the schema files its measurement accepted
         item = held_one["candidate"]
-        outputs = context.items("patch")[item]["outputs"]
-        if "patch" in outputs:
-            patches.append(context.output("patch", "patch", item))
-        if "measured" in outputs:
-            directory_ = context.output("patch", "measured", item)
-            mine = _measured(directory_)
-            for name, data in mine.items():
-                source = str((directory_ / "accepted" / name).relative_to(context.out))
-                said = {"candidate": item, "path": name, "source": source, "sha256": state.digest_bytes(data)}
-                measured.append(said)
-            files |= mine
+        if "patch" in held_one:
+            patches.append(context.out / held_one["patch"])
+        for name, digest in sorted(held_one.get("schemas", {}).items()):
+            source = context.out / held_one["accepted"] / name
+            data = _accepted(source, name, digest)
+            if files.setdefault(name, data) != data:
+                raise Refused(f"two of what was kept change {name}, each in its own way")
+            said = {"candidate": item, "path": name, "sha256": digest}
+            measured.append(said | {"source": source.relative_to(context.out).as_posix()})
         lines.append(f"- {item}")
     made = _tree_of(repository, base, patches, files)
     name, email = _identity(tree)
@@ -277,7 +281,7 @@ def write(context, complete):
     directory.mkdir(exist_ok=True)
     run = context.records.run()
     round_ = run.get("round", 1)
-    said = {"schema": SCHEMA, "kind": "none", "round": round_, "why": ""}
+    said = {"schema": SCHEMA, "kind": "none", "round": round_, "why": "", "rehearsal": context.rehearsal}
     if not complete:
         said["why"] = "the run did not end with everything confirmed: resume it first"
     else:
@@ -392,7 +396,7 @@ def _from(directory, entry):
     return entry | {"files": files}
 
 
-def follow(previous, config, out, resume):
+def follow(previous, config, out, resume, rehearsal):
     """What the round in ``out`` takes over from the run in ``previous``; raises Refused where it may not start."""
     previous, out = Path(previous).resolve(), Path(out).resolve()
     if out == previous or previous in out.parents:
@@ -407,6 +411,8 @@ def follow(previous, config, out, resume):
         raise Refused(f"{previous} holds no run that ended: {type(error).__name__}: {error}") from error
     if said["kind"] == "none":
         raise Refused(f"nothing comes after that run: {said['why']}")
+    if said["kind"] == "merge" and not (rehearsal and said["rehearsal"]):
+        raise Refused(NOT_SHUT_IN)
     round_ = said["round"] + 1
     if round_ > config["limits"]["rounds"]:
         raise Refused(

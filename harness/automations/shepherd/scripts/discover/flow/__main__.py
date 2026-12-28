@@ -111,11 +111,13 @@ def main(argv=None):
             setup = args.setup or args.out.with_name(args.out.name + ".setup")
             args.config = rehearse.set_up(setup, args.tree, args.faults)
         config = load(args.config)
-        after = rounds.follow(args.after, config, args.out, args.resume) if args.after else None
         try:
             runner = new_sample.settings_of(config["runner"])
         except new_sample.Stop as stop:
             raise engine.Refused(stop.why) from stop
+        after = None
+        if args.after:
+            after = rounds.follow(args.after, config, args.out, args.resume, runner["rehearsal"])
         fixed = {
             "config": state.digest(args.config),
             "runner": state.digest(config["runner"]),

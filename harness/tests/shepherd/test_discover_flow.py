@@ -665,6 +665,55 @@ def test_a_question_the_ranking_does_not_list_is_a_candidate_too(tmp_path):
     assert [site["file"] for site in found["decode-Q6"]["call_sites"]] == ["b.py", "c.py"]
 
 
+def test_the_kept_tree_of_a_real_run_is_not_gone_on_from(tmp_path):
+    from discover.flow import rounds, state
+
+    said = {"kind": "merge", "round": 1, "why": "", "target": {}, "commit": "c"}
+    for earlier, this in ((False, False), (False, True), (True, False)):
+        previous = tmp_path / f"run-{earlier}-{this}"
+        (previous / "next").mkdir(parents=True)
+        state.write_json(previous / "next/next.json", said | {"rehearsal": earlier})
+        state.write_json(previous / "flow.json", {"next": state.digest(previous / "next/next.json")})
+        with pytest.raises(rounds.Refused, match="has to run shut in"):
+            rounds.follow(previous, {"limits": {"rounds": 2}}, tmp_path / "out", False, this)
+        assert not (previous / "next/taken.json").exists()
+
+
+def test_what_a_measurement_accepted_is_in_the_commit_of_what_was_kept(tmp_path):
+    from discover.flow import rounds, state
+
+    tree, out, name = tmp_path / "tree", tmp_path / "run", "aklr/plugins/a/measured.json"
+    git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    (tree / name).parent.mkdir(parents=True)
+    (tree / name).write_text("before\n")
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+        subprocess.run(git + command, check=True, capture_output=True)
+    base = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    def kept(item, text):
+        (out / item / "accepted" / name).parent.mkdir(parents=True, exist_ok=True)
+        (out / item / "accepted" / name).write_text(text)
+        schemas = {name: state.digest_bytes(text.encode())}
+        return {"candidate": item, "schemas": schemas, "accepted": f"{item}/accepted"}
+
+    records = SimpleNamespace(run=lambda: {"log": [{"at": "2026-12-29T00:00:00+00:00"}]})
+    context = SimpleNamespace(fixed={"tree": base}, runner={"tree": str(tree)}, out=out, records=records)
+    (out / "next").mkdir(parents=True)
+    commit, measured = rounds._commit(context, out / "next", [kept("decode-Q2", "after\n")])
+    repository = str(out / "next/repo.git")
+    held = subprocess.run(
+        ["git", "-C", repository, "show", f"{commit}:{name}"], capture_output=True, text=True
+    )
+    assert held.stdout == "after\n"
+    assert [(one["path"], one["source"]) for one in measured] == [(name, f"decode-Q2/accepted/{name}")]
+    with pytest.raises(rounds.Refused, match="each in its own way"):
+        rounds._commit(context, out / "next", [kept("decode-Q2", "one\n"), kept("prefill-Q1", "other\n")])
+    changed = kept("decode-Q2", "after\n")
+    (out / "decode-Q2/accepted" / name).write_text("written after ⑩\n")
+    with pytest.raises(rounds.Refused, match="not the schema file the run kept"):
+        rounds._commit(context, out / "next", [changed])
+
+
 def test_what_was_kept_may_only_change_plugins_and_tests(tmp_path):
     from discover.flow import rounds
 

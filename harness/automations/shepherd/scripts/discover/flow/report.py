@@ -67,8 +67,11 @@ def collect(records, stages, ended, reached):
     following = records.out / "next/next.json"
     if following.is_file():
         after = state.read_json(following)
-        said["next"] = {name: after[name] for name in ("kind", "why", "commit") if after.get(name)}
-        if after["kind"] != "none":
+        said["next"] = {
+            name: after[name] for name in ("kind", "why", "commit", "rehearsal") if after.get(name)
+        }
+        # what was kept of a real run is not gone on from yet (rounds.follow)
+        if after["kind"] == "continue" or after["kind"] == "merge" and after.get("rehearsal"):
             said["next"]["command"] = rounds.command(records.out)
         said["open"] = [e for e in after.get("decided", []) if e["destination"] in rounds.OPEN]
     return said
@@ -139,10 +142,13 @@ def markdown(said):
     if following := said.get("next"):
         lines += ["", "## Next round", ""]
         if following["kind"] == "merge":
-            lines.append(
-                f"What was kept is commit {following['commit']} (next/next.diff). A new sample is taken on it, after a "
-                "person's record of yes in next/approval.json."
-            )
+            kept_as = f"What was kept is commit {following['commit']} (next/next.diff)."
+            if following.get("rehearsal"):
+                lines.append(
+                    f"{kept_as} A new sample is taken on it, after a person's record of yes in next/approval.json."
+                )
+            else:
+                lines.append(f"{kept_as} No run goes on from it yet: {rounds.WHY_NOT_ON}.")
         elif following["kind"] == "continue":
             lines.append("Candidates are left over the limit: the same sample and list are gone on with.")
         else:
