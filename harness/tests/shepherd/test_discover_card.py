@@ -2,8 +2,10 @@
 for the comparison of numbers, which runs AKLR's own dispatcher, contract and reference with a kernel in Python."""
 
 import hashlib
+import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -1066,6 +1068,26 @@ def test_the_server_gets_the_image_environment_of_the_plan(world):
     assert outcome == "undecided" and "differs from itself" in why, why
 
 
+def test_the_server_gets_what_the_install_wrote_down(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("card_serve", CARD / "serve.py")
+    serve = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(serve)
+    (tmp_path / "image_env.json").write_text(json.dumps({"HOME": "/image"}))
+    for name in serve.INSTALLED:
+        monkeypatch.setenv(name, f"as installed: {name}")
+    monkeypatch.setenv("NOT_THE_INSTALLS", "1")
+    env = serve.server_env(tmp_path, {"server": {}})
+    assert {name: env[name] for name in serve.INSTALLED} == {
+        name: f"as installed: {name}" for name in serve.INSTALLED
+    }
+    assert env["HOME"] == "/image" and "NOT_THE_INSTALLS" not in env
+    # the names are the ones the install script writes down, no more and no fewer
+    written = re.search(
+        r"for name in (FLYDSL[A-Z_\s\\]+); do", (REPO / "scripts/install_aklr.sh").read_text()
+    )
+    assert set(written[1].replace("\\", " ").split()) == set(serve.INSTALLED)
+
+
 def test_a_function_that_does_more_than_the_op_is_judged_against_the_baseline(real_world):
     outcome, why, runs = compared(real_world, real_route(), function="forward", env={"STAND_IN_AFTER": "1"})
     assert outcome == "wired_served" and "against the contract's Baseline" in why, why
@@ -1638,7 +1660,8 @@ def test_what_one_group_does_is_not_held_against_another(tmp_path, changed, diff
     assert why is None if stuck is None else stuck in why, why
 
 
-def test_the_label_waits_until_no_rank_is_still_running(tmp_path):
+@pytest.mark.parametrize("moves", ["collectives", "calls"])
+def test_the_label_waits_until_no_rank_is_still_running(tmp_path, moves):
     sys.path[:0] = [str(REPO), str(CARD.parents[1])]
     import threading
 
@@ -1646,7 +1669,9 @@ def test_the_label_waits_until_no_rank_is_still_running(tmp_path):
 
     def said(rank, count, state):
         file = tmp_path / f"comm-{rank}.json"
-        held = {"pid": rank, "rank": rank, "collectives": {"gather@0,1": count}, "last": {"state": state}}
+        held = {"pid": rank, "rank": rank, "collectives": {"gather@0,1": 1}, "calls": {"m.f": 1}}
+        held[moves] = {key: count for key in held[moves]}
+        held["last"] = {"state": state}
         staged = file.with_suffix(".new")
         staged.write_text(json.dumps(held))
         staged.replace(file)

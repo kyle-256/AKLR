@@ -21,6 +21,10 @@ python3 job.py --plan PLAN --tree AKLR --weights DIR --out RUNS [--deadline SECO
 exits 0 when every question that got a card ended wired, alone and together; 1 when one did not; 2 when there is no
 verdict, the installed AITER not being the sample's among the reasons.
 
+Each server runs in the environment of `--image-env` (without it, the basic variables of the job's), with the job's cards,
+the sample's own settings and what `scripts/install_aklr.sh` wrote into its `aklr.env`, taken from the job's
+environment: load that file before `job.py`, as the sampling does.
+
 ## What gets a card
 
 `plan.py` refuses a question unless all of these hold; what was not found counts against it.

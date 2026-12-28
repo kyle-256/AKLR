@@ -44,6 +44,17 @@ KEPT = ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PYTHONPATH", "ROCM
 PATIENCE = 20
 # which cards the job was given: the server's whatever its environment is made of
 CARDS = ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+# what scripts/install_aklr.sh writes into its aklr.env: a sample's server runs with it, so each arm's takes it from
+# this process's environment
+INSTALLED = (
+    "FLYDSL_RUNTIME_CACHE_DIR",
+    "FLYDSL_AUTOTUNE_CACHE_DIR",
+    "TRITON_CACHE_DIR",
+    "AKLR_KERNEL_CACHE_DIR",
+    "PIP_CACHE_DIR",
+    "AITER_JIT_DIR",
+    "AKLR_COMPAT_PATCHES_STRICT",
+)
 
 
 def command_of(command, arm, weights, port, python):
@@ -71,7 +82,7 @@ def server_env(plan_dir, plan):
         env = json.loads(image.read_text())
     else:
         env = {name: os.environ[name] for name in KEPT if name in os.environ}
-    env |= {name: os.environ[name] for name in CARDS if name in os.environ}
+    env |= {name: os.environ[name] for name in (*CARDS, *INSTALLED) if name in os.environ}
     # what the launcher of the sample filled in is not a value
     env |= {k: v for k, v in (plan["server"].get("env") or {}).items() if "${" not in str(v)}
     return env
