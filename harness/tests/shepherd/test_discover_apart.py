@@ -2,9 +2,9 @@
 Landlock of the machine that runs the tests, and what the job takes of what it made."""
 
 import ctypes
+import importlib.util
 import json
 import os
-import re
 import shutil
 import signal
 import socket
@@ -21,7 +21,7 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from discover import job, netns, run, sandbox
+from discover import job, netns, repository, run, sandbox
 
 # says what it could do; argv: the output directory, then what it is asked to try
 PROBE = """
@@ -183,12 +183,11 @@ def test_the_evidence_program_is_given_the_step_parser_it_loads():
     loader = job.PACK.parent / "trace_count.py"
     if not loader.is_file():
         pytest.skip("the evidence program is not in this checkout")
-    said = re.search(
-        r"^OP_CENSUS = HERE\.parents\[(\d)\]((?: / \"\w+(?:\.py)?\")+)$", loader.read_text(), re.M
-    )
-    assert said, "evidence/trace_count.py no longer says where its step parser is in that form"
-    loaded = loader.parent.parents[int(said[1])].joinpath(*re.findall(r'"([^"]+)"', said[2]))
-    assert loaded.is_file() and loaded.is_relative_to(job.OP_CENSUS), loaded
+    spec = importlib.util.spec_from_file_location("held_trace_count", loader)
+    held = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(held)
+    loaded = held.step_parser()
+    assert loaded.is_file() and loaded.is_relative_to(repository.op_census()), loaded
 
 
 def test_what_is_there_already_is_not_written_over(places):

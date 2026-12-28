@@ -35,7 +35,6 @@ from discover import endpoint, intake, new_sample, registry, reply, repository, 
 
 HERE = Path(__file__).resolve().parent
 PACK = HERE / "evidence/pack.py"
-# the step parser the evidence program loads from outside its own directory (evidence/trace_count.py)
 CAMPAIGN = HERE / "campaign"
 # What packing and checking a sample import, AKLR's contracts among it.
 MODULES = ("torch", "pydantic", "yaml")
