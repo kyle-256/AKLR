@@ -29,7 +29,7 @@ from pathlib import Path
 from discover import sandbox
 from discover.flow import measure, rehearse, routing, state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
-from discover.flow.stages.analyse import SECTIONS
+from discover.flow.stages.analyse import ranked
 from discover.patch import write
 
 SCRIPTS = Path(__file__).resolve().parents[3]
@@ -294,9 +294,7 @@ class Patch(ItemStage):
     def hold(self, context, items):
         """No more than limits.candidates get a change written and go on to a card: the first of the ranked list, by
         its sections and decode before prefill within one."""
-        found = state.read_json(context.output("discover", "candidates"))
-        order = [item for item in context.record("discover")[0]["candidates"] if item in items]
-        order.sort(key=lambda item: SECTIONS.index(found[item]["section"]))
+        order = ranked(context, items)
         limit = context.config["limits"]["candidates"]
         said = f"{limit} candidates a run, and it is not among the first of them"
         over = Outcome(JUDGED, "over_candidate_limit", "holding the run to its limit", said, "not_tried")

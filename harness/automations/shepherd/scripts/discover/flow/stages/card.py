@@ -6,7 +6,8 @@ the machine besides the tree:
     job.json                     {"candidates": {candidate: {name: path}}, "sample": {"manifest": path, "plan": path},
                                   "goal", "workload", "concurrency"}, every path relative to the job directory; with a
                                   candidate that is to be measured also "image_ref" (the image the machine runs, by
-                                  digest) and "sites" {candidate: {contract: "module.Class.method"}}
+                                  digest) and "sites" {candidate: {contract: "module.Class.method"}}; "order" lists
+                                  the candidates as ④ ranked them, the order the machine takes them in
     inputs/<candidate>/...       "patch", "record" (of the review), "triage"; "chain" (from ⑦), "measured" and
                                   "measure_plan" (from ⑥) are directories, of which the files of SENT alone are sent
     inputs/sample/...            the sample's capture/manifest.json and plan.json, and as "server_log" the log of the
@@ -28,6 +29,8 @@ directory:
                              supplement/measure.py run and its accepted/. Where a file was accepted,
                              card/<candidate>.json is as above without "patch_sha256", with "schemas": {tree path:
                              sha256} of the accepted files, which B holds instead of the tree's
+    card/<candidate>.json    {"not_run": why, "stand_in"} of one the machine did not start, having no time left for the
+                             whole of it: it is not judged, and nothing else of it is written
     stopped.json             {"why", "stand_in"}, where the program stopped before its end
 
 Nothing is taken from the machine on its word but these records; this stage and the next judge them.
@@ -43,6 +46,7 @@ from pathlib import Path
 from discover import provider
 from discover.flow import state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
+from discover.flow.stages.analyse import ranked
 
 SECONDS = {"start": 1800, "card": 14400}
 # What a candidate's earlier stages left that the machine is sent: (stage, output, files). None: the output is one file.
@@ -259,6 +263,7 @@ class Card(ItemStage):
                     candidates[item][name] = f"inputs/{item}/{name}"
                     bring(context.output(stage, name, item), directory / candidates[item][name], files)
         said = {"candidates": candidates, "sample": sample, "goal": context.config["goal"]}
+        said["order"] = ranked(context, candidates) if candidates else []
         said |= {name: context.config[name] for name in ("workload", "concurrency")}
         if measuring := [item for item, sent in candidates.items() if "measure_plan" in sent]:
             said["image_ref"] = context.runner["check"]["image_ref"]
@@ -316,6 +321,8 @@ class Card(ItemStage):
             return Outcome(FAILED, "no_card_record", "the card check", stopped(machine), facts=facts)
         if said.get("stand_in") and not context.rehearsal:
             return Outcome(FAILED, "stand_in", "the card check", "a stand-in's record", facts=facts)
+        if said.get("not_run"):  # not judged: --resume runs it again
+            return Outcome(FAILED, "no_time", "the card check", str(said["not_run"])[:500], facts=facts)
         if "measure_plan" in context.items("patch")[item]["outputs"]:
             plan_dir = context.output("patch", "measure_plan", item)
             status, reason, detail, found = measured(

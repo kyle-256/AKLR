@@ -29,6 +29,14 @@ def candidates_of(run_directory):
     return found
 
 
+def ranked(context, items):
+    """``items`` in the order the run takes candidates up: by the section of the list they stand in, decode before
+    prefill within one. The limit on candidates takes the first, and the card runs them in this order."""
+    found = state.read_json(context.output("discover", "candidates"))
+    order = [item for item in context.record("discover")[0]["candidates"] if item in items]
+    return sorted(order, key=lambda item: SECTIONS.index(found[item]["section"]))
+
+
 class Analyse(Stage):
     name, label, needs = "discover", "④", ("sample",)
 

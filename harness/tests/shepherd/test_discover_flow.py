@@ -679,6 +679,25 @@ def test_the_kept_tree_of_a_real_run_is_not_gone_on_from(tmp_path):
         assert not (previous / "next/taken.json").exists()
 
 
+def test_the_card_takes_candidates_as_they_are_ranked_and_one_it_did_not_start_is_not_judged(tmp_path):
+    from discover.flow.stages.analyse import ranked
+    from discover.flow.stages.card import Card
+
+    found = {"decode-Q1": "low", "decode-Q2": "kernel", "prefill-Q1": "reuse", "prefill-Q2": "kernel"}
+    listed = tmp_path / "candidates.json"
+    listed.write_text(json.dumps({item: {"section": section} for item, section in found.items()}))
+    context = SimpleNamespace(
+        output=lambda *_: listed, record=lambda _: ({"candidates": list(found)}, None), rehearsal=False
+    )
+    wanted = ["prefill-Q1", "decode-Q2", "prefill-Q2", "decode-Q1"]
+    assert ranked(context, dict.fromkeys(found)) == wanted
+    (tmp_path / "card").mkdir()
+    record = {"not_run": "no time is left for the whole of it", "stand_in": False}
+    (tmp_path / "card/decode-Q1.json").write_text(json.dumps(record))
+    outcome = Card()._judge(context, tmp_path, "decode-Q1", {"gone_verified": True})
+    assert (outcome.status, outcome.reason, outcome.error) == ("failed", "no_time", record["not_run"])
+
+
 def test_what_a_measurement_accepted_is_in_the_commit_of_what_was_kept(tmp_path):
     from discover.flow import rounds, state
 
