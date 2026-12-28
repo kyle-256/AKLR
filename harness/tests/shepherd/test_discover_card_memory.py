@@ -22,7 +22,7 @@ def server_log(n=1_000_000, k=50.0, free=8.0, extra=""):
     return LOG.format(n=n, k=k, free=free) + extra
 
 
-def repetition(version, began, load, ended, status="ok"):
+def repetition(version, began, load, ended, status="ok", took=None):
     def at(seconds):
         return f"2026-01-01T00:{seconds // 60:02d}:{seconds % 60:02d}Z"
 
@@ -30,7 +30,9 @@ def repetition(version, began, load, ended, status="ok"):
         "version": version,
         "started_at": at(began),
         "finished_at": at(ended),
-        "points": [{"status": status, "started_at": at(load)}],
+        "points": [
+            {"status": status, "started_at": at(load), "elapsed_s": ended - load if took is None else took}
+        ],
     }
 
 
@@ -94,3 +96,16 @@ def test_the_fullest_gpu_counts_and_a_cut_line_is_left_out(tmp_path):
     path = tmp_path / "samples.jsonl"
     path.write_text(json.dumps({"t": 1, "used_mb": {"0": 5, "1": 9}}) + "\n" + '{"t": 2, "used_')
     assert memory.looks(path) == [(1.0, 9.0)]
+
+
+def test_the_steady_value_is_of_the_load_and_not_of_the_server_being_stopped():
+    # the load ends at 40; the repetition only at 100, the cards empty from 45 on as its server is gone
+    results = {"repetitions": [repetition(v, 0, 20, 100, took=20) for v in "AB"]}
+    samples = looks_of([(0, 45, 20480), (45, 101, 1024)])
+    said = recorded(samples=samples, results=results)
+    assert (said["steady_gb"], said["without"]["steady_gb"]) == (20.0, 20.0)
+    # where a point does not say how long it took, there is no steady value and it does not fit
+    for one in results["repetitions"]:
+        del one["points"][0]["elapsed_s"]
+    said = recorded(samples=samples, results=results)
+    assert said["steady_gb"] is None and said["fits"] is False

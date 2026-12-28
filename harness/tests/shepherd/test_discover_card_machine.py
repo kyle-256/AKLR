@@ -100,7 +100,8 @@ for repeat in range(repeats):
             raw["total_token_throughput"] *= 1.5
         repetitions.append({"version": label, "started_at": stamp(began), "finished_at": stamp(time.time()),
                             "error": None, "points": [{"workload": "w", "conc": conc, "status": "ok",
-                                                       "started_at": stamp(began), "raw": raw}]})
+                                                       "started_at": stamp(began), "raw": raw,
+                                                       "elapsed_s": round(time.time() - began, 1)}]})
         folder = out / "repetitions" / f"{n + 1}-{label}"
         (folder / f"w/c{conc}").mkdir(parents=True)
         tokens = 1100000 if lied == "bigger pool" else 1000000

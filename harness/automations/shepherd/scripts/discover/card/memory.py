@@ -83,11 +83,13 @@ def occupancy(samples, repetitions):
         began, ended = epoch(one["started_at"]), epoch(one["finished_at"])
         peak += [mb for t, mb in samples if began <= t <= ended]
         for point in one.get("points") or []:
-            if point.get("status") != "ok" or not point.get("started_at"):
+            took = point.get("elapsed_s")
+            # a point that does not say how long it took gives no steady value: the repetition's end does not stand in
+            if point.get("status") != "ok" or not point.get("started_at") or took is None:
                 continue
             load = epoch(point["started_at"])
-            # the load ends with its server's run: its own end is not written
-            steady += [mb for t, mb in samples if load + (ended - load) / 2 <= t <= ended]
+            # up to the load's own end, not the repetition's: its server is stopped in between, with the cards empty
+            steady += [mb for t, mb in samples if load + took / 2 <= t <= min(ended, load + took)]
     return {
         label: {
             "steady_gb": round(statistics.median(steady) / 1024, 2) if steady else None,
