@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Inside the serving image, no card: what discover.patch.baseline_check says of each entry of a plan, at each size.
+"""Inside the serving image, no card: what discover.patch.baseline_check says of each entry of a plan, at each size,
+and of a kernel taken from another point whether its own code refuses a call of that size ("refuses").
 
     native_in_image.py plan.json TREE      (native_check.py runs it; the patch check's files are copied beside it)
 
@@ -8,13 +9,19 @@ Tensors are fake cuda tensors, kernels run nothing, and the card is stood in for
 nothing where the image's AITER is not the one the plan names: the Baseline of another one is not the card's.
 """
 
+import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
+import traceback
 import types
 from importlib.metadata import distribution
 from urllib.parse import unquote, urlparse
+
+# the languages whose launches the stand-in holds back: a kernel of another compiles for a card as it is built or run
+PROBED = ("triton",)
 
 
 def installed_aiter():
@@ -79,6 +86,64 @@ def said_of(tree, entry, axes):
         return baseline_check(contract, fake, entry["native"])
 
 
+def refusal(error, root):
+    """``error`` as said where it is an assert or a raise written in the kernel's own files, below ``root``; else
+    None."""
+    frames = traceback.extract_tb(error.__traceback__)
+    last = frames[-1] if frames else None
+    if not (root and last and last.filename.startswith(root + os.sep)):
+        return None
+    if not re.match(r"(assert|raise)\b", last.line or ""):
+        return None
+    where = f"{os.path.relpath(last.filename, root)}:{last.lineno}"
+    return f"{type(error).__name__} at {where} ({last.line[:200]})"
+
+
+def tried(tree, name, axes):
+    """What the kernel of a schema file does with a call of these sizes, on fake tensors with nothing launched: "" where
+    it takes it, the line of its own that refuses it, or None where nothing can be told."""
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from aklr.core.contract.registry import ContractRegistry
+    from aklr.core.runtime.builder import BuilderRegistry
+    from aklr.core.validation.validators.bench._measure._built_kernel import BuiltKernel
+    from aklr.core.validation.validators.bench._measure._contract_workload import ContractWorkload
+
+    root = None
+    try:
+        path = os.path.join(tree, name)
+        with open(path, "rb") as handle:
+            schema = ContractRegistry.default().parse_schema(handle.read(), path)
+        # what a kernel prints is not a line of this check
+        if schema.kernel.language not in PROBED:
+            return None
+        with contextlib.redirect_stdout(sys.stderr):
+            runnable = BuilderRegistry.get_instance().build(schema)
+        root = sys.modules[runnable.metadata.misc["module_name"].split(".")[0]].__path__[0]
+        built = BuiltKernel.build(schema, "cuda:0")
+        drawn = ContractWorkload.of(schema, axes).draw("compare 0", "cpu")
+        with contextlib.redirect_stdout(sys.stderr), FakeTensorMode(allow_non_fake_inputs=True):
+            fake = {
+                k: torch.empty(v.shape, dtype=v.dtype, device="cuda") if isinstance(v, torch.Tensor) else v
+                for k, v in drawn.items()
+            }
+            built.bind(fake, axes)()
+    except (Exception, SystemExit) as error:  # a kernel that cannot be tried here is left to the card
+        return refusal(error, root)
+    return ""
+
+
+def refuses(tree, entry, axes):
+    """The line by which the entry's kernel refuses this size, or None. It counts only where the kernel it was taken
+    from, tried the same way at a size it passed at, takes that call: what stops it there too is not about the size."""
+    if entry.get("from") in (None, entry["schema"]) or not (said := tried(tree, entry["schema"], axes)):
+        return None
+    with open(os.path.join(tree, entry["from"])) as handle:
+        passed = [w["axes"] for w in json.load(handle)["workloads"] if w.get("accuracy") == "passed"]
+    return said if passed and tried(tree, entry["from"], passed[0]) == "" else None
+
+
 def main(plan_path, tree):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # where the patch check's files are
     with open(plan_path) as handle:
@@ -91,13 +156,20 @@ def main(plan_path, tree):
     with open(os.path.join(tree, entries[0]["schema"])) as handle:
         target = json.load(handle)["kernel"]["targets"][0]
     stand_in(target, int(os.environ["CU_NUM"]), plan.get("imports") or [])
+    found = []
     for entry in entries:
         for axes in entry["rows"]:
             try:
                 said = said_of(tree, entry, axes)
             except Exception as error:  # noqa: BLE001 -- what cannot be asked here is left to the card
                 said = {"status": "unchecked", "why": f"{type(error).__name__}: {error}"[:300]}
-            print("FACTS " + json.dumps({"schema": entry["schema"], "axes": axes, "said": said}), flush=True)
+            found.append((entry, axes, said))
+    # after every Baseline was asked: what importing a candidate's code changes reaches none of them
+    for entry, axes, said in found:
+        line = {"schema": entry["schema"], "axes": axes, "said": said}
+        if why := refuses(tree, entry, axes):
+            line["refuses"] = why
+        print("FACTS " + json.dumps(line), flush=True)
 
 
 if __name__ == "__main__":

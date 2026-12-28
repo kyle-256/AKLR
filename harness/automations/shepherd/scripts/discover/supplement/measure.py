@@ -31,6 +31,7 @@ the service gains takes a comparison of the service with and without them, which
 """
 
 import argparse
+import collections
 import hashlib
 import json
 import re
@@ -68,6 +69,8 @@ RULES = [
     "where the new kernel comes from a coarser input dtype, rounding that input to it changes outputs and errors",
     "AKLR's validation passes accuracy and reaches its least speedup at every listed size",
     "where several kernels of one point pass at a size, only the fastest of them is suggested for it",
+    "of the kernels of other sizes at a point, as many as the list says are measured, in the order it ranked them; one "
+    "that the Baseline check or the kernel's own code would not take is passed over",
 ]
 
 
@@ -115,7 +118,8 @@ def entries_of(listed, list_dir, tree):
                 "from": row["from"],
                 "native": row["native"],
                 "point": point_of(row),
-            },
+            }
+            | {name: row[name] for name in ("rank", "keep") if name in row},
             list_dir / "schemas" / row["schema"],
         )
     for row in listed["measure"]:
@@ -185,10 +189,23 @@ def freeze(listed_path, tree, out, sites=()):
     return plan
 
 
+def stood_by(entries):
+    """The schema files that are not measured because their point has its count of kernels without them: of the kernels
+    of other sizes, the first ``keep`` in the order they were ranked. The rest stood by for one that is not measured."""
+    taken, behind = collections.Counter(), set()
+    for entry in sorted((e for e in entries if "rank" in e), key=lambda e: e["rank"]):
+        if taken[entry["point"]] == entry["keep"]:
+            behind.add(entry["schema"])
+        else:
+            taken[entry["point"]] += 1
+    return behind
+
+
 def seal(plan_dir, native_log, tree, image):
     """Adds to the plan what the card-less check said, which check that was and what the card has to run; returns the
     digest of the sealed plan. An entry is left out unless at every size the check said same, or could not say where the
-    call site's launches are there to be asked on the card."""
+    call site's launches are there to be asked on the card; where its kernel's own code refuses one of its sizes; and
+    where its point has enough kernels ranked before it."""
     plan = json.loads((plan_dir / "plan.json").read_text())
     if "check" in plan:
         raise SystemExit("the plan is sealed already")
@@ -204,11 +221,14 @@ def seal(plan_dir, native_log, tree, image):
         "tree": commit,
         "image": image,
     }
-    said = {}
+    said, refused = {}, {}
     for line in Path(native_log).read_text().splitlines():
         if line.startswith("FACTS "):
             one = json.loads(line.removeprefix("FACTS "))
-            said[one["schema"], json.dumps(one["axes"], sort_keys=True)] = one["said"]
+            key = one["schema"], json.dumps(one["axes"], sort_keys=True)
+            said[key] = one["said"]
+            if why := one.get("refuses"):
+                refused.setdefault(one["schema"], []).append(f"its kernel refuses {one['axes']}: {why}")
     kept, left = [], []
     for entry in plan["entries"]:
         found = [said.get((entry["schema"], json.dumps(axes, sort_keys=True))) for axes in entry["rows"]]
@@ -221,11 +241,18 @@ def seal(plan_dir, native_log, tree, image):
                 or (one.get("status") == "unchecked" and site_of(entry, axes) is not None)
             )
         ]
-        if not others:
+        why = {f"{one['status']}: {one.get('why', '')}" if one else "not checked" for one in others}
+        why |= set(refused.get(entry["schema"], ()))
+        if not why:
             kept.append(entry)
             continue
-        why = {f"{one['status']}: {one.get('why', '')}" if one else "not checked" for one in others}
         left.append({"contract": entry["contract"], "schema": entry["schema"], "why": sorted(why)})
+    behind = stood_by(kept)
+    for entry in kept:
+        if entry["schema"] in behind:
+            why = [f"not needed: {entry['keep']} kernels ranked before it are measured at its point"]
+            left.append({"contract": entry["contract"], "schema": entry["schema"], "why": why})
+    kept = [entry for entry in kept if entry["schema"] not in behind]
     if not kept:
         raise SystemExit("no entry's Baseline was found to run what the sample ran: no card is needed")
     check = {

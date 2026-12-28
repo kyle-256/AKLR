@@ -4,6 +4,7 @@
 entry and size. What runs inside the image is stood in for."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shephe
 from discover.supplement import native_check, native_in_image  # noqa: E402
 
 COMMIT = "a" * 40
+REPO = Path(__file__).resolve().parents[3]
 
 
 def installed(monkeypatch, info):
@@ -98,3 +100,102 @@ def test_the_schema_files_of_a_plan_have_to_be_of_one_card(tmp_path):
     )
     with pytest.raises(SystemExit, match="not of one card"):
         native_check.target_of(tmp_path, [{"schema": "a.json"}, {"schema": "c.json"}])
+
+
+# kernels as a tree holds them: one takes only the row counts it was tuned for, one reads a value of its input, which a
+# fake tensor has not, one takes what it is given, and one asks of the card what the stand-in does not say
+KERNELS = {
+    "tuned": "def run(*, a, b, trans_b, bias, out_dtype, out):\n    assert a.shape[0] in (64, 128), a.shape\n",
+    "reads": "def run(*, a, b, trans_b, bias, out_dtype, out):\n    assert a.sum().item() == 0\n",
+    "any": "def run(*, a, b, trans_b, bias, out_dtype, out):\n    print('FACTS {}')\n",
+    "card": "import torch\ndef run(*, a, b, trans_b, bias, out_dtype, out):\n"
+    "    assert torch.cuda.is_current_stream_capturing()\n",
+}
+# the shape of a kernel as a tree holds one: it asserts on the rows it was tuned for, then launches
+LAUNCHING = """
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+
+
+@gluon.jit
+def _copy(a_ptr, N: gl.constexpr):
+    pass
+
+
+def run(*, a, b, trans_b, bias, out_dtype, out):
+    assert a.shape[0] in (64, 128)
+    _copy[(a.shape[0] // 64,)](a, 64)
+"""
+# the stand-in replaces torch's functions for good, so a process of its own
+TRIED = """
+import json, sys
+
+plan, tree, scripts, cases = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+sys.argv = [sys.argv[0], plan, tree]
+sys.path[:0] = [scripts + "/discover/supplement", scripts + "/discover/patch", scripts]
+import native_in_image
+import verify_in_image
+
+verify_in_image.import_on_the_card = lambda names: {}  # no engine here to import
+native_in_image.stand_in({"arch": "gfx950", "hardware": "MI355X"}, 256, [])
+print("SAID " + json.dumps([native_in_image.refuses(tree, entry, axes) for entry, axes in cases]))
+"""
+
+
+def schema_file(tree, name, content, n, rows, measured=()):
+    """A schema file of gemm@1.0 below ``tree`` with a kernel of this source, at N = ``n``."""
+    from aklr.core.contract.registry import ContractRegistry
+    from aklr.core.contract.spec import KernelSpec, PointSpec
+
+    [contract] = [c for c in ContractRegistry.default().contracts() if c.contract_id == "gemm@1.0"]
+    point = PointSpec(
+        contract_id="gemm@1.0",
+        axes={"m": rows[0], "n": n, "k": 6144},
+        dtypes={t: "bfloat16" if t in ("a", "b", "out") else None for t in contract.tensors()},
+        attrs={"trans_b": True, "has_bias": False},
+        layout_variant_name="row_major",
+    )
+    kernel = KernelSpec.model_validate(
+        {
+            "language": "triton",
+            "entry_point": "kernel.py::run",
+            "sources": [{"path": "kernel.py", "content": content}],
+            "targets": [{"arch": "gfx950", "hardware": "MI355X"}],
+        }
+    )
+    passed = {"speedup": 1.5, "accuracy": "passed", "microseconds": 1.0}
+    workloads = [{"axes": {"m": m}, "scalars": {}} | (passed if m in measured else {}) for m in rows]
+    text = contract.narrow(point, workloads=workloads, kernel=kernel).schema_text()
+    (tree / name).parent.mkdir(parents=True, exist_ok=True)
+    (tree / name).write_text(text)
+    return name
+
+
+def test_a_size_the_kernels_own_code_refuses_is_said_and_nothing_else_is(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")  # whose launches the stand-in holds back
+    monkeypatch.syspath_prepend(str(REPO))
+    tree = tmp_path / "tree"
+    cases = []
+    for name, content in (KERNELS | {"launches": LAUNCHING}).items():
+        entry = {
+            "from": schema_file(tree, f"from/{name}.json", content, 50016, [64], measured=[64]),
+            "schema": schema_file(tree, f"at/{name}.json", content, 46080, [48]),
+        }
+        cases.append([entry, {"m": 48}])
+    # where the kernel was taken from at no size it passed at, nothing says the stand-in can run it
+    unproven = {"from": schema_file(tree, "from/never.json", KERNELS["tuned"], 25008, [64])}
+    cases.append([unproven | {"schema": cases[0][0]["schema"]}, {"m": 48}])
+    (tmp_path / "plan.json").write_text(json.dumps({"aiter": "b" * 40, "entries": []}))
+    scripts = str(REPO / "harness/automations/shepherd/scripts")
+    argv = [sys.executable, "-B", "-c", TRIED, str(tmp_path / "plan.json"), str(tree), scripts]
+    env = os.environ | {"HOME": str(tmp_path), "PYTHONPATH": str(REPO), "CU_NUM": "256"}
+    done = subprocess.run([*argv, json.dumps(cases)], capture_output=True, text=True, env=env)
+    assert done.returncode == 0, done.stderr[-3000:]
+    [line] = [x for x in done.stdout.splitlines() if x.startswith("SAID ")]
+    tuned, *others, launches, not_proven = json.loads(line.removeprefix("SAID "))
+    assert tuned.startswith("AssertionError at kernel.py:2 (assert a.shape[0] in (64, 128)")
+    # at a size it takes, the launch is stood in for: so its refusal of another counts
+    assert launches.startswith("AssertionError at kernel.py:12 (assert a.shape[0] in (64, 128))")
+    assert (others, not_proven) == ([None] * (len(KERNELS) - 1), None)
+    assert "FACTS" not in done.stdout

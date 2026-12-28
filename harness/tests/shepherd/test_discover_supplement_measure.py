@@ -134,8 +134,9 @@ SCHEMA = "aklr/plugins/x/impls/triton/y/0123456789abcdef.json"
 OTHER = "aklr/plugins/x/impls/triton/y/89abcdef01234567.json"
 
 
-def listed(tmp_path, schemas=(SCHEMA,), one_point=False):
-    """A list of one kernel a schema file: each for a point of its own, or all of them for one point."""
+def listed(tmp_path, schemas=(SCHEMA,), one_point=False, ranks=(), keep=None):
+    """A list of one kernel a schema file: each for a point of its own, or all of them for one point. ``ranks``: of the
+    kernels of other sizes, their ranks, and how many of them are to be measured."""
     rows = []
     for index, schema in enumerate(schemas):
         held = tmp_path / "schemas" / schema
@@ -157,6 +158,7 @@ def listed(tmp_path, schemas=(SCHEMA,), one_point=False):
                 "from": "aklr/plugins/x/impls/triton/z/fedcba9876543210.json",
                 "native": {"ops": ["aiter::x"], "launches_without_an_operator": 0},
             }
+            | ({"rank": ranks[index], "keep": keep} if ranks else {})
         )
     path = tmp_path / "measure.json"
     path.write_text(json.dumps({"try": rows, "measure": []}))
@@ -212,12 +214,15 @@ class Steps:
         return {"exit_code": 0, "workloads": workloads}, written
 
 
-def facts(tmp_path, schema, *statuses, sizes=(8, 16), also=()):
-    """The card-less check's lines: one status for each size, and the same for each entry of ``also``."""
+def facts(tmp_path, schema, *statuses, sizes=(8, 16), also=(), refuses=()):
+    """The card-less check's lines: one status for each size, and the same for each entry of ``also``. The kernels of
+    the entries in ``refuses`` refuse the first size."""
     lines = ["IMPORTS {}"]
     for held in (schema, *also):
         for size, status in zip(sizes, statuses, strict=True):
             said = {"schema": held, "axes": {"n_tokens": size}, "said": {"status": status, "why": "told so"}}
+            if held in refuses and size == sizes[0]:
+                said["refuses"] = "AssertionError at kernel.py:1 (assert rows)"
             lines.append("FACTS " + json.dumps(said))
     log = tmp_path / "native.log"
     log.write_text("\n".join(lines) + "\n")
@@ -670,3 +675,24 @@ def test_another_version_of_the_launch_match_is_not_run(tmp_path, monkeypatch):
     changed.write_text(measure.LAUNCHES_FILE.read_text() + "\n")
     monkeypatch.setattr(measure, "LAUNCHES_FILE", changed)
     refused(tmp_path, Steps(tmp_path), "not the version the plan was sealed with")
+
+
+THIRD = "aklr/plugins/x/impls/triton/y/1111222233334444.json"
+
+
+@pytest.mark.parametrize(
+    ("refusing", "measured"),
+    [((), (SCHEMA, OTHER)), ((SCHEMA,), (OTHER, THIRD)), ((SCHEMA, OTHER), (THIRD,))],
+)
+def test_a_kernel_that_is_not_taken_leaves_its_place_to_the_next_ranked(tmp_path, refusing, measured):
+    # listed out of the order they are ranked in: the rank decides, not the place in the list
+    path, _ = listed(tmp_path, (THIRD, SCHEMA, OTHER), one_point=True, ranks=(2, 0, 1), keep=2)
+    measure.freeze(path, tmp_path, tmp_path / "plan")
+    seal(tmp_path, facts(tmp_path, SCHEMA, "same", "same", also=(OTHER, THIRD), refuses=refusing))
+    plan = json.loads((tmp_path / "plan/plan.json").read_text())
+    assert sorted(one["schema"] for one in plan["entries"]) == sorted(measured)
+    left = {one["schema"]: one["why"] for one in plan["left_out"]}
+    assert sorted(left) == sorted({SCHEMA, OTHER, THIRD} - set(measured))
+    for schema, why in left.items():
+        said = "its kernel refuses {'n_tokens': 8}" if schema in refusing else "not needed: 2 kernels"
+        assert why[0].startswith(said), why

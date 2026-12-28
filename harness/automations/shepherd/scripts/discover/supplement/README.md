@@ -38,9 +38,10 @@ and says so where the checkout does not have it. The other programs need only `d
   and either
   - the same constant axes and passing near these sizes (within a factor of 2 per variable axis), or one input dtype
     apart and passing at these sizes: all of them;
-  - the same dtypes, other constant axes, no code that writes its own value of them, and passing near these sizes: at
-    most `--neighbours` (3; `neighbours` in the flow's runner configuration), ranked by how far the sizes are in
-    doublings, less the doublings of speed the kernel was measured to give at the nearest ones.
+  - the same dtypes, other constant axes, no code that writes its own value of them, and passing near these sizes:
+    ranked by how far the sizes are in doublings, less the doublings of speed the kernel was measured to give at the
+    nearest ones. `--neighbours` of them (3; `neighbours` in the flow's runner configuration) are measured. A few more
+    are listed behind them and take the place of one that is not.
 
 A checked question stands for every call its hot spots hold: each shape the sample called the contract with, in the
 same place of the same operator, is a point of its own. A point's scalars are those its calls passed, as recorded with
@@ -69,7 +70,10 @@ traces). Only the launches between the capture's begin and end are compared: a p
 fills `torch.cuda.graph` makes on entry. Where launches are given they have to match even if the operators do.
 
 `native_check.py` runs the commit of `--tree` in the image, confined as `discover/patch/verify.py` confines a patch,
-with no card. The image has to hold the AITER that the tree's `stack.json` names: another one dispatches otherwise, and
+with no card. It also runs the kernel of each entry taken from another point, on fake tensors with nothing launched:
+where the kernel's own code asserts or raises at one of the sizes, and takes a call of a size it passed at, `seal`
+leaves the entry out and says the line. Only Triton kernels are tried so, and what a compiler would refuse (a
+`static_assert`) shows on the card. The image has to hold the AITER that the tree's `stack.json` names: another one dispatches otherwise, and
 the program stops instead of answering. `--import` names another engine module that binds its GPU names on import.
 
 `seal` records the check's and the matcher's version, the AITER and the commit of `--tree`, and the image. `run`

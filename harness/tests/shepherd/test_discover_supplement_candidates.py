@@ -217,7 +217,9 @@ def test_kernels_of_another_size_are_ranked_by_how_far_and_how_fast_they_are(tre
     assert [p for p, _, _ in candidates.neighbours(tree, contract, point, most=1)] == [near[0]]
     measure, tries, others = candidates.classify(tree, [wanted_scalars(point)])
     assert (measure, others) == ([], [])
-    assert [row["from"] for row in tries] == got
+    # those behind the first are listed too, to take the place of one that is not measured
+    assert [row["from"] for row in tries] == [*got, beyond[0]]
+    assert [(row["rank"], row["keep"]) for row in tries] == [(0, 3), (1, 3), (2, 3), (3, 3)]
     assert [row["nearby"] for row in tries][0] == [{"axes": {"m": 64}, "speedup": 1.8}]
 
 

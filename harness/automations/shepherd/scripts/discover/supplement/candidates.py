@@ -16,8 +16,10 @@ fallbacks for a missing point are only counted. Every status is read from --tree
                - the same constant axes and passing near these sizes (within a factor of 2 per variable axis), or
                  one input dtype apart and passing at these sizes: all of them;
                - the same dtypes, other constant axes, no code that writes its own value of them, and passing near
-                 these sizes: the --neighbours first, ranked by how far its sizes are (in doublings, all axes) less
-                 the doublings of speed it was measured to give at the nearest sizes.
+                 these sizes: ranked by how far its sizes are (in doublings, all axes) less the doublings of speed it
+                 was measured to give at the nearest sizes. The first --neighbours are measured; a few more are listed
+                 behind them ("rank", "keep") and take the place of one that the card-less check, or the kernel's own
+                 code, would not take.
              A schema file for each, with no measurement, is written below NEW_DIR/schemas
     faster   a kernel is measured at the point and is too slow
     write    none of these: a kernel has to be written
@@ -57,8 +59,10 @@ MISSING = ("no_schema", "no_workload", "no_point_same_precision", "not_measured"
 NO_KERNEL = ("no_schema", "no_workload", "no_point_same_precision")
 # questions whose call AKLR's plugin already asks about: a measured point is all it takes to serve it
 WIRED = ("points_missing", "declined")
-# kernels of another size tried at a point, at most
+# kernels of another size measured at a point, at most
 NEIGHBOURS = 3
+# and listed behind them, to take the place of one that is not
+SPARES = 3
 # kernels named as the nearest ones to a point that needs a kernel written
 CLOSEST = 3
 
@@ -665,9 +669,10 @@ def classify(tree, wanted, most=NEIGHBOURS):
         elif status == "not_qualified":
             said["target"] = target_of(tree, contract, point, one)
             others.append(said | {"tier": "faster", "why": f"measured {found.get('speedup')}"})
-        elif status in NO_KERNEL and (near := neighbours(tree, contract, point, most)):
+        elif status in NO_KERNEL and (near := neighbours(tree, contract, point, most + SPARES)):
             pinned = {n: v for n, v in point.axes.items() if n not in var_axes(contract, point)}
             fixed = json.dumps([pinned, said["dtypes"], point.attrs, said["layout"]], sort_keys=True)
+            rank = 0
             for path, schema, diffs in near:
                 group = (point.contract_id, fixed, schema.kernel.content_hash)
                 row = tries.setdefault(
@@ -675,6 +680,9 @@ def classify(tree, wanted, most=NEIGHBOURS):
                     said | {"axes": pinned, "from": path, "differs": diffs, "kernel": schema.kernel, "rows": [],
                             "point": point, "one": one, "sources": [], "nearby": []},
                 )  # fmt: skip
+                if apart(tree, contract, schema, point)[1]:  # of another size: in the order they were ranked
+                    row["rank"], row["keep"] = min(rank, row.get("rank", rank)), most
+                    rank += 1
                 row["rows"].append(workload)
                 row["sources"] = sorted({*row["sources"], *one["sources"]})
                 if beside := nearest(schema, var_axes(contract, point)):
