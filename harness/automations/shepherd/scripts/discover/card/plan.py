@@ -3,6 +3,7 @@
     python3 -I plan.py --tree AKLR --reviewed FILE --out NEW_DIR [--chain OUT]
         [--schemas DIR --site CONTRACT=module.Class.method ...] [--server case.json] [--tokens N,N]
         [--measured DIR] [--concurrency N] [--settle SECONDS] [--glue FAR] [--every N] [--compared N] [--image-env config.json]
+        [--frozen DIR]
         [--review-record FILE ...] [--compare FILE ...]
         [--constants-record FILE ... --constants-review FILE ... --source PACKAGE=DIR ...]
         [--first-seconds SECONDS] [--collective module.Class.method ...] [--trial]
@@ -18,7 +19,9 @@ Two kinds of change go on a card, in one plan or each in its own:
   a person's reading of both sources that a second person confirmed (README.md).
 - schema files with their measurements and no change of code, from ``DIR``, what supplement/measure.py wrote: the files
   it suggests, under accepted/. ``--site`` names the function whose route asks each contract. A file that the tree
-  already has may differ from it in its measurements alone.
+  already has may differ from it in its measurements alone. Where the files were measured after the reviewer passed
+  them, ``--frozen`` is the sealed plan they were measured from: each has to be its file of that plan in all but the
+  numbers measured, and the reviewer's list holds the frozen file.
 
 Every patch and every schema file has to be in ``FILE``, one sha256 a line, put there by a reviewer. The server is the
 sample's: the one the handed-over questions name, or that of ``--server``, a case.json of the sample.
@@ -53,6 +56,8 @@ import release  # noqa: E402
 
 ALLOWED = ("aklr/plugins/", "tests/")
 SEED = 20261228
+# what a validation writes into a row of a schema file (supplement/measure.py)
+MEASURED = ("accuracy", "speedup", "microseconds")
 WORDS = "model kernel batch token layer weight cache stream shard node graph tensor vector matrix logit head".split()
 # prompts of set token counts: ids any tokenizer of a large model knows
 IDS = range(100, 30000)
@@ -281,7 +286,32 @@ def baseline_shown(result):
     )
 
 
-def schema_faults(tree, base, contract, name, given, reviewed):
+def unmeasured(said):
+    """A schema file's content without what a validation writes into its rows."""
+    rows = [{k: v for k, v in row.items() if k not in MEASURED} for row in said["workloads"]]
+    return said | {"workloads": rows}
+
+
+def frozen_of(frozen, name, data):
+    """``(the digest of the frozen file of ``name``, [what keeps ``data`` from being it but for its numbers])``."""
+    held, plan = frozen / "schemas" / name, frozen / "plan.json"
+    if held.is_symlink() or not held.is_file() or plan.is_symlink() or not plan.is_file():
+        return None, [f"{name} has no frozen file"]
+    text = held.read_bytes()
+    try:
+        sealed = {one["schema"]: one["sha256"] for one in json.loads(plan.read_bytes())["entries"]}
+        before, after = unmeasured(json.loads(text)), unmeasured(json.loads(data))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None, [f"{name}, its frozen file or the frozen plan cannot be read"]
+    if sealed.get(name) != sha256(text):
+        return None, [f"the frozen file of {name} is not the one its plan was sealed with"]
+    changed_more = (
+        [] if before == after else [f"{name} changes more than the numbers measured of its frozen file"]
+    )
+    return sha256(text), changed_more
+
+
+def schema_faults(tree, base, contract, name, given, reviewed, frozen=None):
     """What keeps one suggested schema file off a card."""
     parts = Path(name).parts
     if not (
@@ -303,12 +333,16 @@ def schema_faults(tree, base, contract, name, given, reviewed):
         kept = {k: v for k, v in before.items() if k != "workloads"}
         if kept != {k: v for k, v in said.items() if k != "workloads"}:
             faults.append(f"{name} changes more than the measurements of the tree's file")
-    if sha256(data) not in reviewed:
+    passed = sha256(data)
+    if frozen is not None:
+        passed, more = frozen_of(frozen, name, data)
+        faults += more
+    if passed not in reviewed:
         faults.append(f"no reviewer passed {name}")
     return faults
 
 
-def schema_questions(directory, tree, base, sites, reviewed):
+def schema_questions(directory, tree, base, sites, reviewed, frozen=None):
     """{id: what the plan says of each contract measure.py tried}, {path in the tree: the file to put there}."""
     results = read(directory / "results.json")
     questions, files = {}, {}
@@ -325,7 +359,7 @@ def schema_questions(directory, tree, base, sites, reviewed):
             said["refused"].append("no function was named for its contract (--site)")
         for one in suggested:
             name, given = one["schema"], directory / "accepted" / one["schema"]
-            faults = schema_faults(tree, base, contract, name, given, reviewed)
+            faults = schema_faults(tree, base, contract, name, given, reviewed, frozen)
             if not baseline_shown(one):
                 faults.append(f"nothing shows that the Baseline {name} was measured against is the engine's")
             if faults:
@@ -417,7 +451,7 @@ def main(argv=None):
     )
     for name in ("tree", "reviewed", "out"):
         parser.add_argument(f"--{name}", required=True, type=Path)
-    for name in ("chain", "schemas", "server", "measured", "image-env"):
+    for name in ("chain", "schemas", "server", "measured", "image-env", "frozen"):
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--site", action="append", default=[], metavar="CONTRACT=module.Class.method")
     for name in ("review-record", "compare", "constants-record", "constants-review"):
@@ -442,6 +476,8 @@ def main(argv=None):
         parser.error("--every and --compared count calls: 1 or more")
     if not (args.chain or args.schemas):
         parser.error("give --chain, --schemas or both")
+    if args.frozen and not args.schemas:
+        parser.error("--frozen says what the files of --schemas were measured from: give --schemas")
     tree = args.tree.resolve()
     reviewed = {line.split()[0] for line in args.reviewed.read_text().splitlines() if line.strip()}
     if args.chain:
@@ -451,7 +487,8 @@ def main(argv=None):
     found, files = {}, {}
     if args.schemas:
         sites = dict(site.split("=", 1) for site in args.site)
-        found, files = schema_questions(args.schemas.resolve(), tree, base, sites, reviewed)
+        frozen = args.frozen.resolve() if args.frozen else None
+        found, files = schema_questions(args.schemas.resolve(), tree, base, sites, reviewed, frozen)
     compared = release.comparisons(args.compare)
     questions, patches, servers, samples = {}, {}, [], []
     if args.chain:

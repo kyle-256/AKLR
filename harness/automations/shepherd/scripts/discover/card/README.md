@@ -52,6 +52,10 @@ Schema files:
 - differ from a file the tree already has in their measurements alone;
 - belong to a contract whose function `--site` names.
 
+With `--frozen DIR`, the sealed plan the files were measured from, a file is also held to its file of that plan: the
+same in all but `accuracy`, `speedup` and `microseconds` of its rows, and that file the one the plan was sealed with.
+The reviewer's list then holds the frozen file, which was there before the card was.
+
 Every patch and every schema file needs its sha256 in the reviewer's list. The server is the one the handed-over
 questions name, or that of `--server`, a `case.json` of the sample; there is one sample a plan.
 
