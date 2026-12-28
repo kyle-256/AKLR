@@ -11,9 +11,9 @@ Two kinds of change go on a card, in one plan or each in its own:
 
 - a patch of the plugins, from ``OUT``, what patch/chain.py wrote. It has to apply, change the plugins and their tests
   alone, have passed its tests with no unheld double and have been found "taken" without a card, on the sample's AITER,
-  with its numbers matching. Where the check without a card decided nothing ("undecided", or on another AITER), it goes
-  on only if the check's own code puts that down to its environment and a review record of the patch,
-  ``--review-record``, says it may be run on an isolated machine. A question held on a small constant gets a card only when
+  with its numbers matching. Where the check without a card decided nothing ("undecided", or on another AITER), a review
+  record of the patch, ``--review-record``, may stand for it: a person's, or the automatic review's together with the
+  check's own code that this is its environment (README.md). A question held on a small constant gets a card only when
   that hold is released by what was measured on one card, ``--compare``, and where the two sides were read to differ, by
   a person's reading of both sources that a second person confirmed (README.md).
 - schema files with their measurements and no change of code, from ``DIR``, what supplement/measure.py wrote: the files
@@ -58,11 +58,14 @@ WORDS = "model kernel batch token layer weight cache stream shard node graph ten
 IDS = range(100, 30000)
 COLLECTIVES = ("sglang.srt.distributed.parallel_state.GroupCoordinator.all_gather",)
 MOST_SIZES, LARGEST = 8, 65536
-# A patch the check without a card decided nothing about gets a card only with both: a cause of the check's own
-# environment, which the check writes as cause_code (another AITER is one plan.py sees itself), and a review record of
-# the patch that says it may be run on an isolated machine. The record says nothing of the numbers: the card does.
-RECORD = ("patch_sha256", "reviewer", "conclusion", "why")
-ISOLATED_OK = "isolated_run_ok"
+# A patch the check without a card decided nothing about gets a card only with a review record of it that puts this
+# down to the check's environment. Two conclusions say yes. verify_on_card is a person's, who read the patch.
+# isolated_run_ok is the automatic review's (discover/flow): it says only that the patch may be run on an isolated
+# machine, so the check's own code, cause_code, has to name the environment too (another AITER is one plan.py sees
+# itself). Neither says anything of the numbers: the card does.
+RECORD = ("patch_sha256", "reviewer", "conclusion", "why")  # a record for a trial alone may name no cause
+CARRIED = "check_environment"
+BY_PERSON, ISOLATED_OK = "verify_on_card", "isolated_run_ok"
 ENVIRONMENT = ("missing_module", "aiter_version", "too_large_here", "no_reference")
 # what a trial (--trial) also takes: the patch is safe to serve on a machine, hands back what it does not take and
 # passes its tests. It says nothing of the numbers, and a plan that can accept anything never takes it.
@@ -119,7 +122,8 @@ def review_records(paths):
             isinstance(said.get(k), str) and said[k].strip() for k in RECORD
         ):
             raise SystemExit(f"{path} is not a review record: it needs {', '.join(RECORD)}")
-        records.setdefault(said["patch_sha256"], []).append({k: said[k] for k in RECORD})
+        cause = {"cause": said["cause"]} if isinstance(said.get("cause"), str) else {}
+        records.setdefault(said["patch_sha256"], []).append({k: said[k] for k in RECORD} | cause)
     return records
 
 
@@ -147,9 +151,13 @@ def verdict_faults(verdict, records, sample, trial=False):
     for record in records:
         if trial and record["conclusion"] == TRIAL_ONLY:
             continue
-        if record["conclusion"] != ISOLATED_OK:
+        if record["conclusion"] not in (BY_PERSON, ISOLATED_OK):
             return [f"a review record of this patch says {record['conclusion']}"], None
-        if foreign := [code for code in codes if code not in ENVIRONMENT]:
+        if record.get("cause") != CARRIED:
+            cause = record.get("cause") or "nothing"
+            return [f"a review record puts it down to {cause}, not to the environment of the check"], None
+        foreign = [code for code in codes if code not in ENVIRONMENT]
+        if record["conclusion"] == ISOLATED_OK and foreign:
             return [
                 f"the check gives {foreign[0] or 'no cause code'} for what it did not decide ({why}), and only a cause "
                 f"of its environment goes on a card: {', '.join(ENVIRONMENT)}"

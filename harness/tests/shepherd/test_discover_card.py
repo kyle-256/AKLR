@@ -1470,6 +1470,7 @@ def review(world, patch_file, **changed):
         "patch_sha256": hashlib.sha256(patch_file.read_bytes()).hexdigest(),
         "reviewer": "a-reviewer",
         "conclusion": "isolated_run_ok",
+        "cause": "check_environment",
         "why": "it changes a route and its test, and calls nothing outside them",
     }
     record = world / "review.json"
@@ -1495,11 +1496,12 @@ WITHOUT_A_CODE = {k: v for k, v in NOTHING_DECIDED.items() if k != "cause_code"}
         ({"patch_sha256": "0" * 64}, {}, "no review record is of this patch"),
         ({"conclusion": "do_not_verify"}, {}, "says do_not_verify"),
         ({"conclusion": "safe_to_trial"}, {}, "says safe_to_trial"),
-        ({"conclusion": "verify_on_card"}, {}, "says verify_on_card"),
+        ({"cause": "patch"}, {}, "puts it down to patch"),
+        ({"cause": None}, {}, "puts it down to nothing"),
         ({}, {"checked": OF_THE_PATCH}, "the check gives test_failed"),
         ({}, {"checked": WITHOUT_A_CODE}, "the check gives no cause code"),
         # the record cannot name the cause for the check
-        ({"cause": "no_reference", "cause_code": "no_reference"}, {"checked": WITHOUT_A_CODE}, "no cause code"),
+        ({"cause_code": "no_reference"}, {"checked": WITHOUT_A_CODE}, "the check gives no cause code"),
         ({"reviewer": None}, {}, "is not a review record"),
         ({}, {"checked": {"verdict": "not_taken", "aiter": SAMPLE_AITER}}, "not found taken: not_taken"),
         ({}, {"checked": NOTHING_DECIDED | {"numbers": {"status": "differ"}}}, "not found taken"),
@@ -1511,7 +1513,8 @@ WITHOUT_A_CODE = {k: v for k, v in NOTHING_DECIDED.items() if k != "cause_code"}
         "another patch",
         "says no",
         "for a trial alone",
-        "a conclusion no longer taken",
+        "the record names the patch",
+        "the record names nothing",
         "the patch's fault",
         "no cause code",
         "a cause in the record alone",
@@ -1538,13 +1541,24 @@ OF_A_TRIAL = {"conclusion": "safe_to_trial"}
         (OF_A_TRIAL, {"checked": WITHOUT_A_CODE}, None),
         ({}, {}, None),
         ({}, {"checked": OF_THE_PATCH}, "the check gives test_failed"),
+        # a person who read it needs no code of the check's
+        ({"conclusion": "verify_on_card"}, {"checked": WITHOUT_A_CODE}, None),
         (OF_A_TRIAL | {"patch_sha256": "0" * 64}, {}, "no review record is of this patch"),
         (OF_A_TRIAL, {"checked": NOTHING_DECIDED | {"numbers": {"status": "differ"}}}, "not found taken"),
         (OF_A_TRIAL, {"tests": 1}, "its tests did not pass"),
         ({"conclusion": "do_not_run"}, {}, "says do_not_run"),
     ],
-    ids=["safe to trial", "trial with no code", "may run", "may run, the patch's fault", "another patch",
-         "numbers differ", "tests", "says no"],
+    ids=[
+        "safe to trial",
+        "trial with no code",
+        "may run",
+        "may run, the patch's fault",
+        "a person's",
+        "another patch",
+        "numbers differ",
+        "tests",
+        "says no",
+    ],
 )
 def test_what_a_trial_takes_of_a_review_record(world, record, sample, said):
     chain, patch = chain_of(world, route(), **{"checked": NOTHING_DECIDED} | sample)

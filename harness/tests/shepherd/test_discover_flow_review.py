@@ -296,3 +296,61 @@ def test_the_agent_is_given_the_difference_and_nothing_else(tmp_path, monkeypatc
     assert reviewer.ask({"a": ("DIG", "+K = 1\n")}, tmp_path) == {"a": b"yes"}
     assert seen["given"] == {"a": {"change.diff": b"+K = 1\n"}} and seen["name"] == "review.json"
     assert "DIG" in seen["prompts"]["a"] and seen["shut"] and seen["removed"]
+
+
+def card_planner():
+    spec = importlib.util.spec_from_file_location("card_plan", SCRIPTS / "discover/card/plan.py")
+    plan = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plan)
+    return plan
+
+
+AITER = "a" * 40
+NOTHING_DECIDED = {
+    "verdict": "undecided",
+    "why": "w",
+    "cause_code": "missing_module",
+    "aiter": {"commit": AITER},
+}
+
+
+@pytest.mark.parametrize(
+    ("verdict", "beside", "refused"),
+    [
+        ({}, None, None),
+        ({"cause_code": "test_failed"}, None, "the check gives test_failed"),
+        ({"cause_code": None}, None, "the check gives no cause code"),
+        ({}, "safe_to_trial", "says safe_to_trial"),
+        ({"numbers": {"status": "differ"}}, None, "not found taken"),
+        ({"verdict": "not_taken"}, None, "not found taken"),
+    ],
+    ids=["let through", "the patch's fault", "no code", "a trial's record beside it", "differ", "not taken"],
+)
+def test_the_card_planner_itself_takes_what_the_review_wrote(
+    tree, tmp_path, monkeypatch, verdict, beside, refused
+):
+    """The seam between ⑦+ and ⑧: the record is made by the review and judged by card/plan.py's own functions."""
+
+    def ask(changes, out, **kwargs):
+        return {item: answer(digest) for item, (digest, _) in changes.items()}
+
+    monkeypatch.setattr(reviewer, "ask", ask)
+    patches = {"a": patch_of(tree, {PLUGIN: BASE + "\nK = 1\n"})}
+    facts = {"a": {"wiring": "undecided", "numbers": "unchecked", "cause": "missing_module"}}
+    got = Review().run(Context(tree, patches, facts), tmp_path, ["a"])
+    plan = card_planner()
+    assert reviewer.ALLOWED == plan.ISOLATED_OK and reviewer.ENVIRONMENT_CAUSES == plan.ENVIRONMENT
+    digest = reviewer.digest_of(patches["a"])
+    records = plan.review_records([tmp_path / got["a"].outputs["record"]])
+    held = records[digest]
+    if beside:
+        held = held + [held[0] | {"conclusion": beside}]
+    faults, used = plan.verdict_faults(NOTHING_DECIDED | verdict, held, AITER)
+    if refused:
+        assert used is None and refused in faults[0], faults
+    else:
+        assert (
+            faults == [] and used["conclusion"] == "isolated_run_ok" and used["reviewer"].startswith("agent:")
+        )
+    # a record of this patch stands for no other
+    assert plan.verdict_faults(NOTHING_DECIDED, records.get("0" * 64, []), AITER)[0]
