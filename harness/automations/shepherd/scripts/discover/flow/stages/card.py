@@ -7,7 +7,8 @@ the machine besides the tree:
                                   "goal", "workload", "concurrency"}, every path relative to the job directory
     inputs/<candidate>/...       "patch", "record" (of the review), "triage"; "chain" (from ⑦) and "measured" (from
                                   ⑥) are directories, of which the files of SENT alone are sent
-    inputs/sample/...            the sample's capture/manifest.json and plan.json
+    inputs/sample/...            the sample's capture/manifest.json and plan.json, and as "server_log" the log of the
+                                 server it was taken of (a rehearsal's stand-in sample has none)
 
 A provider of machines also finds "job_dir", "tree" and "gpus" in the job it starts. The program writes below its out
 directory:
@@ -18,6 +19,7 @@ directory:
     compare/<candidate>.json a results.json of `python3 -m workload measure` with versions A (as sampled) and B (A and
                              this candidate alone), and "candidate": {"patches": [sha256]}
     combined.json            the same with every candidate that gained on its own in B, where two or more did
+    stopped.json             {"why", "stand_in"}, where the program stopped before its end
 
 Nothing is taken from the machine on its word but these records; this stage and the next judge them.
 """
@@ -80,6 +82,12 @@ def read(path):
     return said if isinstance(said, dict) else None
 
 
+def stopped(machine):
+    """Why the machine program stopped before its end, as far as it said; else ""."""
+    said = read(machine / "stopped.json")
+    return str(said.get("why", ""))[:500] if said else ""
+
+
 class Card(ItemStage):
     name, label, needs = "card", "⑧", ("sample",)
 
@@ -96,6 +104,7 @@ class Card(ItemStage):
         isolation = read(machine / "isolation_check.json")
         if not isolation or isolation.get("passed") is not True:
             said = json.dumps(isolation)[:500] if isolation else "the machine wrote no isolation check"
+            said += f": {why}" if (why := stopped(machine)) else ""
             raise Stop("isolation", "the machine's isolation check", said)
         if isolation.get("stand_in") and not context.rehearsal:
             raise Stop("stand_in", "the machine's isolation check", "a stand-in's record in a real run")
@@ -108,6 +117,11 @@ class Card(ItemStage):
         for name, source in (("manifest", kept / "capture/manifest.json"), ("plan", kept / "plan.json")):
             sample[name] = f"inputs/sample/{name}.json"
             bring(source, directory / sample[name])
+        # the machine holds its own server to the tree core this one took, which only the log says
+        log = kept / "capture/server/server.log"
+        if log.is_file() or not context.rehearsal:
+            sample["server_log"] = "inputs/sample/server.log"
+            bring(log, directory / sample["server_log"])
         candidates = {}
         for item in items:
             candidates[item] = {}
@@ -165,7 +179,7 @@ class Card(ItemStage):
         if said and "server_stopped" in said:
             facts["server_stopped"] = said["server_stopped"] is True
         if said is None or "card" not in outputs:
-            return Outcome(FAILED, "no_card_record", "the card check", facts=facts)
+            return Outcome(FAILED, "no_card_record", "the card check", stopped(machine), facts=facts)
         if said.get("stand_in") and not context.rehearsal:
             return Outcome(FAILED, "stand_in", "the card check", "a stand-in's record", facts=facts)
         patch = context.items("patch")[item]["outputs"].get("patch")

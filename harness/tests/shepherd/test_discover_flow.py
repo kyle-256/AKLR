@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -94,6 +95,47 @@ def test_the_whole_chain_keeps_one_candidate_and_rolls_one_back(done):
         assert carried == ["summary.json", f"write/{item}/plugin.patch"]
     kept = json.loads((done / "run/10-decide/attempt-1/kept.json").read_text())["kept"]
     assert [held["candidate"] for held in kept] == [KEPT] and (done / "run" / kept[0]["patch"]).is_file()
+
+
+@pytest.mark.parametrize("rehearsal", [True, False])
+def test_the_machine_is_sent_the_sample_s_server_log(tmp_path, rehearsal):
+    from discover.flow.interface import Stop
+    from discover.flow.stages.card import Card
+
+    kept = tmp_path / "kept"
+    (kept / "capture/server").mkdir(parents=True)
+    (kept / "capture/manifest.json").write_text("{}")
+    (kept / "plan.json").write_text("{}")
+    (tmp_path / "entry.json").write_text(json.dumps({"sha256": str(kept / "sample.sha256")}))
+    context = SimpleNamespace(
+        output=lambda *_: tmp_path / "entry.json",
+        rehearsal=rehearsal,
+        config={"goal": {}, "workload": "a/workload", "concurrency": 1},
+    )
+
+    def sent(name):
+        directory = Card()._collect(context, tmp_path / name, [])
+        return directory, json.loads((directory / "job.json").read_text())["sample"]
+
+    # a stand-in's sample has no log; a real one that has none is not sent without it
+    if rehearsal:
+        assert "server_log" not in sent("without")[1]
+    else:
+        with pytest.raises(Stop) as refused:
+            sent("without")
+        assert refused.value.reason == "missing_input"
+    (kept / "capture/server/server.log").write_text("tree core: a line of the server\n")
+    directory, sample = sent("with")
+    assert (directory / sample["server_log"]).read_text() == "tree core: a line of the server\n"
+
+
+def test_why_the_machine_program_stopped_is_kept(tmp_path):
+    from discover.flow.stages.card import Card
+
+    said = {"why": "the server takes another tree core than the sample's", "stand_in": False}
+    (tmp_path / "stopped.json").write_text(json.dumps(said))
+    outcome = Card()._judge(None, tmp_path, "decode-q1", {"gone_verified": True})
+    assert (outcome.reason, outcome.error) == ("no_card_record", said["why"])
 
 
 @pytest.mark.parametrize(
