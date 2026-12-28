@@ -37,6 +37,9 @@ def arguments(argv):
     parser.add_argument("--replay", type=Path, help="recorded answers to read instead of asking a model")
     parser.add_argument("--nature", default="assisted", choices=run.NATURES)
     parser.add_argument(
+        "--budget", type=Path, help="what the analysis may spend of the model (run.py --budget)"
+    )
+    parser.add_argument(
         "--manual", action="append", default=[], help="one thing a person did to this run, as who: what"
     )
     return parser.parse_args(argv)

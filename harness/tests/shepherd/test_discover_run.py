@@ -14,7 +14,7 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from discover import endpoint, job, review, run, sandbox
+from discover import endpoint, job, local, review, run, sandbox
 
 SCHEMA = {"verdicts": {"declined": ["call_site", "declines"], "undecided": ["missing"]}}
 
@@ -377,11 +377,21 @@ def test_a_sample_on_another_aiter_names_the_stack_s(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "main", lambda argv: seen.append(argv) or 0)
     entry = {"capture": "/c", "sha256": "/c/s", "tree": {"path": "/t"}, "sglang": {"path": "/s"}}
     entry |= {"aiter": {"path": "/a"}}
-    args = SimpleNamespace(nature="assisted", replay=None, manual=[])
+    args = SimpleNamespace(nature="assisted", replay=None, manual=[], budget=None)
     for more in ({}, {"stack_aiter": {"path": "/b"}}):
         job.analyse({}, entry | more, tmp_path, args)
     assert "--stack-aiter" not in seen[0] and seen[1][seen[1].index("--stack-aiter") + 1] == "/b"
     assert ("/b", "stack_aiter") in job.places_of(entry | {"stack_aiter": {"path": "/b"}})
+
+
+def test_the_local_entry_gives_the_analysis_every_argument_it_reads(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(run, "main", lambda argv: seen.append(argv) or 0)
+    entry = {"capture": "/c", "tree": {"path": "/t"}, "sglang": {"path": "/s"}, "aiter": {"path": "/a"}}
+    given = ["--capture", "/c", "--framework-source", "/s", "--tree", "/t", "--out", str(tmp_path)]
+    for budget in ([], ["--budget", "/b.json"]):
+        job.analyse({}, entry, tmp_path, local.arguments(given + budget))
+    assert "--budget" not in seen[0] and seen[1][seen[1].index("--budget") + 1] == "/b.json"
 
 
 @pytest.fixture
