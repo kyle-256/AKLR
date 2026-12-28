@@ -70,6 +70,10 @@ OWN = ("PYTHONPATH", "AKLR_TRACE", "AKLR_MEASURED_DIR")
 # which network the ranks of one machine meet on: the machine's the job runs on, not the sample's (shut in there is no
 # network but lo, shut.py)
 NETWORK = ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME")
+# what only this run of the program put into its environment, of the names a server takes for switches of its own.
+# AKLR_EXECUTION_FILE tells the tree's benchmarks which image they are in (benchmarks/utils/image.py); no server reads
+# it, and the sampling's server does not get it (benchmarks/utils/server.py, INFRA_ENV)
+OF_THIS_RUN = ("AKLR_EXECUTION_FILE",)
 
 
 def command_of(command, arm, weights, port, python):
@@ -98,7 +102,7 @@ def server_env(plan_dir, plan):
     if image.is_file():
         env = json.loads(image.read_text())
     elif sampled is not None:
-        env = dict(os.environ)
+        env = {name: value for name, value in os.environ.items() if name not in OF_THIS_RUN}
     else:
         env = {name: os.environ[name] for name in KEPT if name in os.environ}
     env |= {name: os.environ[name] for name in (*CARDS, *INSTALLED) if name in os.environ}
@@ -107,6 +111,11 @@ def server_env(plan_dir, plan):
     # the switches among them; the path of the installed checkout is each server's own
     env |= {k: v for k, v in (sampled or {}).items() if k != "PYTHONPATH"}
     env |= {name: os.environ[name] for name in NETWORK if name in os.environ}
+    # this program's own directory is none of a server's: the sampling takes its own off too (capture.environment)
+    own = HERE.parents[1]
+    paths = env.pop("PYTHONPATH", "").split(os.pathsep)
+    if others := [path for path in paths if path and Path(path).resolve() != own]:
+        env["PYTHONPATH"] = os.pathsep.join(others)
     return env
 
 

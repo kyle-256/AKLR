@@ -233,12 +233,18 @@ def command_of(world, job, out, programs):
     return [str(word) for word in (*words, "--programs", programs)]
 
 
+def runner_of(world):
+    """What a runner that holds the image's inspection puts in a job's environment beside the rest."""
+    (world / "execution.json").write_text("{}")
+    return {"AKLR_EXECUTION_FILE": str(world / "execution.json")}
+
+
 def on_the_machine(world, job, **more):
     """(exit code, what it printed, OUT)."""
     programs, hub = stand_ins(world)
     env = {name: value for name, value in os.environ.items() if not machine.shut.CREDENTIAL.search(name)}
     env |= {"HF_HUB_CACHE": str(hub), "PYTHONPATH": os.pathsep.join([str(world / "image"), str(REPO)])}
-    env |= git_of("safe.directory", "*") | more
+    env |= git_of("safe.directory", "*") | runner_of(world) | more
     out = world / "out"
     words = command_of(world, job, out, programs)
     done = subprocess.run(words, capture_output=True, text=True, timeout=900, env=env)
@@ -1109,7 +1115,7 @@ def machine_of(world, job, programs, hub):
     """(exit code, what it printed, OUT)."""
     env = {name: value for name, value in os.environ.items() if not machine.shut.CREDENTIAL.search(name)}
     env |= {"HF_HUB_CACHE": str(hub), "PYTHONPATH": os.pathsep.join([str(world / "image"), str(REPO)])}
-    env |= git_of("safe.directory", "*")
+    env |= git_of("safe.directory", "*") | runner_of(world)
     words = command_of(world, job, world / "out", programs)
     done = subprocess.run(words, capture_output=True, text=True, timeout=900, env=env)
     return done.returncode, done.stdout + done.stderr, world / "out"
@@ -1141,6 +1147,31 @@ def test_where_no_file_is_accepted_no_server_is_started(world):
     assert record["server_stopped"] is True and "hit" not in record
     assert not (out / "compare").exists() and not (out / "measured/c1/accepted").exists()
     assert not list((out / "logs").glob("card-*")) and not list((out / "logs").glob("measure-*"))
+
+
+def test_a_schema_file_with_no_result_or_one_that_says_so_was_not_measured(tmp_path):
+    (tmp_path / "plan.json").write_text(json.dumps({"entries": [{"schema": n} for n in "abc"]}))
+    said = [{"schema": "a", "failed": "speed"}, {"schema": "b", "failed": "not_measured"}]
+    assert machine.not_measured(tmp_path, said) == {"entries": 3, "not_measured": 2}
+    assert machine.not_measured(tmp_path, [{"schema": n, "failed": ""} for n in "abc"]) == {}
+
+
+@pytest.mark.parametrize("taken", [True, False], ids=["a file accepted", "none accepted"])
+def test_a_measurement_that_ended_part_way_says_how_much_was_not_measured(real_world, taken):
+    lost = {"suggested": False, "failed": "speed", "why": "1.01x", "accepted": None}
+    job, programs, hub, path, _ = to_be_measured(real_world, None if taken else lost)
+    plan = job.parent / "inputs/c1/measure_plan"
+    said = json.loads((plan / "plan.json").read_text())
+    # a second schema file of the plan that the measurement never came to
+    later = f"{path.removesuffix('.json')}_later.json"
+    cards.write(plan, {f"schemas/{later}": (plan / "schemas" / path).read_text()})
+    said["entries"].append(said["entries"][0] | {"schema": later})
+    (plan / "plan.json").write_text(json.dumps(said))
+    code, printed, out = machine_of(real_world, job, programs, hub)
+    assert code == 0 and (out / "card/c1.json").is_file(), printed
+    record = json.loads((out / "card/c1.json").read_text())
+    assert record["measure"]["entries"] == 2 and record["measure"]["not_measured"] == 1, record
+    assert ("schemas" in record) is taken and ("why" in record["measure"]) is not taken, record
 
 
 @pytest.mark.parametrize(

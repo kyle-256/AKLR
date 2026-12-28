@@ -1118,8 +1118,12 @@ class Machine:
             sealed = self.trusted / f"measure-plan-{item}"
             shutil.copytree(self.path(files["measure_plan"]), sealed, symlinks=True)
             schemas, results = self.measure_entries(item, sealed)
+            # a run that ended part way says nothing of what it had not come to: the record says how much that is
+            unsaid = not_measured(sealed, results)
+            if unsaid:
+                record["measure"] = unsaid
             if not schemas:
-                record["measure"] = why_not_accepted(results)
+                record["measure"] = why_not_accepted(results) | unsaid
                 record["server_stopped"] = True  # no server was started
                 write(self.out / f"card/{item}.json", record)
                 return None
@@ -1294,6 +1298,14 @@ def why_not_accepted(results):
     first = next((name for name in ("did_not_run", "error", "speed", "baseline") if name in failed), None)
     why = "; ".join(f"{one.get('schema')}: {one.get('why')}" for one in results)
     return {"suggested": False, "failed": first, "why": why[:2000]}
+
+
+def not_measured(sealed, results):
+    """{"entries", "not_measured"} where a schema file of the sealed plan has no result, or one that says it was not
+    measured; else {}. What the stage counts (flow/stages/card.py)."""
+    entries = {one["schema"] for one in json.loads((sealed / "plan.json").read_bytes())["entries"]}
+    left = entries - {one["schema"] for one in results if one.get("failed") != "not_measured"}
+    return {"entries": len(entries), "not_measured": len(left)} if left else {}
 
 
 def served_calls(verdict):

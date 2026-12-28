@@ -1173,6 +1173,29 @@ def test_a_server_is_held_to_what_the_sample_was_launched_with(tmp_path, monkeyp
     assert serve.unlike_sample(plan | {"sampled_env": None}, group, "P", {}) == []
 
 
+def test_what_only_this_run_put_in_its_environment_is_not_the_servers(tmp_path, monkeypatch):
+    serve = card_serve()
+    plan, group = {"server": {}, "sampled_env": {"HF_HUB_OFFLINE": "1"}}, {"contracts": []}
+    scripts = str(CARD.parents[1])
+    monkeypatch.setenv("AKLR_EXECUTION_FILE", "/job/execution.json")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([scripts, "/image"]))
+    env = serve.server_env(tmp_path, plan)
+    got = (env.get("AKLR_EXECUTION_FILE"), env.get("PYTHONPATH"))  # only these show where it fails
+    assert got == (None, "/image")
+    assert serve.unlike_sample(plan, group, "P", env) == []
+    monkeypatch.setenv("PYTHONPATH", scripts)
+    left = serve.server_env(tmp_path, plan).get("PYTHONPATH")
+    assert left is None
+    # where the sample's server had it, a server gets the sample's
+    had = plan | {"sampled_env": {"AKLR_EXECUTION_FILE": "/sampled"}}
+    theirs = serve.server_env(tmp_path, had).get("AKLR_EXECUTION_FILE")
+    assert theirs == "/sampled"
+    # any other switch the sample's server did not have still stops the server
+    monkeypatch.setenv("AKLR_ANOTHER", "1")
+    differs = serve.unlike_sample(plan, group, "P", serve.server_env(tmp_path, plan))
+    assert differs == ["AKLR_ANOTHER"]
+
+
 def test_the_network_the_ranks_meet_on_is_the_machines_and_not_the_samples(tmp_path, monkeypatch):
     serve = card_serve()
     plan = {"server": {}, "sampled_env": {"GLOO_SOCKET_IFNAME": "eth0"}}
