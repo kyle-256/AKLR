@@ -323,6 +323,27 @@ def open_pack(parser, directory, tree, stack_aiter=None):
     return pack
 
 
+# how the profiler names a sampled Python call: the file, the function's first line and its name
+PYTHON_CALL = re.compile(r"^(?P<file>.*)\((?P<line>\d+)\): (?P<name>\S+)$")
+
+
+def held_ns(event):
+    """(start, end) of an event in whole nanoseconds, in which nesting is exact."""
+    start = round(event["ts"] * 1000)
+    return start, start + round(event.get("dur", 0) * 1000)
+
+
+def tensors_of(event):
+    """[(place, (shape, dtype), stride)] of the tensors among an event's inputs."""
+    args = event["args"]
+    strides = args.get("Input Strides") or []
+    return [
+        (n, (tuple(dims), dtype_of(dtype)), strides[n] if n < len(strides) else None)
+        for n, (dims, dtype) in enumerate(zip(args["Input Dims"], args.get("Input type", [])))
+        if isinstance(dims, list) and dims and all(type(d) is int for d in dims)
+    ]
+
+
 class Pack:
     """The evidence pack, the sources it points at and the AKLR tree the runner names."""
 
@@ -351,6 +372,7 @@ class Pack:
             {},
             {},
         )  # a sample's launches by thread in time order; answers' events read off it
+        self.calls = {}  # a sample's Python calls by function name, where it was sampled with stacks
         said = self.directory / "route_attributes.json"
         self.recorded = json.loads(said.read_text()) if said.is_file() else {}
         self.frame_tiers, self.usable = {}, {}
@@ -479,6 +501,7 @@ class Pack:
             with opened(path, "rt") as handle:
                 events = json.load(handle)["traceEvents"]
             shaped, launches, kernels, ops = [], {}, {}, {}
+            calls = self.calls[path] = {}
             for e in events:
                 cat, args = e.get("cat"), e.get("args") or {}
                 if cat == "cpu_op":
@@ -489,6 +512,11 @@ class Pack:
                     launches[args["correlation"]] = e
                 elif cat == "kernel":
                     kernels[args.get("correlation")] = e.get("name", "")
+                elif cat == "python_function" and (said := PYTHON_CALL.match(str(e.get("name")))):
+                    thread = (e.get("pid"), e.get("tid"))
+                    calls.setdefault(said["name"], []).append(
+                        (thread, held_ns(e), said["file"], int(said["line"]))
+                    )
             for correlation, launch in launches.items():
                 if correlation not in kernels and launch["args"].get("kernel"):
                     kernels[correlation] = launch["args"]["kernel"]
@@ -503,28 +531,50 @@ class Pack:
                 held.sort()
         return self.parsed[path]
 
+    def calls_of(self, path, site):
+        """{thread: [(start, end)]} of the sampled calls of the function that holds the cited line."""
+        found, span = {}, None
+        if (
+            isinstance(site, dict)
+            and site.get("file")
+            and type(site.get("line")) is int
+            and site.get("function")
+        ):
+            try:
+                span = self.holder(site)
+            except (Unverified, SyntaxError):
+                pass
+        for thread, held, file, line in self.calls[path].get(last(site["function"]), []) if span else []:
+            if line == span[0] and self.same_file(site["file"], {"file": file}):
+                found.setdefault(thread, []).append(held)
+        return found
+
     def traced_args(self, answer):
-        key = json.dumps([answer["covers"], answer.get("evidence")], sort_keys=True, default=str)
+        said = [answer["covers"], answer.get("evidence"), answer.get("call_site")]
+        key = json.dumps(said, sort_keys=True, default=str)
         if key not in self.traced:
             self.traced[key] = self.read_traced_args(answer)
         return self.traced[key]
 
     def read_traced_args(self, answer):
-        """({(shape, dtype): stride} read off the sampled events the answer's evidence names, the events set aside).
-        An event counts only as part of a launch of a covered item's kernel: every launch inside it is one; or it
-        directly holds one and each other kernel's launch inside it sits in a nested op; or it is the kernel_shapes
-        mark written just before one."""
+        """({(shape, dtype): stride} read off the sampled events the answer's evidence names, the events set aside,
+        notes on what was read by the call, notes on what was left because its launches disagree). An event counts as
+        part of a launch of a covered item's kernel: every launch inside it is one; or it directly holds one and each
+        other kernel's launch inside it sits in a nested op; or it is the kernel_shapes mark written just before one.
+        An event that launches another kernel counts too where one call of the call site's function holds both it and
+        a covered item's launch, at the inputs on which every launch of the event's name in that call agrees."""
         own = {
             k["name"].removesuffix(".kd") for i in answer["covers"] for k in self.items[i].get("kernels", [])
         }
         listed = {Path(t["path"]).name: Path(t["path"]) for t in self.index["inputs"].get("traces", [])}
-        out, set_aside = {}, []
+        out, set_aside, notes, conflicts = {}, [], [], []
         for entry in answer["evidence"] if isinstance(answer.get("evidence"), list) else []:
             path = listed.get(Path(str(entry.get("file", ""))).name)
             named = event_numbers(entry.get("at"))
             if path is None or not path.is_file() or not any(named.values()):
                 continue
             shaped, launches, kernels, ops = self.trace(path)
+            calls = self.calls_of(path, answer.get("call_site"))
 
             def lane(event):
                 return (event.get("pid"), event.get("tid"))
@@ -559,6 +609,21 @@ class Pack:
                 first = held[at][1] if at < len(held) else None
                 return first if first is not None and kernels[first].removesuffix(".kd") == name else None
 
+            def same_call(event, calls=calls, lanes=lanes):
+                """(start, end) of the innermost call of the call site's function that holds the event, if a covered
+                item's kernel is launched in that call; else None."""
+                start, end = held_ns(event)
+                around = [c for c in calls.get(lane(event), []) if c[0] <= start and end <= c[1]]
+                if not around:
+                    return None
+                first, last_ = max(around)
+                launched = lanes.get(lane(event), [])
+                return (
+                    (first, last_)
+                    if any(first <= round(t * 1000) <= last_ and mine(c) for t, c in launched)
+                    else None
+                )
+
             chosen = [e for e in shaped if e["args"].get("External id") is not None]
             chosen = [e for e in chosen if int(e["args"]["External id"]) in named["external"]]
             for correlation in named["correlation"] & set(launches):
@@ -569,19 +634,42 @@ class Pack:
                 called = inside(event)
                 mark = None if called else marked(event)
                 direct = [c for c in called if innermost(event, c)]
-                if not (
+                if (
                     (called and all(mine(c) for c in called))
                     or (direct and all(mine(c) for c in direct))
                     or (mark is not None and mine(mark))
                 ):
+                    out |= {key: stride for _, key, stride in tensors_of(event)}
+                    continue
+                call = same_call(event) if called or mark is not None else None
+                if call is None:
                     set_aside.append(event.get("name"))
                     continue
-                args = event["args"]
-                strides = args.get("Input Strides") or []
-                for n, (dims, dtype) in enumerate(zip(args["Input Dims"], args.get("Input type", []))):
-                    if isinstance(dims, list) and dims and all(type(d) is int for d in dims):
-                        out[tuple(dims), dtype_of(dtype)] = strides[n] if n < len(strides) else None
-        return out, set_aside
+                twins = [
+                    tensors_of(e)
+                    for e in shaped
+                    if e.get("name") == event.get("name")
+                    and lane(e) == lane(event)
+                    and call[0] <= held_ns(e)[0]
+                    and held_ns(e)[1] <= call[1]
+                    and (inside(e) or marked(e) is not None)
+                ]
+                where = f"one call of {answer['call_site']['function']}"
+                for place, key, stride in tensors_of(event):
+                    seen = sorted({k for one in twins for n, k, _ in one if n == place})
+                    if len(seen) > 1:
+                        sides = " and ".join(f"{list(shape)} {dtype}" for shape, dtype in seen)
+                        told = conflicts
+                        note = f"input {place} of {event.get('name')} is {sides} in {where}: not taken"
+                    else:
+                        out[key] = stride
+                        told = notes
+                        note = (
+                            f"{event.get('name')} is read as launched in {where} with a covered item's kernel"
+                        )
+                    if note not in told:
+                        told.append(note)
+        return out, set_aside, notes, conflicts
 
     def native_args(self, covers):
         out = []
@@ -673,7 +761,7 @@ def args_as_sampled(pack, answer):
         note = f"{odd} of the sampled arguments hold lists with members whose shape cannot be read; those members were skipped"
         if note not in answer.get("view_notes", []):
             answer["view_notes"] = [*answer.get("view_notes", []), note]
-    traced, set_aside = None, []
+    traced, set_aside, conflicts = None, [], []
     for arg in args:
         need(arg.get("name") and flat(arg.get("shape")), "an entry of args has no name or no shape")
         key = (tuple(arg["shape"]), dtype_of(arg.get("dtype")))
@@ -690,12 +778,15 @@ def args_as_sampled(pack, answer):
             beside(pack, answer, arg, key)
             continue
         if traced is None:
-            traced, set_aside = pack.traced_args(answer)
+            traced, set_aside, notes, conflicts = pack.traced_args(answer)
+            new = [note for note in [*notes, *conflicts] if note not in answer.get("view_notes", [])]
+            if new:
+                answer["view_notes"] = [*answer.get("view_notes", []), *new]
         why = (
             f" ({len(set_aside)} of the events named in evidence are not launches of the covered items)"
             if set_aside
             else ""
-        )
+        ) + "".join(f" ({note})" for note in conflicts)
         need(
             key in traced or key in behind_views(traced.items()),
             f"no sampled argument is a tensor of shape {arg['shape']} and dtype {arg.get('dtype')} ({arg['name']}){why}",

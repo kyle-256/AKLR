@@ -1062,6 +1062,83 @@ def test_the_same_shape_elsewhere_does_not_stand_in(tmp_path, at):
     refused(nested(tmp_path, at), "no sampled argument is a tensor")
 
 
+def one_call(
+    tmp_path, calls=(("sgl/model.py", 2, "forward", 0, 100),), launched=10, router=None, evidence="7"
+):
+    """A launch of the item's kernel at ``launched``, and a router's op with its own launch of another kernel, under the
+    sampled Python calls ``calls``. ``router``: (dims, whether it launches) of each op of the router's name."""
+    w = World(tmp_path)
+    lane = {"pid": 1, "tid": 1}
+    events = [
+        {"cat": "python_function", "name": f"/srv/{file}({line}): {name}", "ts": ts, "dur": dur}
+        for file, line, name, ts, dur in calls
+    ]
+    events.append({"cat": "cuda_runtime", "ts": launched, "args": {"correlation": 5}})
+    events.append({"cat": "kernel", "name": "native_mm", "args": {"correlation": 5}})
+    for n, (dims, launches) in enumerate(router or [([9, 9], True)]):
+        ts = 20 + 20 * n
+        args = {"External id": str(7 + n), "Input Dims": [dims], "Input type": ["c10::BFloat16"]}
+        events.append({"cat": "cpu_op", "name": "routed::topk", "ts": ts, "dur": 10, "args": args})
+        if launches:
+            events.append({"cat": "cuda_runtime", "ts": ts + 5, "args": {"correlation": 20 + n}})
+            events.append({"cat": "kernel", "name": "topk", "args": {"correlation": 20 + n}})
+    for event in events:
+        event |= lane
+    (w.pack / "t.json").write_text(json.dumps({"traceEvents": events}))
+    index = json.loads((w.pack / "index.json").read_text())
+    index["inputs"]["traces"] = [{"path": str(w.pack / "t.json")}]
+    (w.pack / "index.json").write_text(json.dumps(index))
+    fused = base("new_contract", ["h02"], 0.1, call_site=SITE, missing="searched")
+    args = [{"name": "x", "shape": [9, 9], "dtype": "bfloat16"}]
+    said = [{"file": "t.json", "at": f"External id {evidence}", "says": "the router's op"}]
+    return w.one(fused | {"args": args, "evidence": said})
+
+
+def test_an_op_of_the_same_call_as_a_covered_launch_proves_its_shapes(tmp_path):
+    item = one_call(tmp_path)
+    kept(item, "new_contract")
+    assert any("routed::topk is read as launched in one call of" in note for note in item["view_notes"])
+
+
+def test_launches_of_one_name_that_agree_in_the_call_are_read(tmp_path):
+    kept(one_call(tmp_path, router=[([9, 9], True), ([9, 9], True)]), "new_contract")
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        # another call of the same function: the covered launch is in the first, the op in the second
+        {"calls": (("sgl/model.py", 2, "forward", 0, 15), ("sgl/model.py", 2, "forward", 16, 80))},
+        # the function running around the two is another one
+        {"calls": (("sgl/model.py", 10, "forward", 0, 100),)},
+        {"calls": (("sgl/model.py", 5, "reduce", 0, 100),)},
+        {"calls": (("other/model.py", 2, "forward", 0, 100),)},
+        # the covered launch is outside the call
+        {"calls": (("sgl/model.py", 2, "forward", 15, 80),)},
+        {"calls": ()},
+        # an op that launches nothing is not read so
+        {"router": [([9, 9], False)]},
+    ],
+    ids=[
+        "another call",
+        "another function of the name",
+        "another function",
+        "another file",
+        "no covered launch",
+        "no sampled calls",
+        "no launch",
+    ],
+)
+def test_an_op_outside_the_call_of_a_covered_launch_proves_nothing(tmp_path, made):
+    refused(one_call(tmp_path, **made), "no sampled argument is a tensor")
+
+
+def test_two_launches_of_a_name_that_disagree_in_the_call_prove_nothing(tmp_path):
+    item = one_call(tmp_path, router=[([9, 9], True), ([5, 9], True)])
+    refused(item, "input 0 of routed::topk is [5, 9] bfloat16 and [9, 9] bfloat16 in one call of")
+    assert any(note.endswith("not taken") for note in item["view_notes"])
+
+
 def test_a_trace_the_pack_does_not_list_is_not_read(tmp_path):
     refused(traced(tmp_path, "External id 7", name="index.json"), "no sampled argument is a tensor")
 
