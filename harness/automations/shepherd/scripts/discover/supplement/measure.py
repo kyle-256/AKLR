@@ -49,6 +49,9 @@ LAUNCHES_FILE = Path(launches.__file__)
 # what the Baseline check may say of an entry that is measured
 SAME = ("same", "same_by_kernels")
 SEEDS = [0, 1, 2, 3, 4]
+# why an entry is not suggested: a number above the native kernel's, or not faster by enough, or the Baseline is not what
+# the sample ran, or a step did not give its numbers
+FAILED = ("error", "speed", "baseline", "did_not_run")
 RULES = [
     "an entry is measured only where the Baseline check says same of its contract at every size, without a card and "
     "again on it",
@@ -311,11 +314,12 @@ def described(entry, native):
 
 
 def judge(entry, index, steps, least, native):
-    """One entry's result: what each step said, and why it is not suggested where it is not."""
+    """One entry's result: what each step said, and why it is not suggested where it is not: in words under "why", and
+    as one of FAILED under "failed"."""
     said = described(entry, native)
 
-    def stop(why):
-        return said | {"suggested": False, "why": why}, None
+    def stop(why, failed):
+        return said | {"suggested": False, "failed": failed, "why": why}, None
 
     # every size's errors and then the speed are taken before anything is judged: a refused kernel's numbers are
     # what says how far off it is
@@ -331,9 +335,10 @@ def judge(entry, index, steps, least, native):
                 refused.append(f"nothing shows that the kernel reads the finer dtype of {', '.join(unread)}")
         said["speed"], written = steps.validate(entry, index)
     except Exception as error:  # one entry that cannot run does not take the card's other entries with it
-        return stop("; ".join([*refused, f"{type(error).__name__}: {str(error)[:400]}"]))
+        why = "; ".join([*refused, f"{type(error).__name__}: {str(error)[:400]}"])
+        return stop(why, "error" if refused else "did_not_run")
     if refused:
-        return stop("; ".join(refused))
+        return stop("; ".join(refused), "error")
     measured = said["speed"]["workloads"]
     short = [
         w["axes"]
@@ -342,8 +347,15 @@ def judge(entry, index, steps, least, native):
     ]
     missing = [axes for axes in entry["rows"] if axes not in [w["axes"] for w in measured]]
     if short or missing:
-        return stop(f"not passing or below {least}x at {short + missing}")
-    return said | {"suggested": True, "why": ""}, written
+        rows = [w for w in measured if w["axes"] in entry["rows"]]
+        if any(w.get("accuracy") == "failed" for w in rows):
+            failed = "error"
+        elif missing or any(w.get("accuracy") != "passed" or not w.get("speedup") for w in rows):
+            failed = "did_not_run"
+        else:
+            failed = "speed"
+        return stop(f"not passing or below {least}x at {short + missing}", failed)
+    return said | {"suggested": True, "failed": "", "why": ""}, written
 
 
 def note(results):
@@ -440,7 +452,8 @@ def run(plan_dir, out, steps, least):
         if verdict["measure"]:
             result, written = judge(entry, index, steps, least, said)
         else:
-            result, written = described(entry, said) | {"suggested": False, "why": verdict["why"]}, None
+            not_same = {"suggested": False, "failed": "baseline", "why": verdict["why"]}
+            result, written = described(entry, said) | not_same, None
         results.append(result)
         if written is not None:
             accepted = out / "accepted" / entry["schema"]

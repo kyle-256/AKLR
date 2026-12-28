@@ -276,6 +276,51 @@ def test_why_an_entry_is_refused_stays_when_its_speed_cannot_be_taken(tmp_path):
     assert "less exact than native" in result["why"] and "the validation died" in result["why"]
 
 
+class Timed(Steps):
+    """Validation that gives the workloads it is told to."""
+
+    def __init__(self, tmp_path, told, **said):
+        super().__init__(tmp_path, **said)
+        self.told = told
+
+    def validate(self, entry, index):
+        steps, written = super().validate(entry, index)
+        workloads = [one | self.told for one in steps["workloads"]]
+        return steps | {"workloads": [w for w in workloads if not w.get("absent")]}, written
+
+
+@pytest.mark.parametrize(
+    ("steps", "failed"),
+    [
+        ({}, ""),
+        ({"worse": ["max_abs of out: 3 over 2"]}, "error"),
+        ({"proved": False}, "error"),
+        ({"speedup": 0.9}, "speed"),
+        ({"worse": ["max_abs of out: 3 over 2"], "speedup": 0.9}, "error"),
+        ({"told": {"accuracy": "failed"}}, "error"),
+        ({"told": {"accuracy": None}}, "did_not_run"),
+        ({"told": {"speedup": None}}, "did_not_run"),
+        ({"told": {"absent": True}}, "did_not_run"),
+    ],
+)
+def test_an_entry_says_which_way_it_did_not_pass(tmp_path, steps, failed):
+    schema = sealed(tmp_path)
+    told = steps.get("told")
+    said = {k: v for k, v in steps.items() if k != "told"}
+    out = tmp_path / "out"
+    out.mkdir()
+    card = Timed(tmp_path, told, **said) if told else Steps(tmp_path, **said)
+    [result] = measure.run(tmp_path / "plan", out, card, 1.0)
+    assert (result["failed"], result["suggested"]) == (failed, not failed)
+    assert (out / "accepted" / schema).exists() is (not failed)
+
+
+def test_an_entry_that_is_not_the_same_on_the_card_says_so_as_its_way(tmp_path):
+    sealed(tmp_path)
+    results = none_measured(tmp_path, Steps(tmp_path, status="differs"), "nothing is measured")
+    assert [one["failed"] for one in results] == ["baseline"]
+
+
 def refused(tmp_path, steps, message):
     """``run`` stops before anything is measured."""
     out = tmp_path / "out"
