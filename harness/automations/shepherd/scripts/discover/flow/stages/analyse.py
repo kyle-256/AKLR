@@ -8,8 +8,9 @@ from discover import job
 from discover.flow import rehearse, state
 from discover.flow.interface import Done, Stage, Stop
 
-# the lists of ranked.json, in the order candidates are taken up; "said": concluded by the diagnosis and in none of them
+# the lists of ranked.json; "said": concluded by the diagnosis and in none of them
 SECTIONS = ("reuse", "kernel", "check", "hold", "low", "said")
+WORK = SECTIONS[:3]  # the lists that are handed out
 
 
 def candidates_of(run_directory):
@@ -30,11 +31,26 @@ def candidates_of(run_directory):
 
 
 def ranked(context, items):
-    """``items`` in the order the run takes candidates up: by the section of the list they stand in, decode before
-    prefill within one. The limit on candidates takes the first, and the card runs them in this order."""
+    """``items`` in the order the run takes candidates up. The limit on candidates takes the first, and the card runs
+    them in this order. Those of the lists that are handed out come before the others; among either, by the most a
+    candidate could save of a whole request (the ranking's bound), the phases compared with one another, and one whose
+    bound is not known after those with one. Where that does not tell them apart: by list, then as listed."""
     found = state.read_json(context.output("discover", "candidates"))
     order = [item for item in context.record("discover")[0]["candidates"] if item in items]
-    return sorted(order, key=lambda item: SECTIONS.index(found[item]["section"]))
+
+    def place(item):
+        row = found[item]
+        bound = row.get("gain_bound_of_request")
+        return row["section"] not in WORK, bound is None, -(bound or 0), SECTIONS.index(row["section"])
+
+    return sorted(order, key=place)
+
+
+def unbounded(found):
+    """The candidates of the lists handed out whose bound of what they could save of a request is not known."""
+    return [
+        i for i, row in found.items() if row["section"] in WORK and row.get("gain_bound_of_request") is None
+    ]
 
 
 class Analyse(Stage):
@@ -48,7 +64,7 @@ class Analyse(Stage):
             raise Stop("changed_list", "reading the earlier round's candidates", listed["path"])
         found = json.loads(data)
         state.write_json(out / "candidates.json", found)
-        facts = {"count": len(found), "from_round": context.after["round"] - 1}
+        facts = {"count": len(found), "from_round": context.after["round"] - 1, "unbounded": unbounded(found)}
         return Done({"candidates": "candidates.json"}, facts, items=list(found))
 
     def run(self, context, out):
@@ -74,4 +90,5 @@ class Analyse(Stage):
             raise Stop("analysis_failed", str(said.get("stage")), str(said.get("why"))[-2000:])
         found = candidates_of(out / "job/run")
         state.write_json(out / "candidates.json", found)
-        return Done({"candidates": "candidates.json"}, {"count": len(found)}, items=list(found))
+        facts = {"count": len(found), "unbounded": unbounded(found)}
+        return Done({"candidates": "candidates.json"}, facts, items=list(found))

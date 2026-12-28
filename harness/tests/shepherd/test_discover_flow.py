@@ -759,6 +759,40 @@ def test_the_card_takes_candidates_as_they_are_ranked_and_one_it_did_not_start_i
     assert (outcome.status, outcome.reason, outcome.error) == ("failed", "no_time", record["not_run"])
 
 
+def test_candidates_of_both_phases_are_ranked_by_what_they_could_save_of_a_request(tmp_path):
+    from discover.flow import report
+    from discover.flow.stages.analyse import ranked, unbounded
+
+    listed_as = (  # as the listing has them: decode first
+        ("decode-Q2", "kernel", 0.4),
+        ("decode-Q1", "kernel", 0.012),
+        ("decode-Q6", "kernel", 0.0008),
+        ("decode-Q5", "low", 0.0006),
+        ("prefill-Q1", "kernel", 0.22),
+        ("prefill-Q4", "kernel", 0.004),
+        ("prefill-Q7", "reuse", None),
+        ("prefill-Q9", "hold", 0.5),
+    )
+    found = {item: {"section": s, "gain_bound_of_request": bound} for item, s, bound in listed_as}
+    listed = tmp_path / "candidates.json"
+    listed.write_text(json.dumps(found))
+    context = SimpleNamespace(output=lambda *_: listed, record=lambda _: ({"candidates": list(found)}, None))
+    assert ranked(context, found) == [
+        "decode-Q2",
+        "prefill-Q1",
+        "decode-Q1",
+        "prefill-Q4",
+        "decode-Q6",
+        "prefill-Q7",  # handed out, but how much it could save is not known
+        "prefill-Q9",  # not handed out, however much it could save
+        "decode-Q5",
+    ]
+    assert unbounded(found) == ["prefill-Q7"]
+    said = {"ended": "complete", "used": {"machine_starts": 0, "card_hours": 0}, "stages": []}
+    said |= {"earlier_programs": [], "candidates": {}, "interventions": [], "unbounded": unbounded(found)}
+    assert "is not known of prefill-Q7" in report.markdown(said)
+
+
 def test_what_a_measurement_accepted_is_in_the_commit_of_what_was_kept(tmp_path):
     from discover.flow import rounds, state
 

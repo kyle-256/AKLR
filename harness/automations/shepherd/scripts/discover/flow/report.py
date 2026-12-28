@@ -32,6 +32,8 @@ def collect(records, stages, ended, reached):
         said["stages"].append(row)
         if record["programs"] != programs:
             said["earlier_programs"].append(stage.name)
+        if stage.name == "discover":
+            said["unbounded"] = record.get("facts", {}).get("unbounded", [])
         if "table" not in record:
             continue
         for item, entry in record["items"].items():
@@ -109,6 +111,12 @@ def markdown(said):
             "Ran with earlier programs than this report: " + ", ".join(said["earlier_programs"]) + ".",
         ]
     lines += ["", "## Candidates", ""]
+    if unbounded := said.get("unbounded"):
+        lines += [
+            "What it could save of a whole request is not known of "
+            f"{', '.join(unbounded)}: each is taken up after those of which it is.",
+            "",
+        ]
     if not said["candidates"]:
         lines.append("No candidate came as far as being judged.")
     else:

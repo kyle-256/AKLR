@@ -292,8 +292,8 @@ class Patch(ItemStage):
     name, label, needs = "patch", "⑥", ("sample", "discover")
 
     def hold(self, context, items):
-        """No more than limits.candidates get a change written and go on to a card: the first of the ranked list, by
-        its sections and decode before prefill within one."""
+        """No more than limits.candidates get a change written and go on to a card: the first as analyse.ranked
+        orders them."""
         order = ranked(context, items)
         limit = context.config["limits"]["candidates"]
         said = f"{limit} candidates a run, and it is not among the first of them"
