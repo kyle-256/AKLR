@@ -325,6 +325,8 @@ class Sampling:
             "measure": {},
         }  # what a server says of its arguments beside the common ones
         self.ran = []
+        self.fetched = []  # what the load client was fetched with: (repo, sha, into)
+        self.caches = []  # what each command found left in the load client's checkout
         self.asked = []  # what the sampling is asked for beside its files
         self.fail = None
         # what the server of a failing command leaves in its log
@@ -385,9 +387,16 @@ class Sampling:
         self.checked("stack", STACK_COMMIT)
 
     def _call(self, real, argv, log, env, cwd, seconds):
-        """The workload commands run here, against the stand-ins; everything else runs as it is."""
+        """The workload commands run here, against the stand-ins, and the load client is not fetched; everything else
+        runs as it is."""
+        if argv[1:3] == ["-B", "-c"] and argv[3] == capture.FETCH:
+            self.fetched.append((argv[4], argv[5], Path(argv[6]), [name for name, *_ in self.ran]))
+            return 0
         if argv[1:4] != ["-B", "-m", "workload"]:
             return real(argv, log, env, cwd, seconds)
+        client_dir = Path(argv[argv.index("--work") + 1]) / "inferencex"
+        self.caches.append(list(client_dir.rglob("__pycache__")))
+        (client_dir / "inferencex-e2e/__pycache__").mkdir(parents=True, exist_ok=True)
         from workload import __main__ as cli
 
         command = argv[4]
@@ -530,6 +539,16 @@ class Sampling:
 @pytest.fixture
 def sampling(tmp_path, monkeypatch):
     return Sampling(tmp_path, monkeypatch)
+
+
+@needs_187
+def test_the_load_client_is_fetched_at_the_install_and_stays_as_fetched(sampling):
+    assert sampling.run() == 0
+    [(repo, sha, into, before)] = sampling.fetched
+    pin = (REPOSITORY / "benchmarks/inferencex.yaml").read_text()
+    assert repo in pin and sha in pin and into.name == "version" and before == [], sampling.fetched
+    # each command ran the client, which left its caches; none of them found any
+    assert len(sampling.caches) == 2 and sampling.caches == [[], []], sampling.caches
 
 
 @needs_187
@@ -889,7 +908,7 @@ def test_the_installs_log_and_parts_carry_their_times(sampling, monkeypatch):
     assert [line.split(" ", 1)[1] for line in lines] == ["fetched", "built", "unbuffered=1"]
     assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\dZ", line.split(" ")[0]) for line in lines)
     install = next(step for step in sampling.said()["steps"] if step["step"] == "install")
-    assert list(install["parts_s"]) == ["read_before", "script", "read_after"]
+    assert list(install["parts_s"]) == ["read_before", "script", "read_after", "client"]
     assert not list((sampling.out / "logs").glob(".*"))
 
 

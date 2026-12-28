@@ -50,7 +50,7 @@ from collections import Counter
 from pathlib import Path
 
 from discover import dispatch_records, warm_cache
-from discover.new_sample import RESOLVE
+from discover.new_sample import FETCH, RESOLVE
 
 PLAN_SCHEMA = "discover-new-sample-plan/1"
 SCHEMA = "discover-capture-run/1"
@@ -1629,6 +1629,13 @@ def sample(run, plan, args, work):
     run.said["installed"], run.said["aiter"] = installed, aiter
     if wrong:
         raise Stopped("install", "; ".join(wrong))
+    # one work directory for both commands: their servers then start with the same environment
+    shared, client = work / "version", said["client"]
+    with run.part(
+        "client"
+    ):  # while the machine still downloads: no command fetches the load client after this
+        fetching = [sys.executable, "-B", "-c", FETCH, client["repo"], client["sha"], shared]
+        run.call(fetching, with_path(env, tree / "benchmarks"), tree / "benchmarks")
     if (
         args.warm_cache
     ):  # before anything serves, so that the profiled server and the measured ones find the same
@@ -1642,9 +1649,6 @@ def sample(run, plan, args, work):
 
     version = work / "version.json"
     write_json(version, {"checkout": str(tree), "new_kernels": [], "overrides": overrides})
-    shared = (
-        work / "version"
-    )  # one work directory for both: their servers then start with the same environment
 
     def workload(command, out, *more):
         argv = [sys.executable, "-B", "-m", "workload", command, "--workload", plan["workload"]]
@@ -1661,6 +1665,10 @@ def sample(run, plan, args, work):
                 if words := "; ".join(filter(None, said_of)):
                     stopped.why += f"; {server['log']} says: {words}"
             raise
+        finally:
+            # the client writes its caches into its checkout, and one with anything in it is fetched again
+            for made in list((shared / "inferencex").rglob("__pycache__")):
+                shutil.rmtree(made)
         return json.loads((out / "results.json").read_text())
 
     run.step("profile")
