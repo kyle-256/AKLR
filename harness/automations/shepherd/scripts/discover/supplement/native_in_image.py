@@ -6,7 +6,9 @@ and of a kernel taken from another point whether its own code refuses a call of 
     native_in_image.py plan.json TREE      (native_check.py runs it; the patch check's files are copied beside it)
 
 Tensors are fake cuda tensors, kernels run nothing, and the card is stood in for as the patch check does it. It says
-nothing where the image's AITER is not the one the plan names: the Baseline of another one is not the card's.
+nothing where the image's AITER is not the one the plan names: the Baseline of another one is not the card's. It runs
+the Python of the tree's kernels, which may be a model's work, so it runs only where native_check.py shuts it in
+(verify.confined, which mounts no /proc).
 """
 
 import contextlib
@@ -153,6 +155,8 @@ def main(plan_path, tree):
         raise SystemExit(
             f"the image's AITER is {here}, the tree's stack.json names {plan['aiter']}: install that one into the image"
         )
+    if os.path.exists("/proc/self"):
+        raise SystemExit("the tree's kernels are run only inside native_check.py's sandbox: this is not it")
     with open(os.path.join(tree, entries[0]["schema"])) as handle:
         target = json.load(handle)["kernel"]["targets"][0]
     stand_in(target, int(os.environ["CU_NUM"]), plan.get("imports") or [])

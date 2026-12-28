@@ -56,6 +56,18 @@ def test_another_aiter_than_the_trees_says_nothing_of_any_entry(monkeypatch, tmp
     assert "FACTS" not in capsys.readouterr().out
 
 
+@pytest.mark.skipif(not os.path.exists("/proc/self"), reason="told apart by the /proc a machine has")
+def test_the_tree_s_kernels_are_not_run_outside_the_sandbox(monkeypatch, tmp_path, capsys):
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"aiter": COMMIT, "entries": [{"schema": "s.json", "rows": [{}]}]}))
+    installed(monkeypatch, {"vcs_info": {"commit_id": COMMIT}})
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(native_in_image, "stand_in", lambda *a: pytest.fail("nothing is stood in for"))
+    with pytest.raises(SystemExit, match="only inside native_check.py's sandbox"):
+        native_in_image.main(str(plan), str(tmp_path))
+    assert "FACTS" not in capsys.readouterr().out
+
+
 def ran(code=0, out="", err=""):
     return SimpleNamespace(returncode=code, stdout=out, stderr=err)
 
