@@ -3,14 +3,18 @@
     python3 -I plan.py --tree AKLR --reviewed FILE --out NEW_DIR [--chain OUT]
         [--schemas DIR --site CONTRACT=module.Class.method ...] [--server case.json] [--tokens N,N]
         [--measured DIR] [--concurrency N] [--settle SECONDS] [--glue FAR] [--every N] [--compared N] [--image-env config.json]
-        [--review-record FILE ...]
+        [--review-record FILE ...] [--compare FILE ...]
+        [--constants-record FILE ... --constants-review FILE ... --source PACKAGE=DIR ...]
+        [--first-seconds SECONDS] [--collective module.Class.method ...]
 
 Two kinds of change go on a card, in one plan or each in its own:
 
 - a patch of the plugins, from ``OUT``, what patch/chain.py wrote. It has to apply, change the plugins and their tests
-  alone, have passed its tests with no unheld double, have been found "taken" without a card with its numbers matching,
-  and hold no number that the question and the engine disagree on. Where the check without a card decided nothing
-  ("undecided") a review record of the patch, ``--review-record``, may stand for it (README.md).
+  alone, have passed its tests with no unheld double and have been found "taken" without a card, on the sample's AITER,
+  with its numbers matching. Where the check without a card decided nothing ("undecided", or on another AITER) a review
+  record of the patch, ``--review-record``, may stand for it. A question held on a small constant gets a card only when
+  that hold is released by what was measured on one card, ``--compare``, and where the two sides were read to differ, by
+  a person's reading of both sources that a second person confirmed (README.md).
 - schema files with their measurements and no change of code, from ``DIR``, what supplement/measure.py wrote: the files
   it suggests, under accepted/. ``--site`` names the function whose route asks each contract. A file that the tree
   already has may differ from it in its measurements alone.
@@ -27,6 +31,9 @@ serving image, whose environment a server is given. ``--glue`` is how far what a
 serving may be from what it returns without AKLR: the relative L2 of a floating tensor, the share of differing elements
 of any other. It is there to catch a route that does other than the engine around the op; implementations that differ by
 more on their own, as 4-bit activations do, need it raised.
+
+``--first-seconds`` is how long each of a server's first two requests has to return in, and ``--collective`` what is
+counted as each rank's collectives (by default the engine's all-gather).
 """
 
 import argparse
@@ -40,11 +47,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release  # noqa: E402
+
 ALLOWED = ("aklr/plugins/", "tests/")
 SEED = 20261228
 WORDS = "model kernel batch token layer weight cache stream shard node graph tensor vector matrix logit head".split()
 # prompts of set token counts: ids any tokenizer of a large model knows
 IDS = range(100, 30000)
+COLLECTIVES = ("sglang.srt.distributed.parallel_state.GroupCoordinator.all_gather",)
 MOST_SIZES, LARGEST = 8, 65536
 # what a review record says, and what it has to say for a patch the check decided nothing about to get a card
 RECORD = ("patch_sha256", "reviewer", "conclusion", "cause", "why")
@@ -105,17 +116,23 @@ def review_records(paths):
     return records
 
 
-def verdict_faults(verdict, records):
-    """(what the check without a card leaves against a patch, the review record that stood for the check). A record
-    stands for a check that decided nothing, and for no other."""
+def verdict_faults(verdict, records, sample):
+    """(what the check without a card leaves against a patch, the review record that stood for the check). ``sample`` is
+    the commit of the AITER the sample ran: a check on another one, or on one it does not name, decided nothing. A
+    record stands for a check that decided nothing, and for no other."""
     found, status = verdict.get("verdict"), (verdict.get("numbers") or {}).get("status")
-    if found == "taken" and status == "match":
+    ran = release.commit_of(verdict)
+    other = None
+    if not release.same_commit(ran, sample):
+        other = f"the check without a card ran AITER {ran or 'it does not name'}, the sample {sample or 'names none'}"
+    if found == "taken" and status == "match" and not other:
         return [], None
-    if found == "taken":
+    if found == "taken" and status != "match" and not other:
         return [f"without a card its numbers were not found to match: {status or 'not compared'}"], None
-    if found != "undecided" or status == "differ":
+    if status == "differ" or (found != "undecided" and not other):
         return [f"without a card its call was not found taken: {found or 'not checked'}"], None
-    why = verdict.get("why") or "no reason given"
+    said = verdict.get("why") if found == "undecided" else None
+    why = "; ".join(w for w in (said, other) if w) or "no reason given"
     if not records:
         return [f"nothing was decided without a card ({why}) and no review record is of this patch"], None
     for record in records:
@@ -137,8 +154,6 @@ def question_faults(row, handed, verdict):
         faults.append("its tests did not pass")
     if tests.get("doubles_unheld"):
         faults.append("its tests stand in for AKLR in a way nothing held to the op's contract")
-    if "constants" in (handed.get("holds") or []):
-        faults.append("the question holds a number that was not read or does not agree")
     if fixed := (verdict.get("values") or {}).get("fixed_constants"):
         faults.append(f"the patch keeps {fixed[0]} where the engine's own follows what the call holds")
     return faults
@@ -148,9 +163,10 @@ def target_of(site):
     return f"{site['file'].removesuffix('.py').replace('/', '.')}.{site['function']}"
 
 
-def patch_questions(chain, tree, reviewed, records):
-    """{id: what the plan says of the question}, {sha256: patch file}, the servers the sample ran."""
-    questions, patches, servers = {}, {}, []
+def patch_questions(chain, tree, reviewed, records, readings, compared, files, base):
+    """{id: what the plan says of the question}, {sha256: patch file}, the servers the sample ran and the commits of
+    their AITER. ``compared`` is {contract: comparisons on one card}, ``files`` the schema files of the plan."""
+    questions, patches, servers, samples = {}, {}, [], []
     for row in read(chain / "summary.json")["rows"]:
         name = row["id"]
         side = name.split("-")[0]
@@ -174,15 +190,40 @@ def patch_questions(chain, tree, reviewed, records):
             said["refused"] = ["no patch was written"]
             continue
         said["patch"] = sha256(patch.read_bytes())
-        undecided, review = verdict_faults(verdict, records.get(said["patch"], []))
+        sample = release.commit_of(case)
+        undecided, review = verdict_faults(verdict, records.get(said["patch"], []), sample)
         said["refused"] = patch_faults(tree, patch) + undecided + question_faults(row, handed, verdict)
+        if not sample:
+            said["refused"].append(
+                "the handover does not say which AITER the sample ran, so a card cannot be held to it"
+            )
+        ours, released = compared.get(said["contract"], []), []
+        if "constants" in (handed.get("holds") or []):
+            held, released = release.constants_hold(case, readings, ours, sample, files, tree, base)
+        else:  # a comparison that was given has to hold, hold or no hold
+            held = [
+                f"{path.name}: {why}"
+                for path, what in ours
+                for why in release.measured_faults(what, case, sample, files, tree, base, floor_rows=False)
+            ]
+        said["refused"] += held
         if said["patch"] not in reviewed:
             said["refused"].append("no reviewer passed this patch")
         if not said["refused"]:
             said |= {"review": review} if review else {}
+            said |= {"released": released} if released else {}
             patches[said["patch"]] = patch
             servers.append(case["server"])
-    return questions, patches, servers
+            samples.append(sample)
+    return questions, patches, servers, samples
+
+
+def one_aiter(samples):
+    """The commit of the one AITER the plan's samples ran, at its longest."""
+    longest = max(samples, key=len)
+    if any(not release.same_commit(sample, longest) for sample in samples):
+        raise SystemExit(f"the questions ran different AITER: {', '.join(sorted(set(samples)))}")
+    return longest
 
 
 def baseline_shown(result):
@@ -334,13 +375,17 @@ def main(argv=None):
     for name in ("chain", "schemas", "server", "measured", "image-env"):
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--site", action="append", default=[], metavar="CONTRACT=module.Class.method")
-    parser.add_argument("--review-record", action="append", default=[], type=Path, metavar="FILE")
+    for name in ("review-record", "compare", "constants-record", "constants-review"):
+        parser.add_argument(f"--{name}", action="append", default=[], type=Path, metavar="FILE")
+    parser.add_argument("--source", action="append", default=[], metavar="PACKAGE=DIR")
     parser.add_argument("--tokens", default="")
     parser.add_argument("--concurrency", type=int, default=48)
     parser.add_argument("--settle", type=float, default=3.0)
     parser.add_argument("--glue", type=float, default=0.1)
     parser.add_argument("--every", type=int, default=7)
     parser.add_argument("--compared", type=int, default=6)
+    parser.add_argument("--first-seconds", type=float, default=600.0)
+    parser.add_argument("--collective", action="append", default=[], metavar="module.Class.method")
     args = parser.parse_args(argv)
     if args.every < 1 or args.compared < 1:
         parser.error("--every and --compared count calls: 1 or more")
@@ -350,29 +395,41 @@ def main(argv=None):
     reviewed = {line.split()[0] for line in args.reviewed.read_text().splitlines() if line.strip()}
     if args.chain:
         base = read(args.chain / "summary.json")["base"]
-        records = review_records(args.review_record)
-        questions, patches, servers = patch_questions(args.chain.resolve(), tree, reviewed, records)
     else:
         base = git(tree, "rev-parse", "HEAD").stdout.strip()
-        questions, patches, servers = {}, {}, []
-    files = {}
+    found, files = {}, {}
     if args.schemas:
         sites = dict(site.split("=", 1) for site in args.site)
         found, files = schema_questions(args.schemas.resolve(), tree, base, sites, reviewed)
-        questions |= found
-        for name, question in found.items():
-            clash = {p for patch in patches.values() for p in changed(tree, patch) or []} & set(
-                question["schemas"]
-            )
-            if clash:
-                question["refused"].append(f"a patch changes the same file: {sorted(clash)[0]}")
+    compared = release.comparisons(args.compare)
+    questions, patches, servers, samples = {}, {}, [], []
+    if args.chain:
+        records = review_records(args.review_record)
+        readings = release.Readings(args.constants_record, args.constants_review, args.source, tree)
+        questions, patches, servers, samples = patch_questions(
+            args.chain.resolve(), tree, reviewed, records, readings, compared, files, base
+        )
+    if stray := sorted(set(compared) - {q.get("contract") for q in questions.values()}):
+        raise SystemExit(f"--compare names a contract no question takes: {', '.join(stray)}")
+    questions |= found
+    for question in found.values():
+        clash = {p for patch in patches.values() for p in changed(tree, patch) or []} & set(
+            question["schemas"]
+        )
+        if clash:
+            question["refused"].append(f"a patch changes the same file: {sorted(clash)[0]}")
     if args.server:
-        servers.append(read(args.server)["server"])
+        case = read(args.server)
+        servers.append(case["server"])
+        if sample := release.commit_of(case):
+            samples.append(sample)
     if any(server != servers[0] for server in servers):
         raise SystemExit("the questions name different servers: one plan is for one sample")
     groups = groups_of(tree, base, questions, patches)
     if groups and not servers:
         raise SystemExit("no server to run: give --server, a case.json of the sample")
+    if groups and not samples:
+        raise SystemExit("the server's case.json does not say which AITER the sample ran")
     out = args.out.resolve()
     (out / "patches").mkdir(parents=True)
     for name, patch in patches.items():
@@ -392,6 +449,8 @@ def main(argv=None):
         "schema": "discover-card-plan/2",
         "base": base,
         "server": servers[0] if servers else None,
+        # the commit of the AITER the sample ran: the card has to have that one installed (job.py)
+        "aiter": one_aiter(samples) if samples else None,
         "measured": bool(args.measured),
         "questions": questions,
         "groups": groups,
@@ -409,12 +468,15 @@ def main(argv=None):
         # how far what a function returns with AKLR serving may be from what it returns without, at worst
         "glue": args.glue,
         "settle_s": args.settle,
+        "first_s": args.first_seconds,
         "request_s": 900,
+        "collectives": args.collective or list(COLLECTIVES),
         "ready_timeout_s": 3600,
     }
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")
     for name, question in questions.items():
         card = "on a card by a person's review" if question.get("review") else "on a card"
+        card = "; ".join([card, *question.get("released", [])])
         print(name, card if not question["refused"] else f"refused: {'; '.join(question['refused'])}")
     shared = sum("alone" not in group for group in groups)
     print(f"{shared} server groups, {len(groups) - shared} more for a question alone")

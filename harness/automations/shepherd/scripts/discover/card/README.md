@@ -19,7 +19,7 @@ python3 job.py --plan PLAN --tree AKLR --weights DIR --out RUNS [--deadline SECO
 
 `job.py` runs `serve.py` once a server, `shadow.py` on what arm S saved and `judge.py`; each also runs on its own. It
 exits 0 when every question that got a card ended wired, alone and together; 1 when one did not; 2 when there is no
-verdict.
+verdict, the installed AITER not being the sample's among the reasons.
 
 ## What gets a card
 
@@ -30,8 +30,9 @@ A patch:
 - changes `aklr/plugins/` and `tests/` alone, and makes no link, rename or copy;
 - was found "taken" without a card with its numbers matching, or the check decided nothing about it and a review record
   of it says so (below); one found "not_taken" never gets a card;
-- carries no number of its own where the engine has one of the call's, and neither does the question;
-- passed its tests, with no test double that nothing held to the op's contract.
+- carries no number of its own where the engine has one of the call's;
+- passed its tests, with no test double that nothing held to the op's contract;
+- if its question is held on a small constant, has that hold released (below).
 
 Schema files:
 
@@ -40,7 +41,15 @@ Schema files:
 - belong to a contract whose function `--site` names.
 
 Every patch and every schema file needs its sha256 in the reviewer's list. The server is the one the handed-over
-questions name, or that of `--server`, a `case.json` of the sample; there is one sample a plan. The requests, the sizes,
+questions name, or that of `--server`, a `case.json` of the sample; there is one sample a plan.
+
+### One AITER
+
+A card has to run the AITER the sample ran. Each handed-over question and `--server`'s `case.json` name its commit
+(`"aiter": {"commit": ...}`); a question without one gets no card. Where the check without a card ran another commit, or
+does not say which, it decided nothing about the patch ("undecided"), and a review record may stand for it (below). On
+the machine, before any server, `job.py` asks the AITER a server would import for its commit (`installed.py`: a
+checkout's HEAD, or what the installed package says), writes it to `aiter.json` and serves nothing where it differs. The requests, the sizes,
 every setting and the thresholds are written into the plan, which is not changed once a server ran.
 
 ### A patch the check without a card decided nothing about
@@ -54,9 +63,33 @@ record that, one JSON file a record, and pass it with `--review-record FILE`:
 ```
 
 All five are needed. Any other conclusion or cause keeps the patch off the card, and so does a record of another sha256:
-a patch changed by a byte is reviewed again. A record stands for the check alone: "not_taken", numbers that differ,
-constants, tests and the reviewer's list count as without it. `plan.json` and `judge.json` carry the record with what the
+a patch changed by a byte is reviewed again. A record stands for the check alone: "not_taken" on the sample's AITER,
+numbers that differ, constants, tests and the reviewer's list count as without it. `plan.json` and `judge.json` carry the record with what the
 check itself said, and the outcome says that the question was undecided without a card and went on one by that review.
+
+### A question held on a small constant
+
+Where the engine's function and the contract's reference do not show the same floors and epsilons, the question is held.
+On eight ranks the hold is released only by what was measured on one card against the engine's own kernel, given with
+`--compare FILE` (what a driver of `../supplement/compare.py` wrote, `"kind": "native_compare"`), and the plan refuses
+it unless all of these hold:
+
+- its contract is the question's, its schema file (`schema_sha256`) and the sources in it (`kernel_sources_sha256`,
+  `"<schema file>#<source>"`) are the ones a server of the plan gets, and `compare.py` is the one that pooled;
+- some point has the shapes and types the sample called with, and the sample ran no shape without a kernel;
+- at every point the engine's own was shown on the card to be what the sample ran (`same`, or `same_by_kernels`), and
+  without a card it was not shown to differ;
+- the kernel ran the sample's AITER, the card passed its check before and after, and no metric of any output is above
+  the engine's, with or without the floor, on the sample's inputs or on rows of very small values.
+
+What that releases depends on the status the sample's diagnosis gave the constants. Unread (`unchecked`, `unread`): the
+measurement releases it, and every point needs rows of very small values. Read and different (`differ`, or anything
+else): a measurement does not release it; a person has to read both sources and record that they agree
+(`--constants-record FILE`, `aklr-verified-constants/1` as `../campaign/rank/verified.py` reads it), a second person has
+to confirm that record (`--constants-review FILE`: `{"record_sha256", "reviewer", "conclusion": "confirmed"}`), and
+every source the record was read from has to be unchanged (`--source PACKAGE=DIR` names where each package's are; AKLR's
+are `--tree`). A record that says they differ refuses the question whatever else was given. A comparison given for a
+question that is not held has to hold as well. The outcome says what released the hold and names the files.
 
 ## The servers
 
@@ -79,6 +112,18 @@ results.
 
 The requests are the same for every server: prompts of words, one of token ids for each size of the schema files' rows
 (and of `--tokens`), since a kernel is served at its listed sizes alone, and a load sent all at once.
+
+## Ranks that no longer go in step
+
+A patch that runs before or instead of a collective can leave one rank out of it, which a server of one process cannot
+show. So each process of a server writes down (`calls/comm-<pid>.json`) how often AKLR served and handed back, how often
+it entered each of the plan's collectives (`--collective`, the engine's all-gather by default) inside the sampled
+functions and at all, and which it entered last. Once a server is ready it first gets two requests with
+`--first-seconds` (600) to return in. Where one does not, or a later request does not return, or the server is not ready
+in time, and a rank is inside a collective or the ranks entered them a different number of times, every process is asked
+for its Python stacks (`calls/stacks-<pid>.txt`), the server is stopped, the outcome is `comm_incomplete`, apart from a
+server that did not start, and `job.py` starts no further server. Where the server did answer and the ranks of one
+group still differ in what they did, that is said and the question is not passed.
 
 ## The numbers
 
@@ -110,6 +155,7 @@ after the op shows there and nowhere else. Then the numbers, against the contrac
 | Outcome | Meaning |
 | --- | --- |
 | `refused` | `plan.py` kept it off the card; why is listed |
+| `comm_incomplete` | a server's ranks no longer went in step and a request did not return |
 | `failed` | the server did not start or answer, the route raised or never asked its contract, an output differs, or a kernel is less exact |
 | `undecided` | nothing decides it: no call, the engine differs from itself, the new files served nothing, or nothing could be compared |
 | `wired_native` | a patch is wired, and AKLR handed every call back (no kernel there yet) |

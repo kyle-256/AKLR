@@ -12,6 +12,11 @@
     S  as F, but calls of each set of input shapes also run with AKLR serving and are saved for shadow.py; the engine
        goes on with what it computes without AKLR
 
+Once the server is ready it first gets two requests with "first_s" to answer in. Where one does not return then, or
+the server is not ready in time with a rank inside a collective, every process of the server is asked for its Python
+stacks (calls/stacks-<pid>.txt) before it is stopped, and facts.json says the collectives did not complete, apart from
+a server that did not start: what each rank last entered is in calls/comm-<pid>.json.
+
 The server gets the image's environment (the plan's, where it holds one; else a short list of this process's names)
 and the sample's, and nothing else of this process's but the cards it may see. ``NEW_DIR`` gets server.log, calls/ (probe/card_probe.py) and facts.json.
 """
@@ -133,7 +138,69 @@ def ask(port, model, prompt, max_tokens, seconds):
         text = json.loads(said)["choices"][0]["text"]
         return {"status": status, "text_sha256": hashlib.sha256(text.encode()).hexdigest()}
     except (OSError, ValueError, KeyError, IndexError) as error:
-        return {"status": getattr(error, "code", None), "error": f"{type(error).__name__}: {error}"[:300]}
+        said = {"status": getattr(error, "code", None), "error": f"{type(error).__name__}: {error}"[:300]}
+        if isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError):
+            said["timed_out"] = seconds
+        return said
+
+
+class Unanswered(Exception):
+    """A request that did not return in its time."""
+
+    def __init__(self, seconds):
+        super().__init__(f"a request did not return within {seconds:g} s")
+
+
+def answered(said):
+    """``said``, or Unanswered."""
+    if "timed_out" in said:
+        raise Unanswered(said["timed_out"])
+    return said
+
+
+def rank_states(calls):
+    """What each process of the server last wrote of its rank's collectives (probe/card_probe.py)."""
+    states = []
+    for file in sorted(calls.glob("comm-*.json")):
+        try:
+            states.append(json.loads(file.read_text()))
+        except (OSError, ValueError):
+            continue
+    return states
+
+
+def incomplete(states):
+    """What says that the ranks' collectives did not complete, or None: a rank inside one, or ranks that entered them a
+    different number of times."""
+    held = [s for s in states if s.get("collectives")]
+    if inside := sorted({s["rank"] for s in held if (s.get("last") or {}).get("state") == "entered"}):
+        return f"ranks {inside} are inside a collective"
+    entered = {s["rank"]: sum(s["collectives"].values()) for s in held}
+    if len(set(entered.values())) > 1:
+        return f"the ranks entered their collectives a different number of times: {entered}"
+    return None
+
+
+def hung(process, calls, why):
+    """What facts.json says of ranks that no longer go in step: why, the last collective of each rank, and the processes
+    asked for their Python stacks."""
+    last = {s["rank"]: s["last"] for s in rank_states(calls) if s.get("last")}
+    return {"why": why, "last": last, "asked": stacks_of(process, calls)}
+
+
+def stacks_of(process, calls):
+    """Have every process of the server's own group that left a stack file write its Python stacks into it."""
+    asked = []
+    for file in sorted(calls.glob("stacks-*.txt")):
+        pid = int(file.stem.split("-")[1])
+        try:
+            if os.getpgid(pid) == process.pid:  # no other process is ever signalled
+                os.kill(pid, signal.SIGUSR2)
+                asked.append(pid)
+        except ProcessLookupError:
+            continue
+    time.sleep(5)
+    return asked
 
 
 def ready(process, port, seconds):
@@ -176,15 +243,26 @@ def label(path, text):
     os.replace(staged, path)
 
 
+def model_of(plan):
+    command = [part for word in plan["server"]["command"] for part in word.split("=", 1)]
+    named = "--served-model-name" in command
+    return command[command.index("--served-model-name") + 1] if named else "default"
+
+
+def first(args, plan, said, port):
+    """Two requests with little time to answer in, before any that counts: a rank that skips a collective shows here."""
+    label(args.out / "window", "first")
+    for prompt in said["serial"][:2]:
+        answered(ask(port, model_of(plan), prompt, said["max_tokens"], plan["first_s"]))
+
+
 def drive(args, plan, said, port, facts):
     """The serial requests, pass by pass, labelled s<pass>.<request>; for P and S then the load, all at once (labelled
     "load", and for S "s1.load", so that its calls are compared too).
 
     A label is changed only once the engine has had time to finish what the last request left running, so that every rank
     of a model finds the same label at the same call: they have to agree on which calls run twice."""
-    command = [part for word in plan["server"]["command"] for part in word.split("=", 1)]
-    named = "--served-model-name" in command
-    model = command[command.index("--served-model-name") + 1] if named else "default"
+    model = model_of(plan)
     window = args.out / "window"
     facts["passes"] = []
     for number in range(1, (plan["passes"] if args.arm == "N" else 1) + 1):
@@ -193,7 +271,7 @@ def drive(args, plan, said, port, facts):
         answers = []
         for index, prompt in enumerate(said["serial"]):
             label(window, f"s{number}.{index}")
-            answers.append(ask(port, model, prompt, said["max_tokens"], plan["request_s"]))
+            answers.append(answered(ask(port, model, prompt, said["max_tokens"], plan["request_s"])))
             time.sleep(plan["settle_s"])
         facts["passes"].append(answers)
     if args.arm in ("P", "S"):
@@ -202,6 +280,8 @@ def drive(args, plan, said, port, facts):
             facts["load"] = list(
                 pool.map(lambda p: ask(port, model, p, said["max_tokens"], plan["request_s"]), said["load"])
             )
+        for one in facts["load"]:
+            answered(one)
 
 
 def main(argv=None):
@@ -235,6 +315,7 @@ def main(argv=None):
         "digests": args.arm in ("N", "F"),
         "limit": plan["limit"],
         "window": str(args.out / "window"),
+        "collectives": plan["collectives"],
         "shadow": None
         if args.arm != "S"
         else {
@@ -261,9 +342,19 @@ def main(argv=None):
         facts["fault"] = ready(process, args.port, plan["ready_timeout_s"])
         if not facts["fault"]:
             facts["ready"], facts["ready_s"] = True, round(time.monotonic() - started)
+            first(args, plan, said, args.port)
             drive(args, plan, said, args.port, facts)
             if (code := process.poll()) is not None:
                 facts["fault"] = f"the server ended with {code} under the requests"
+        elif process.poll() is None and (why := incomplete(rank_states(calls))):
+            # still starting, as it captures its graphs, and its ranks no longer in step
+            facts["comm"] = hung(process, calls, f"{facts['fault']}: {why}")
+    except Unanswered as error:
+        facts["fault"] = str(error)
+        if why := incomplete(rank_states(calls)):
+            facts["comm"] = hung(process, calls, f"{error}: {why}")
+        else:  # it did not answer and nothing says a collective is why: the stacks are all there is
+            stacks_of(process, calls)
     except (OSError, urllib.error.URLError) as error:
         facts["fault"] = f"the server could not be driven: {type(error).__name__}: {error}"[:300]
     finally:

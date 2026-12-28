@@ -2,11 +2,17 @@
 
     python3 -I judge.py --plan DIR --runs DIR
 
-``--runs`` holds one directory a server, g<group>-<arm>; judge.json is written there. A question ends as ``failed``,
+``--runs`` holds one directory a server, g<group>-<arm>; judge.json is written there. A question ends as
+``comm_incomplete`` (a server's ranks no longer went in step: a rank inside a collective, or the ranks in them a
+different number of times, when a request did not return), ``failed``,
 ``undecided``, ``wired_native`` (AKLR was asked and handed the call back), ``wired_served`` (a kernel served, and no
 error of it is above the engine's) or ``wired_numbers_unchecked`` (a kernel served and arm S did not run). Nothing
 that could not be compared counts as passing. Where a question had a server of its own as well as a shared one, the
 outcome is that of its own, and ``together`` is that of the shared one.
+
+judge.json also says of each server what each of its ranks did: how often AKLR served and handed back each of the
+question's contracts and how often a collective was entered inside its sampled functions. Where the ranks did not do
+the same, that is said and the question is not passed, whether or not the server answered.
 """
 
 import argparse
@@ -16,6 +22,8 @@ from pathlib import Path
 
 FAILED, UNDECIDED, REFUSED = "failed", "undecided", "refused"
 UNSERVED, UNCHECKED, SERVED = "wired_native", "wired_numbers_unchecked", "wired_served"
+COMM = "comm_incomplete"
+TABLES = ("served", "handed_back", "sampled")
 
 
 class Run:
@@ -199,8 +207,66 @@ def ran(plan, runs, number):
     return [arm for arm in arms_of(plan, number) if not (runs / f"g{number}-{arm}" / "facts.json").is_file()]
 
 
+def size_of(plan, *names):
+    """A count the server's command gives under one of ``names``, or 1."""
+    words = [part for word in (plan["server"] or {}).get("command", []) for part in str(word).split("=", 1)]
+    return next((int(words[i + 1]) for i, w in enumerate(words[:-1]) if w in names), 1)
+
+
+def ranks_of(path, contracts):
+    """{rank: {table: {name: count}}} of one server, of the processes that did any of it."""
+    found = {}
+    for file in sorted((path / "calls").glob("comm-*.json")):
+        try:
+            state = json.loads(file.read_text())
+        except ValueError:
+            continue
+        kept = {
+            table: {k: n for k, n in state[table].items() if table == "sampled" or k in contracts}
+            for table in TABLES
+        }
+        if not any(kept.values()):
+            continue
+        held = found.setdefault(state["rank"], {table: {} for table in TABLES})
+        for table, counts in kept.items():
+            for name, count in counts.items():
+                held[table][name] = held[table].get(name, 0) + count
+    return found
+
+
+def apart(plan, path, contracts):
+    """What differs between the ranks of one server that run the same requests, or None."""
+    tp = size_of(plan, "--tp", "--tp-size", "--tensor-parallel-size")
+    if tp < 2:
+        return None
+    ranks = ranks_of(path, contracts)
+    group = tp // max(size_of(plan, "--dp", "--dp-size", "--data-parallel-size"), 1)
+    for start in range(0, tp, max(group, 1)):
+        members = {r: ranks.get(r, {table: {} for table in TABLES}) for r in range(start, start + group)}
+        for table in TABLES:
+            if len({json.dumps(m[table], sort_keys=True) for m in members.values()}) > 1:
+                said = {r: m[table] for r, m in members.items()}
+                return f"{table.replace('_', ' ')} differs between the ranks: {said}"
+    return None
+
+
+def stuck(plan, runs, number):
+    """Why the collectives of a server of the group did not complete, or None."""
+    for arm in arms_of(plan, number):
+        facts = runs / f"g{number}-{arm}" / "facts.json"
+        if facts.is_file() and (comm := json.loads(facts.read_text()).get("comm")):
+            stacks = f"g{number}-{arm}/calls/stacks-*.txt"
+            return (
+                f"arm {arm}: the collective communication did not complete: {comm['why']} (the stacks are in {stacks}, "
+                "each rank's last collective in facts.json)"
+            )
+    return None
+
+
 def of_group(plan, runs, number, name, question):
     """(outcome, why) of one question by the servers of one group."""
+    if why := stuck(plan, runs, number):
+        return COMM, [why]
     if absent := ran(plan, runs, number):
         return UNDECIDED, [f"these arms did not run: {', '.join(absent)}"]
     arms = {arm: Run(runs / f"g{number}-{arm}") for arm in arms_of(plan, number)}
@@ -218,6 +284,15 @@ def of_group(plan, runs, number, name, question):
             found.append((FAILED, "the patched server logs tracebacks the unpatched one does not"))
     alone = len(plan["groups"][number]["questions"]) == 1
     found.append(equality(native, off, question["target"], question["contract"], alone))
+    contracts = set(plan["groups"][number]["contracts"])
+    for arm, run in arms.items():
+        if size_of(plan, "--tp", "--tp-size", "--tensor-parallel-size") > 1:
+            if unseen := sorted(set(plan["collectives"]) & set(run.missing)):
+                found.append(
+                    (UNDECIDED, f"arm {arm}: {unseen} could not be watched: {run.missing[unseen[0]]}")
+                )
+        if why := apart(plan, run.path, contracts):
+            found.append((UNDECIDED, f"arm {arm}: {why}"))
     outcomes = [outcome for outcome, _ in found]
     for outcome in (FAILED, UNDECIDED, UNSERVED, UNCHECKED, SERVED):
         if outcome in outcomes:
@@ -231,7 +306,13 @@ def judged(plan, runs, name, question):
         return {"outcome": REFUSED, "why": question["refused"], "together": None}
     shared = next(k for k, g in enumerate(plan["groups"]) if "alone" not in g and name in g["questions"])
     outcome, why = of_group(plan, runs, shared, name, question)
-    said = {"outcome": outcome, "why": why, "together": outcome}
+    contracts = set(plan["groups"][shared]["contracts"])
+    counts = {
+        arm: ranks_of(runs / f"g{shared}-{arm}", contracts)
+        for arm in ("P", "N", "F", "S")
+        if (runs / f"g{shared}-{arm}" / "calls").is_dir()
+    }
+    said = {"outcome": outcome, "why": why, "together": outcome, "ranks": counts}
     own = next((k for k, g in enumerate(plan["groups"]) if g.get("alone") == name), None)
     if own is None or len(ran(plan, runs, own)) == len(arms_of(plan, own)):
         return said
@@ -255,6 +336,8 @@ def main(argv=None):
     said = {}
     for name, question in plan["questions"].items():
         said[name] = judged(plan, args.runs, name, question)
+        if released := question.get("released"):
+            said[name] |= {"released": released, "why": [*released, *said[name]["why"]]}
         if review := question.get("review"):
             by = f"undecided without a card: on a card by the review of {review['reviewer']}"
             said[name] |= {"review": review, "why": [by, *said[name]["why"]]}

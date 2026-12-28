@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -252,11 +253,23 @@ def git(tree, *words):
     return done.stdout
 
 
+def stand_in_aiter(commit):
+    """An installed AITER of ``commit``, as the job finds it in the image."""
+    home = "amd_aiter-0.dist-info"
+    return {
+        "aiter/__init__.py": "",
+        f"{home}/METADATA": "Metadata-Version: 2.1\nName: amd-aiter\nVersion: 0\n",
+        f"{home}/direct_url.json": json.dumps(
+            {"url": "file:///a", "vcs_info": {"vcs": "git", "commit_id": commit}}
+        ),
+    }
+
+
 @pytest.fixture
 def world(tmp_path):
     """The image's packages and a checkout of a small AKLR with the real benchmarks that link a version."""
     image, tree = tmp_path / "image", tmp_path / "tree"
-    write(image, ENGINE)
+    write(image, ENGINE | stand_in_aiter(SAMPLE_AITER["commit"]))
     write(
         tree,
         {
@@ -277,7 +290,9 @@ def world(tmp_path):
     return tmp_path
 
 
-CHECKED = {"verdict": "taken", "numbers": {"status": "match"}}
+# the AITER of the sample, of the check without a card and of the stand-in image
+SAMPLE_AITER = {"commit": "1" * 40, "version": "0", "from": "manifest"}
+CHECKED = {"verdict": "taken", "numbers": {"status": "match"}, "aiter": SAMPLE_AITER}
 
 
 def server_of(env=None, words=()):
@@ -308,6 +323,7 @@ def chain_of(
     words=(),
     unheld=(),
     native=("aten::mm",),
+    more=None,
 ):
     """What patch/chain.py leaves of one question whose patch adds ``patch_file`` as a route."""
     tree, chain = world / "tree", world / "chain"
@@ -321,7 +337,8 @@ def chain_of(
         "call_site": {"file": "sglang/srt/model.py", "function": f"Model.{function}"},
         "takeover": {"contract": "gemm@1.0"},
         "server": server_of(env, words),
-    }
+        "aiter": SAMPLE_AITER,
+    } | (more or {})
     said = {"exit": tests, "doubles_unheld": list(unheld)}
     row = {"id": "decode-q1", "level": "wired_native", "tests": said}
     write(
@@ -357,11 +374,12 @@ def planned(world, chain=None, patch=None, measured=None, reviewed=True, settle=
     out = world / "plan"
     options = ["--settle", settle, "--tree", world / "tree", "--reviewed", listed, "--out", out]
     # every call of the stand-in's is one of a layer: its first two are compared, unless a test says otherwise
-    options += ["--concurrency", 4, "--every", 1, "--compared", 2, *words]
+    options += ["--concurrency", 4, "--every", 1, "--compared", 2]
+    options += ["--collective", "torch.distributed.all_reduce", *words]
     if chain:
         options += ["--chain", chain]
     if measured:
-        (world / "case.json").write_text(json.dumps({"server": server or server_of()}))
+        (world / "case.json").write_text(json.dumps({"server": server or server_of(), "aiter": SAMPLE_AITER}))
         options += ["--schemas", measured[0], "--server", world / "case.json"]
         options += ["--site", "gemm@1.0=sglang.srt.model.Model.moe"]
     return run("plan.py", *options), out
@@ -465,7 +483,7 @@ def test_an_engine_that_is_not_the_same_twice_is_not_judged_by_bits(world):
             True,
             "nothing was decided",
         ),
-        ({"checked": {"verdict": "taken"}}, True, "numbers were not found to match"),
+        ({"checked": {"verdict": "taken", "aiter": SAMPLE_AITER}}, True, "numbers were not found to match"),
         ({"tests": 1}, True, "its tests did not pass"),
         ({"unheld": ["tests/test_decode_q1.py"]}, True, "nothing held to the op's contract"),
     ],
@@ -482,6 +500,7 @@ def test_what_is_refused_a_card(world, sample, reviewed, said):
 # function a patch takes does; ``moe`` does more after the op and sums it over the ranks, as a mixture of experts does.
 REAL_MODEL = """
 import os
+import time
 
 import torch
 
@@ -498,6 +517,8 @@ def drawn(rows, columns, seed):
 
 class Model:
     def forward(self, a, b):
+        if os.environ.get("STAND_IN_SKIPS") and torch.distributed.is_initialized() and torch.distributed.get_rank() == 1:
+            time.sleep(600)  # the second rank went another way: the others wait for it in the collective
         if torch.distributed.is_initialized():
             summed = a.float()
             torch.distributed.all_reduce(summed)
@@ -713,7 +734,10 @@ def real_tree(tmp_path_factory):
 
 @pytest.fixture
 def real_world(tmp_path, real_tree):
-    write(tmp_path / "image", ENGINE | AITER | {"sglang/srt/model.py": REAL_MODEL})
+    write(
+        tmp_path / "image",
+        ENGINE | stand_in_aiter(SAMPLE_AITER["commit"]) | AITER | {"sglang/srt/model.py": REAL_MODEL},
+    )
     (tmp_path / "tree").symlink_to(real_tree)
     return tmp_path
 
@@ -794,7 +818,7 @@ def test_eight_ranks_run_the_compared_calls_in_step(real_world):
     assert done.returncode == 0, done.stdout + done.stderr
     code, said, runs = job(real_world, plan, paths=[REPO])
     why = "; ".join(said["decode-q1"]["why"])
-    assert (code, said["decode-q1"]["outcome"]) == (0, "wired_served") and "10 calls compared:" in why, why
+    assert (code, said["decode-q1"]["outcome"]) == (0, "wired_served") and "calls compared:" in why, why
     for arm in ("P", "N", "F", "S"):
         assert len(list((runs / f"g0-{arm}/calls").glob("calls-*.jsonl"))) == 8
     files = (runs / "g0-S/calls").glob("calls-*.jsonl")
@@ -802,7 +826,14 @@ def test_eight_ranks_run_the_compared_calls_in_step(real_world):
     twice = [
         sorted((x["window"], x["n"]) for x in lines if x.get("rank") == r and "served" in x) for r in range(8)
     ]
-    assert all(one == twice[0] for one in twice) and len(twice[0]) == 10
+    assert all(one == twice[0] for one in twice), twice
+    # each serial request's two calls, its answer's and the step run on after it, are compared whatever the requests
+    # before it called; how many of the requests sent at once run a step on is a matter of timing
+    windows = [window for window, _ in twice[0]]
+    assert all(windows.count(f"s1.{n}") == 2 for n in range(5)) and windows.count("s1.load") >= 4, windows
+    # both ranks' counts are in the outcome, and they are the same
+    counts = list(said["decode-q1"]["ranks"]["P"].values())
+    assert len(counts) == 8 and all(one == counts[0] for one in counts) and counts[0]["sampled"], counts
     # every rank ran them twice and one saved them
     assert {line["rank"] for line in lines if "saved" in line} == {0}
 
@@ -884,7 +915,10 @@ def test_schema_files_that_do_not_hold_up_are_not_passed(real_world, schema, env
 
 def test_only_the_calls_the_new_schema_files_serve_are_judged(tmp_path, real_tree):
     # the tree already serves 4 to 8 rows, less exactly than the engine; the new file is for 40 rows
-    write(tmp_path / "image", ENGINE | AITER | {"sglang/srt/model.py": REAL_MODEL})
+    write(
+        tmp_path / "image",
+        ENGINE | stand_in_aiter(SAMPLE_AITER["commit"]) | AITER | {"sglang/srt/model.py": REAL_MODEL},
+    )
     shutil.copytree(real_tree, tmp_path / "tree", ignore=shutil.ignore_patterns("__pycache__"))
     path, text = schema_file("result.view(torch.int16)[:, 0] += 2")
     write(tmp_path / "tree", {path.replace("stand_in", "committed"): text})
@@ -1066,7 +1100,7 @@ NOTHING_DECIDED = {"verdict": "undecided", "why": "the check cannot import the e
         ({"conclusion": "do_not_verify"}, {}, "says do_not_verify"),
         ({"cause": "patch"}, {}, "puts it down to patch"),
         ({"reviewer": None}, {}, "is not a review record"),
-        ({}, {"checked": {"verdict": "not_taken"}}, "not found taken: not_taken"),
+        ({}, {"checked": {"verdict": "not_taken", "aiter": SAMPLE_AITER}}, "not found taken: not_taken"),
         ({}, {"checked": NOTHING_DECIDED | {"numbers": {"status": "differ"}}}, "not found taken"),
         ({}, {"holds": ["constants"]}, "a number that was not read"),
         ({}, {"tests": 1}, "its tests did not pass"),
@@ -1098,6 +1132,288 @@ def test_a_reviewed_patch_goes_on_a_card_and_the_outcome_says_by_whose_review(wo
     _, why, runs = checked(world, plan)
     assert json.loads((runs / "judge.json").read_text())["decode-q1"]["review"] == record
     assert why.startswith("undecided without a card: on a card by the review of a-reviewer"), why
+
+
+SCHEMA = "aklr/plugins/demo/impls/triton/gemm/a.json"
+COMPARE_SCRIPT = "harness/automations/shepherd/scripts/discover/supplement/compare.py"
+ANOTHER_AITER = {"commit": "2" * 40}
+
+
+def table(aklr=0.5, native=1.0):
+    """Errors of both kernels on the one output, as a comparison holds them."""
+    return {
+        metric: {"native": {"out": native}, "aklr": {"out": aklr}}
+        for metric in ("max_abs", "mean_abs", "relative_l2", "rmse")
+    }
+
+
+def held_case(status="unchecked"):
+    """What the handover says of a question held on a small constant."""
+    native = {"1e-06": ["sglang/srt/model.py:1"]} if status == "differ" else {}
+    return {
+        "takeover": {"contract": "gemm@1.0", "params": {"a": "x"}},
+        "args": [{"name": "x", "shape": [4, 8], "dtype": "bfloat16"}],
+        "constants": {"status": status, "native": native, "reference": {"1e-10": ["aklr/plugins/ref.py:1"]}},
+    }
+
+
+def measured_on_a_card(world, point=None, **changed):
+    """A schema file in the tree and a comparison of its kernel with the engine's own, as the driver writes one."""
+    tree = world / "tree"
+    schema = {
+        "contract_id": "gemm@1.0",
+        "outputs": {"out": {}},
+        "kernel": {"sources": [{"path": "k.py", "content": "x = 1\n"}]},
+    }
+    write(tree, {SCHEMA: json.dumps(schema), "aklr/plugins/ref.py": "FLOOR = 1e-10\n"})
+    git(tree, "add", "-A")
+    git(tree, "commit", "-qm", "a schema")
+    held = {
+        "axes": {"n": 4},
+        "inputs": {"a": {"shape": [4, 8], "dtype": "bfloat16"}},
+        "baseline_check": {"cardless": {"status": "unchecked"}, "card": {"status": "same_by_kernels"}},
+        "seeds": [0, 1, 2],
+        "errors": table(),
+        "errors_floorfree": table(),
+        "floor_rows": [{"tier": 1e-12, "errors": table(), "errors_floorfree": table()}],
+    }
+    script = (REPO / COMPARE_SCRIPT).read_bytes()
+    said = {
+        "kind": "native_compare",
+        "version": "1",
+        "contract": "gemm@1.0",
+        "schema": SCHEMA,
+        "schema_sha256": hashlib.sha256((tree / SCHEMA).read_bytes()).hexdigest(),
+        "kernel_sources_sha256": {f"{SCHEMA}#k.py": hashlib.sha256(b"x = 1\n").hexdigest()},
+        "aiter": SAMPLE_AITER,
+        "compare": {"script": COMPARE_SCRIPT, "sha256": hashlib.sha256(script).hexdigest()},
+        "card": {"before": {"passed": True}, "after": {"passed": True}},
+        "sample_points_without_kernel": [],
+        "verdict": "not_less_exact",
+        "points": [held | (point or {})],
+    } | changed
+    file = world / "compare.json"
+    file.write_text(json.dumps(said))
+    return ("--compare", file)
+
+
+@pytest.mark.parametrize(
+    ("changed", "said"),
+    [
+        (
+            {"point": {"inputs": {"a": {"shape": [8, 8], "dtype": "bfloat16"}}}},
+            "no point has the shapes and types",
+        ),
+        ({"aiter": ANOTHER_AITER}, "it ran AITER 222"),
+        ({"point": {"errors": table(aklr=2.0)}}, "is 2, over the engine's 1"),
+        ({"point": {"errors_floorfree": table(aklr=2.0)}}, "no floor: max_abs of out is 2"),
+        (
+            {"point": {"floor_rows": [{"tier": 1e-12, "errors": table(aklr=2.0)}]}},
+            "tier 1e-12: max_abs of out is 2",
+        ),
+        ({"point": {"floor_rows": []}}, "rows of very small values"),
+        ({"point": {"errors": {"max_abs": table()["max_abs"]}}}, "lacks mean_abs"),
+        ({"kernel_sources_sha256": {f"{SCHEMA}#k.py": "0" * 64}}, "sources are not the ones it measured"),
+        ({"schema_sha256": "0" * 64}, "its schema file is not the one"),
+        ({"compare": {"script": COMPARE_SCRIPT, "sha256": "0" * 64}}, "is not the script that compared"),
+        (
+            {"point": {"baseline_check": {"card": {"status": "not_established"}}}},
+            "not shown to be what the sample ran",
+        ),
+        ({"card": {"before": {"passed": True}, "after": {"passed": False}}}, "after it did not pass"),
+        ({"sample_points_without_kernel": [{"n": 16}]}, "shapes it had no kernel at"),
+        ({"verdict": "less_exact"}, "its own verdict is less_exact"),
+        ({"contract": "other@1.0"}, "names a contract no question takes"),
+        ({"stand_in": "not a measurement"}, "was made with stand-ins"),
+    ],
+    ids=[
+        "shape not covered",
+        "another AITER",
+        "over the engine",
+        "over it without a floor",
+        "over it on small rows",
+        "no small rows",
+        "a metric missing",
+        "kernel changed",
+        "schema changed",
+        "script changed",
+        "engine's own not shown",
+        "card failed after",
+        "a shape without a kernel",
+        "its own verdict",
+        "another contract",
+        "made with stand-ins",
+    ],
+)
+def test_a_measurement_that_does_not_show_it_releases_no_hold(world, changed, said):
+    words = measured_on_a_card(world, **changed)
+    chain, patch = chain_of(world, route(), holds=["constants"], more=held_case())
+    done, _ = planned(world, chain, patch, words=words)
+    assert done.returncode != 0 and said in done.stdout + done.stderr, done.stdout + done.stderr
+
+
+def reading(world, verdict="agree", reviewer="another-reader", conclusion="confirmed", source="EPS = 1e-6\n"):
+    """A person's reading of both sources, a second person's word on it and the sources it was read from."""
+    native = world / "native"
+    write(native, {"sglang/srt/model.py": "EPS = 1e-6\n"})
+    aklr = (world / "tree/aklr/plugins/ref.py").read_bytes()
+    record = {
+        "contract": "gemm@1.0",
+        "native": {"package": "sglang", "file": "sglang/srt/model.py", "function": "mlp"},
+        "sources": {
+            "sglang": {"sglang/srt/model.py": hashlib.sha256(b"EPS = 1e-6\n").hexdigest()},
+            "aklr": {"aklr/plugins/ref.py": hashlib.sha256(aklr).hexdigest()},
+        },
+        "constants": ["1e-06", "1e-10"],
+        "verdict": verdict,
+        "basis": ["sglang/srt/model.py:1 is a default the call overrides"],
+        "by": "a-reader",
+    } | ({"difference": "by a factor"} if verdict == "differ" else {})
+    write(native, {"sglang/srt/model.py": source})
+    records, word = world / "record.json", world / "record_review.json"
+    records.write_text(json.dumps({"schema": "aklr-verified-constants/1", "records": [record]}))
+    digest = hashlib.sha256(records.read_bytes()).hexdigest()
+    word.write_text(json.dumps({"record_sha256": digest, "reviewer": reviewer, "conclusion": conclusion}))
+    return ("--constants-record", records, "--constants-review", word, "--source", f"sglang={native}")
+
+
+@pytest.mark.parametrize(
+    ("given", "said"),
+    [
+        (None, "do not hold the same numbers"),
+        ({"verdict": "differ"}, "says they differ: by a factor"),
+        ({"conclusion": "rejected"}, "says rejected"),
+        ({"reviewer": "a-reader"}, "not confirmed by a second reader"),
+        ({"source": "EPS = 1e-5\n"}, "is not the file that was read"),
+    ],
+    ids=[
+        "no reading",
+        "read to differ",
+        "second reader against",
+        "read and confirmed by one",
+        "source changed",
+    ],
+)
+def test_numbers_that_differ_are_not_released_by_measurement_alone(world, given, said):
+    words = measured_on_a_card(world)
+    words += () if given is None else reading(world, **given)
+    chain, patch = chain_of(world, route(), holds=["constants"], more=held_case("differ"))
+    done, _ = planned(world, chain, patch, words=words)
+    assert done.returncode != 0 and said in done.stdout + done.stderr, done.stdout + done.stderr
+
+
+def test_a_confirmed_reading_and_a_measurement_release_numbers_that_differ(world):
+    words = measured_on_a_card(world, point={"floor_rows": []})
+    words += reading(world)
+    chain, patch = chain_of(world, route(), holds=["constants"], more=held_case("differ"))
+    done, plan = planned(world, chain, patch, words=words)
+    assert done.returncode == 0, done.stdout + done.stderr
+    released = json.loads((plan / "plan.json").read_text())["questions"]["decode-q1"]["released"]
+    assert released == [
+        "a reading of both sources agrees (record.json, confirmed by another-reader)",
+        "the hold on a number is released by measurement: compare.json",
+    ]
+
+
+def test_a_hold_released_by_measurement_is_said_in_the_outcome(world):
+    words = measured_on_a_card(world)
+    chain, patch = chain_of(world, route(), holds=["constants"], more=held_case())
+    done, plan = planned(world, chain, patch, words=words)
+    said = "the hold on a number is released by measurement: compare.json"
+    assert done.returncode == 0 and said in done.stdout, done.stdout + done.stderr
+    _, verdicts, _ = job(world, plan)
+    assert verdicts["decode-q1"]["why"][0] == said == verdicts["decode-q1"]["released"][0]
+
+
+def test_a_held_question_without_a_measurement_gets_no_card(world):
+    measured_on_a_card(world)
+    chain, patch = chain_of(world, route(), holds=["constants"], more=held_case())
+    done, _ = planned(world, chain, patch)
+    assert done.returncode != 0 and "nothing measured the kernel" in done.stdout, done.stdout + done.stderr
+
+
+def test_a_check_on_another_aiter_decided_nothing(world):
+    checked = CHECKED | {"aiter": ANOTHER_AITER}
+    chain, patch = chain_of(world, route(), checked=checked)
+    done, _ = planned(world, chain, patch)
+    assert done.returncode != 0 and "ran AITER 222" in done.stdout, done.stdout + done.stderr
+    shutil.rmtree(world / "plan")
+    done, plan = planned(world, chain, patch, words=review(world, patch))
+    assert done.returncode == 0 and "on a card by a person's review" in done.stdout, done.stdout + done.stderr
+    assert json.loads((plan / "plan.json").read_text())["aiter"] == SAMPLE_AITER["commit"]
+
+
+def test_a_sample_that_does_not_say_its_aiter_gets_no_card(world):
+    chain, patch = chain_of(world, route(), more={"aiter": None})
+    done, _ = planned(world, chain, patch, words=review(world, patch))
+    assert done.returncode != 0 and "does not say which AITER" in done.stdout, done.stdout + done.stderr
+
+
+def test_nothing_is_served_where_another_aiter_is_installed(world):
+    sample = {"commit": "3" * 40}
+    given = chain_of(world, route(), checked=CHECKED | {"aiter": sample}, more={"aiter": sample})
+    done, plan = planned(world, *given)
+    assert done.returncode == 0, done.stdout + done.stderr
+    env = os.environ | {"PYTHONPATH": str(world / "image")}
+    runs = world / "runs"
+    words = ["--plan", plan, "--tree", world / "tree", "--weights", world, "--out", runs, "--device", "cpu"]
+    done = run("job.py", *words, env=env)
+    assert done.returncode == 2 and "nothing is served" in done.stdout, done.stdout + done.stderr
+    assert (
+        not arms(runs) and json.loads((runs / "aiter.json").read_text())["commit"] == SAMPLE_AITER["commit"]
+    )
+
+
+@pytest.mark.parametrize("how", ["checkout", "direct_url", "version", "unsaid"])
+def test_the_commit_of_the_installed_aiter(tmp_path, how):
+    home = "amd_aiter-0.dist-info"
+    files = {"aiter/__init__.py": ""}
+    if how == "direct_url":
+        files = stand_in_aiter("4" * 40)
+    elif how != "checkout":
+        version = "0.1.dev1+g5555555555" if how == "version" else "0.1.30"
+        files[f"{home}/METADATA"] = f"Metadata-Version: 2.1\nName: amd-aiter\nVersion: {version}\n"
+    write(tmp_path / "installed", files)
+    if how == "checkout":
+        for words in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "it")):
+            git(tmp_path / "installed", *words)
+        expected = git(tmp_path / "installed", "rev-parse", "HEAD").strip()
+    else:
+        expected = {"direct_url": "4" * 40, "version": "5555555555", "unsaid": None}[how]
+    done = run("installed.py", env=os.environ | {"PYTHONPATH": str(tmp_path / "installed")})
+    assert json.loads(done.stdout)["commit"] == expected, done.stdout + done.stderr
+
+
+def test_ranks_that_do_not_do_the_same_are_told_apart_though_the_server_answers(real_world):
+    patch_file = real_route(asks="torch.distributed.get_rank() != 1")
+    given = chain_of(real_world, patch_file, function="score", **EIGHT)
+    done, plan = planned(real_world, *given)
+    assert done.returncode == 0, done.stdout + done.stderr
+    code, said, _ = job(real_world, plan, paths=[REPO])
+    why = "; ".join(said["decode-q1"]["why"])
+    assert code == 1 and said["decode-q1"]["outcome"] == "undecided", why
+    assert "arm P: served differs between the ranks" in why, why
+    served = {rank: counts["served"] for rank, counts in said["decode-q1"]["ranks"]["P"].items()}
+    assert "1" not in served or not served["1"], served
+
+
+def test_a_rank_that_skips_a_collective_is_caught_and_the_job_stops(real_world):
+    env = EIGHT["env"] | {"STAND_IN_SKIPS": "1"}
+    given = chain_of(real_world, real_route(), function="forward", env=env, words=EIGHT["words"])
+    done, plan = planned(real_world, *given, words=["--first-seconds", 20])
+    assert done.returncode == 0, done.stdout + done.stderr
+    started = time.monotonic()
+    code, said, runs = job(real_world, plan, paths=[REPO])
+    why = "; ".join(said["decode-q1"]["why"])
+    assert (code, said["decode-q1"]["outcome"]) == (1, "comm_incomplete"), why
+    assert "did not return within 20 s" in why and "collective" in why, why
+    assert arms(runs) == ["g0-P"] and time.monotonic() - started < 300
+    stacks = [file.read_text() for file in (runs / "g0-P/calls").glob("stacks-*.txt")]
+    # seven processes are in the collective the eighth never joined
+    assert len(stacks) >= 8 and sum("in all_reduce" in one for one in stacks) == 7
+    assert "ranks [0, 2, 3, 4, 5, 6, 7] are inside a collective" in why, why
+    comm = json.loads((runs / "g0-P/facts.json").read_text())["comm"]
+    assert len(comm["asked"]) >= 8 and {one["state"] for one in comm["last"].values()} == {"entered"}
 
 
 def test_a_layout_is_undone_whichever_it_is():

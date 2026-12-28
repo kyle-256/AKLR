@@ -4,10 +4,13 @@ function, which contracts were asked inside it and what they answered, and, wher
 the tensors it was given and of what it handed back. It changes nothing that is computed.
 
 PS_CARD_PROBE names a JSON file: {"targets": ["module.Class.method", ...], "out": directory, "digests": bool,
-"window": a file, "limit": the calls of one function that are written down under one label, "shadow": null or what
-follows}. The label is what the window file holds when the call is made ("" while there is none: the server is
+"window": a file, "limit": the calls of one function that are written down under one label, "collectives":
+["module.Class.method", ...], "shadow": null or what follows}. The label is what the window file holds when the call is made ("" while there is none: the server is
 starting), so that the driver can say which request a call belongs to. Each process writes calls-<pid>.jsonl into
-"out": first what it wrapped, then one line a call.
+"out": first what it wrapped, then one line a call. It also keeps comm-<pid>.json there, rewritten as it goes, with
+its rank, what AKLR answered how often, how often each of "collectives" was entered, inside a sampled function and at
+all, and the last one; and SIGUSR2 makes it write the Python stack of each of its threads to stacks-<pid>.txt. So a
+server whose ranks no longer go in step can be asked where each of them is.
 
 "shadow": {"dir": directory, "contracts": {target: the contracts compared in it}, "hand_back": [contracts], "every":
 counted per request, function and set of input shapes, the first call is compared and after it one in this many, "calls":
@@ -21,6 +24,7 @@ model share: every rank runs a compared call twice, saved or not, as a function 
 """
 
 import ctypes
+import faulthandler
 import functools
 import hashlib
 import importlib.abc
@@ -29,8 +33,10 @@ import inspect
 import json
 import os
 import pkgutil
+import signal
 import sys
 import threading
+import time
 
 HOOKS = "sglang.srt.plugins.hook_registry"
 DISPATCHER = "aklr.core.runtime.dispatch._dispatcher"
@@ -162,6 +168,41 @@ class Recorder:
         self.taken = {}  # {(request, target, shapes): calls compared}
         self.further = 0  # compared calls that were not the first of their request and shapes
         self.saved = 0
+        self.comm = {"served": {}, "handed_back": {}, "sampled": {}, "collectives": {}, "last": None}
+        self.state = (None, None)  # (process id, file descriptor)
+
+    def noted(self):
+        """Rewrite this process's comm-<pid>.json, in one write."""
+        if self.state[0] != os.getpid():
+            path = os.path.join(self.config["out"], f"comm-{os.getpid()}.json")
+            self.state = (os.getpid(), os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
+        said = json.dumps({"pid": os.getpid(), "rank": rank()} | self.comm).encode()
+        # padded with blanks, so that a shorter state leaves nothing of a longer one behind
+        os.pwrite(self.state[1], said.ljust(8192), 0)
+
+    def tally(self, table, key):
+        with self.lock:
+            self.comm[table][key] = self.comm[table].get(key, 0) + 1
+
+    def counting(self, name, function):
+        @functools.wraps(function)
+        def counted(*args, **kwargs):
+            self.tally("collectives", name)
+            if self.calls.__dict__.get("stack"):
+                self.tally("sampled", name)
+            last = {
+                "name": name,
+                "n": self.comm["collectives"][name],
+                "shapes": shapes_of((args, kwargs), []),
+            }
+            self.comm["last"] = last | {"state": "entered", "at": time.time()}
+            self.noted()
+            result = function(*args, **kwargs)
+            self.comm["last"] = last | {"state": "returned", "at": time.time()}
+            self.noted()
+            return result
+
+        return counted
 
     def write(self, line):
         with self.lock:
@@ -309,6 +350,10 @@ class Recorder:
                     said = snapshot(dispatcher, call, written)
                     said["filled"] = [None if one is None else held(one)[0] for one in filled]
                 self.capture.append(said)
+            if method == "dispatch":
+                taken = answer(method, result) == "served"
+                self.tally("served" if taken else "handed_back", dispatcher.contract.contract_id)
+                self.noted()
             if stack := self.calls.__dict__.get("stack"):
                 said = [dispatcher.contract.contract_id, method, answer(method, result)]
                 if said not in stack[-1]["asked"]:
@@ -329,6 +374,14 @@ class Recorder:
                 setattr(dispatcher, method, self.watching(method, getattr(dispatcher, method)))
         except Exception as error:  # noqa: BLE001
             missing[DISPATCHER] = f"{type(error).__name__}: {error}"[:300]
+        for name in self.config["collectives"]:
+            try:
+                parent_name, _, attribute = name.rpartition(".")
+                parent = pkgutil.resolve_name(parent_name)
+                setattr(parent, attribute, self.counting(name, getattr(parent, attribute)))
+                done.append(name)
+            except Exception as error:  # noqa: BLE001
+                missing[name] = f"{type(error).__name__}: {error}"[:300]
         for name in self.config["targets"]:
             try:
                 parent_name, _, attribute = name.rpartition(".")
@@ -371,6 +424,9 @@ class After(importlib.abc.MetaPathFinder):
 def start(config_file):
     with open(config_file) as given:
         recorder = Recorder(json.load(given))
+    # before anything can hang: the driver signals the processes that left this file, and no other
+    stacks = open(os.path.join(recorder.config["out"], f"stacks-{os.getpid()}.txt"), "a")
+    faulthandler.register(signal.SIGUSR2, file=stacks, all_threads=True, chain=False)
 
     def hooked(module):
         registry = module.HookRegistry
