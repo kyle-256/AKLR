@@ -79,6 +79,9 @@ def sums_of(directory):
     return "".join(f"{verdicts.digest(named[name].read_bytes())}  {name}\n" for name in sorted(named))
 
 
+BASELINE = "baseline_results.json"
+
+
 def digest_of(directory):
     """What names everything a capture holds: the sum of its list of sums."""
     return verdicts.digest(sums_of(directory).encode())
@@ -311,6 +314,10 @@ def add(listed, directory, made, plan, tree, stack_aiter=None):
             (partial / "step_time.json").write_bytes(step_time)
             (partial / "SHA256SUMS").write_text(sums_of(partial / "capture"))
             (partial / "plan.json").write_text(json.dumps(plan, indent=1))
+            # the two measurements without the profiler: what a later change is compared against
+            measured = made / "baseline" / "results.json"
+            if measured.is_file() and not measured.is_symlink():
+                shutil.copyfile(measured, partial / BASELINE)
             partial.rename(kept)
             seal(kept)
         verify(entry)  # the copy is what was judged

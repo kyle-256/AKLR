@@ -1,0 +1,95 @@
+"""report.md and report.json of a run, made from its records alone."""
+
+from discover.flow import state
+from discover.flow.interface import FAILED, JUDGED, PASSED
+
+ENDED = {0: "complete", 1: "stopped", 3: "complete, but some candidates did not run to a judgement"}
+
+
+def collect(records, stages, ended, reached):
+    """What the records of the first ``reached`` stages say: a record of a later stage, left by an earlier start of the
+    run, stands for nothing until the run has come that far again."""
+    run = records.run()
+    said = {"ended": ENDED.get(ended, str(ended)), "used": run["used"], "stages": [], "candidates": {}}
+    said["ran_to_the_end"] = reached == len(stages) and ended != 1
+    if reached < len(stages) and ended != 1:
+        said["ended"] = f"paused after {stages[reached - 1].name}"
+    programs = run["log"][-1]["programs"]
+    said["earlier_programs"] = []
+    for index, stage in enumerate(stages):
+        record, directory = records.latest(index, stage) if index < reached else (None, None)
+        if record is None:
+            said["stages"].append({"stage": stage.name, "label": stage.label, "status": "not run"})
+            continue
+        row = {name: record[name] for name in ("stage", "label", "status", "attempt", "seconds")}
+        row |= {name: record[name] for name in ("level", "reason", "step", "error") if record[name]}
+        row["record"] = str((directory / "stage.json").relative_to(records.out))
+        said["stages"].append(row)
+        if record["programs"] != programs:
+            said["earlier_programs"].append(stage.name)
+        if "table" not in record:
+            continue
+        for item, entry in record["items"].items():
+            held = said["candidates"].setdefault(item, {"destination": "", "history": []})
+            held["history"].append(
+                {name: entry[name] for name in ("status", "reason", "step", "error") if entry[name]}
+                | {"stage": stage.name}
+            )
+            held |= {"stage": stage.name, "status": entry["status"]}
+            if entry["destination"]:
+                held["destination"] = entry["destination"]
+    last, _ = records.latest(len(stages) - 1, stages[-1])
+    # a decision stands for the records it was made from: not for a run that stopped since, or ended early
+    if last and last["status"] == PASSED and said["ran_to_the_end"]:
+        said["decisions"] = last["facts"]
+        for item, decision in last["facts"].get("candidates", {}).items():
+            if item in said["candidates"]:
+                said["candidates"][item]["destination"] = decision["destination"]
+    # what a person did to the run: every start after the first, and what it was allowed
+    said["interventions"] = run["log"][1:]
+    return said
+
+
+def markdown(said):
+    lines = [f"# Run {said['ended']}", ""]
+    used = said["used"]
+    lines += [f"Machines started: {used['machine_starts']}. Card hours: {used['card_hours']:.2f}.", ""]
+    lines += ["## Stages", "", "| Stage | Status | Attempt | Why it stopped |", "| --- | --- | --- | --- |"]
+    for row in said["stages"]:
+        why = f"{row['reason']} at {row['step']}" if row.get("reason") else ""
+        lines.append(
+            f"| {row['label']} {row['stage']} | {row['status']} | {row.get('attempt', '')} | {why} |"
+        )
+    if said["earlier_programs"]:
+        lines += [
+            "",
+            "Ran with earlier programs than this report: " + ", ".join(said["earlier_programs"]) + ".",
+        ]
+    lines += ["", "## Candidates", ""]
+    if not said["candidates"]:
+        lines.append("No candidate came as far as being judged.")
+    else:
+        lines += ["| Candidate | Reached | Status | Goes to | Why |", "| --- | --- | --- | --- | --- |"]
+        for item, held in sorted(said["candidates"].items()):
+            last = held["history"][-1] if held["history"] else {}
+            why = last.get("reason", "")
+            status = {PASSED: "passed", JUDGED: "judged", FAILED: "not judged"}[held["status"]]
+            lines.append(f"| {item} | {held['stage']} | {status} | {held['destination']} | {why} |")
+    for item, decision in sorted(said.get("decisions", {}).get("candidates", {}).items()):
+        lines += ["", f"### {item}: {decision['destination']}", ""]
+        lines += [f"- {name}: {value}" for name, value in decision["rules"].items()]
+    if said["interventions"]:
+        lines += ["", "## What a person did", ""]
+        for entry in said["interventions"]:
+            extra = "".join(
+                f", {name} {entry[name]}" for name in ("redo", "allowed_new_programs") if name in entry
+            )
+            lines.append(f"- {entry['at']}: {entry['what']}{extra}")
+    return "\n".join(lines) + "\n"
+
+
+def write(records, stages, ended, reached):
+    said = collect(records, stages, ended, reached)
+    state.write_json(records.out / "report.json", said)
+    state.provider.put(records.out / "report.md", markdown(said))
+    return said

@@ -1,0 +1,361 @@
+"""Runs the stages in order, keeps their records and decides what a resumed run does again.
+
+A resumed run is held to what it was started on: the configuration, the runner's file and the commit of its tree. A
+change of any of them is another run. A change of this repository's programs is not: it is how a fault of ours is
+fixed. It has to be allowed by name, what earlier programs left stays unless its stage says they can no longer be read,
+and the report says which stages those were. Nothing is taken over that changed since it was written.
+"""
+
+import contextlib
+import subprocess
+import time
+import traceback
+from pathlib import Path
+
+from discover.flow import report, state
+from discover.flow.interface import DESTINATIONS, FAILED, JUDGED, PASSED, Outcome, Stop
+
+COMPLETE, STOPPED, REFUSED, UNFINISHED = 0, 1, 2, 3
+
+
+class Refused(Exception):
+    """This run cannot be gone on with as asked. Nothing was run and no record changed."""
+
+
+class Context:
+    """What a stage is given to work with."""
+
+    def __init__(self, records, config, runner, runner_file, samples, fixed, fault=None):
+        self.records, self.config, self.runner = records, config, runner
+        self.runner_file, self.samples = str(runner_file), str(samples)
+        self.fixed, self.fault = fixed, fault or {}  # fault: what a rehearsal is to break
+        self.redo = set()  # the stages (and stage:item) this start was asked to run again
+        self.out = records.out
+        self.places = {}  # stage name: (index, stage)
+        self.log = lambda text: print(text, flush=True)
+
+    @property
+    def rehearsal(self):
+        return self.runner["rehearsal"]
+
+    def target(self):
+        """The request a new sample is taken for, as discover.new_sample reads it. A sample that is to be taken again
+        (--redo sample) is not looked for among the kept ones."""
+        said = {name: self.config[name] for name in ("workload", "concurrency")}
+        said["again"] = self.config["again"] or "sample" in self.redo
+        return said | {"sample": "new", "request": "flow"}
+
+    def record(self, name):
+        index, stage = self.places[name]
+        return self.records.latest(index, stage)
+
+    def output(self, name, output, item=None):
+        """The path of an output of an earlier stage, of the run or of one candidate."""
+        record, directory = self.record(name)
+        if record is None:
+            raise Stop("missing_stage", name, f"{name} left no record")
+        entry = record["items"][item] if item is not None else record
+        if item is not None:
+            directory = directory.parent / f"attempt-{entry['attempt']}"
+        return directory / entry["outputs"][output]["path"]
+
+    def facts(self, name, item=None):
+        record, _ = self.record(name)
+        return (record["items"][item] if item is not None else record)["facts"]
+
+    def items(self, name):
+        """The table of an item stage: {item: its record}."""
+        record, _ = self.record(name)
+        return record["items"] if record else {}
+
+    @contextlib.contextmanager
+    def machine(self, gpus, seconds):
+        """One start of a machine of ``gpus`` cards for at most ``seconds``, counted against the run's limits. The most
+        it may take is counted before it starts, so a run that dies keeps it, and what it took after."""
+        run = self.records.run()
+        limits, used = self.config["limits"], run["used"]
+        most = gpus * seconds / 3600
+        if used["machine_starts"] + 1 > limits["machine_starts"]:
+            said = f"{used['machine_starts']} of {limits['machine_starts']} starts used"
+            raise Stop("limit_machine_starts", "asking for a machine", said)
+        if used["card_hours"] + most > limits["card_hours"]:
+            said = f"{used['card_hours']:.2f} of {limits['card_hours']} card hours used, this may take {most:.2f}"
+            raise Stop("limit_card_hours", "asking for a machine", said)
+        used["machine_starts"] += 1
+        used["card_hours"] += most
+        self.records.save_run(run)
+        started = time.time()
+        try:
+            yield
+        finally:
+            run = self.records.run()
+            run["used"]["card_hours"] += gpus * min(time.time() - started, seconds) / 3600 - most
+            self.records.save_run(run)
+
+    def no_machine(self):
+        """Gives back the last count of ``machine`` where none was asked for after all (a kept sample was used)."""
+        run = self.records.run()
+        run["used"]["machine_starts"] -= 1
+        self.records.save_run(run)
+
+
+def tree_commit(tree):
+    done = subprocess.run(
+        ["git", "-c", f"safe.directory={tree}", "-C", str(tree), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if done.returncode:
+        raise Refused(f"the runner's AKLR checkout cannot be read: {done.stderr.strip()[:200]}")
+    return done.stdout.strip()
+
+
+def _done_entries(record):
+    """``(outputs, attempt)`` of everything in a record that a later run would take over."""
+    if "table" in record:
+        for entry in record["items"].values():
+            if entry["status"] in (PASSED, JUDGED):
+                yield entry["outputs"], entry["attempt"]
+    elif record["status"] == PASSED:
+        yield record["outputs"], record["attempt"]
+
+
+def _refusals(records, stages, programs, allow_new_programs):
+    older = []
+    for index, stage in enumerate(stages):
+        record, directory = records.latest(index, stage)
+        if record is None:
+            continue
+        for outputs, attempt in _done_entries(record):
+            for name, output in outputs.items():
+                path = directory.parent / f"attempt-{attempt}" / output["path"]
+                if state.digest(path) != output["sha256"]:
+                    raise Refused(f"{stage.name}: the output {name} changed since it was written: {path}")
+        if record["programs"] != programs and any(True for _ in _done_entries(record)):
+            older.append(stage.name)
+    if older and not allow_new_programs:
+        raise Refused(
+            "this repository's programs changed since these stages ran: " + ", ".join(older) + ". Give "
+            "--allow-new-programs to keep what they left, or --redo to run them again."
+        )
+
+
+def _outputs(directory, outputs):
+    held = {}
+    for name, path in outputs.items():
+        path = Path(path)
+        relative = path.relative_to(directory) if path.is_absolute() else path
+        found = state.digest(directory / relative)
+        if found is None:
+            raise Stop("missing_output", "keeping the outputs", f"{name}: {directory / relative}")
+        held[name] = {"path": relative.as_posix(), "sha256": found}
+    return held
+
+
+class _Attempt:
+    def __init__(self, context, index, stage, programs, inputs):
+        self.records = context.records
+        number, self.directory = context.records.open_attempt(index, stage)
+        self.started = time.time()
+        self.record = {
+            "schema": state.STAGE_SCHEMA,
+            "stage": stage.name,
+            "label": stage.label,
+            "attempt": number,
+            "status": "running",
+            "level": None,
+            "format": stage.format,
+            "programs": programs,
+            "inputs": inputs,
+            "outputs": {},
+            "facts": {},
+            "reason": "",
+            "step": "",
+            "error": "",
+            "started": state.now(),
+            "seconds": None,
+        }
+        self.save()
+
+    def save(self):
+        self.record["seconds"] = round(time.time() - self.started, 1)
+        state.write_json(self.directory / "stage.json", self.record)
+
+    def passed(self):
+        self.record["status"] = PASSED
+        self.save()
+
+    def stopped(self, reason, step, error):
+        self.record |= {"status": FAILED, "level": "chain", "reason": reason, "step": step, "error": error}
+        self.save()
+
+
+def _inputs(context, stage, earlier_items, item=None):
+    """What a stage, or a stage for one item, reads: {stage/output: digest}."""
+    found = {}
+    for name in stage.needs:
+        record, _ = context.record(name)
+        if "table" in record:
+            found[name] = state.digest_value(
+                {key: [e["status"], e["outputs"]] for key, e in sorted(record["items"].items())}
+            )
+            continue
+        for output, held in record["outputs"].items():
+            found[f"{name}/{output}"] = held["sha256"]
+        if record.get("candidates") is not None:
+            found[f"{name}/candidates"] = state.digest_value(record["candidates"])
+    if item is not None:
+        for name in earlier_items:
+            for output, held in context.items(name)[item]["outputs"].items():
+                found[f"{name}/{output}"] = held["sha256"]
+    return found
+
+
+def _whole(context, index, stage, programs, redo):
+    previous, _ = context.records.latest(index, stage)
+    inputs = _inputs(context, stage, ())
+    if (
+        previous
+        and previous["status"] == PASSED
+        and previous["format"] == stage.format
+        and previous["inputs"] == inputs
+        and stage.name not in redo
+    ):
+        context.log(f"{stage.label} {stage.name}: kept from attempt {previous['attempt']}")
+        return previous
+    attempt = _Attempt(context, index, stage, programs, inputs)
+    context.log(f"{stage.label} {stage.name}: attempt {attempt.record['attempt']}")
+    try:
+        done = stage.run(context, attempt.directory)
+        attempt.record["outputs"] = _outputs(attempt.directory, done.outputs)
+        attempt.record["facts"] = done.facts
+        if done.items is not None:
+            attempt.record["candidates"] = list(done.items)
+        attempt.passed()
+    except Stop as stop:
+        attempt.stopped(stop.reason, stop.step, stop.error)
+    except Exception:  # a fault of the stage itself: nothing of it can be trusted
+        attempt.stopped("crashed", stage.name, traceback.format_exc()[-4000:])
+    except BaseException as error:
+        attempt.stopped("interrupted", stage.name, type(error).__name__)
+        raise
+    return attempt.record
+
+
+def _checked(outcome, item):
+    if not isinstance(outcome, Outcome) or outcome.status not in (PASSED, JUDGED, FAILED):
+        return Outcome(FAILED, "no_outcome", "judging", f"the stage gave no outcome for {item}")
+    if outcome.status == JUDGED and outcome.destination not in DESTINATIONS:
+        said = f"judged without a place to go: {outcome.destination!r}"
+        return Outcome(FAILED, "no_destination", "judging", said)
+    return outcome
+
+
+def _by_item(context, index, stage, programs, redo, candidates, earlier):
+    previous, _ = context.records.latest(index, stage)
+    table = previous["items"] if previous and previous["format"] == stage.format else {}
+    carried, todo, inputs = {}, [], {}
+    for item in candidates:
+        inputs[item] = _inputs(context, stage, earlier, item)
+        entry = table.get(item)
+        asked = stage.name in redo or f"{stage.name}:{item}" in redo
+        if entry and entry["status"] in (PASSED, JUDGED) and entry["inputs"] == inputs[item] and not asked:
+            carried[item] = entry
+        else:
+            todo.append(item)
+    if previous and previous["status"] == PASSED and not todo and set(table) == set(candidates):
+        context.log(f"{stage.label} {stage.name}: kept from attempt {previous['attempt']}")
+        return previous
+    attempt = _Attempt(context, index, stage, programs, {})
+    attempt.record |= {"table": True, "items": dict(carried)}
+    number = attempt.record["attempt"]
+    context.log(f"{stage.label} {stage.name}: attempt {number}, {len(todo)} to do, {len(carried)} kept")
+    try:
+        outcomes = stage.run(context, attempt.directory, todo) if todo else {}
+        for item in todo:
+            outcome = _checked(outcomes.get(item), item)
+            attempt.record["items"][item] = {
+                "status": outcome.status,
+                "reason": outcome.reason,
+                "step": outcome.step,
+                "error": outcome.error,
+                "destination": outcome.destination,
+                "outputs": _outputs(attempt.directory, outcome.outputs),
+                "facts": outcome.facts,
+                "inputs": inputs[item],
+                "attempt": number,
+            }
+        attempt.passed()
+    except Stop as stop:
+        attempt.stopped(stop.reason, stop.step, stop.error)
+    except Exception:
+        attempt.stopped("crashed", stage.name, traceback.format_exc()[-4000:])
+    except BaseException as error:
+        attempt.stopped("interrupted", stage.name, type(error).__name__)
+        raise
+    return attempt.record
+
+
+def _start(context, stages, fixed, resume, allow_new_programs, redo, programs):
+    records = context.records
+    if records.run_file.exists():
+        if not resume:
+            raise Refused(f"{records.out} holds a run already: give --resume to go on with it")
+        run = records.run()
+        changed = [name for name, value in fixed.items() if run["fixed"].get(name) != value]
+        if changed:
+            raise Refused(
+                f"the {', '.join(changed)} this run was started on changed: start a new run for them"
+            )
+        _refusals(records, stages, programs, allow_new_programs)
+    else:
+        if resume:
+            raise Refused(f"there is no run to resume in {records.out}")
+        if records.out.exists() and any(records.out.iterdir()):
+            raise Refused(f"{records.out} is not empty")
+        records.out.mkdir(parents=True, exist_ok=True)
+        run = {
+            "schema": state.RUN_SCHEMA,
+            "fixed": fixed,
+            "used": {"machine_starts": 0, "card_hours": 0.0},
+            "log": [],
+        }
+    said = {"at": state.now(), "what": "resume" if resume else "start", "programs": programs}
+    if redo:
+        said["redo"] = sorted(redo)
+    if allow_new_programs:
+        said["allowed_new_programs"] = True
+    run["log"].append(said)
+    records.save_run(run)
+
+
+def run(stages, context, fixed, resume=False, allow_new_programs=False, redo=(), until=None):
+    """Runs or goes on with a run, up to the stage ``until`` where one is named; returns how it ended. Raises Refused
+    before anything ran."""
+    context.places = {stage.name: (index, stage) for index, stage in enumerate(stages)}
+    redo = context.redo = set(redo)
+    if unknown := {name.split(":")[0] for name in [*redo, *filter(None, [until])]} - set(context.places):
+        raise Refused(f"there is no stage {', '.join(sorted(unknown))}")
+    programs = state.programs_digest()
+    _start(context, stages, fixed, resume, allow_new_programs, redo, programs)
+    candidates, earlier, ended = [], [], COMPLETE
+    for index, stage in enumerate(stages):
+        if stage.per_item:
+            record = _by_item(context, index, stage, programs, redo, candidates, earlier)
+        else:
+            record = _whole(context, index, stage, programs, redo)
+        if record["status"] != PASSED:
+            context.log(f"stopped at {stage.label} {stage.name}: {record['reason']} ({record['step']})")
+            ended = STOPPED
+            break
+        if stage.per_item:
+            candidates = [item for item in candidates if record["items"][item]["status"] == PASSED]
+            if any(entry["status"] == FAILED for entry in record["items"].values()):
+                ended = UNFINISHED
+            earlier.append(stage.name)
+        elif record.get("candidates") is not None:
+            candidates = record["candidates"]
+        if stage.name == until:
+            break
+    report.write(context.records, stages, ended, index + 1)
+    return ended

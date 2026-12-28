@@ -453,8 +453,9 @@ def sample_on_a_machine(settings, plan, work, deadline, values, look):
     return provider.said_of(record)
 
 
-def take(target, config, out, listed):
-    """``(entry of samples.json, how the sample was had)`` for the request ``target``, or Stop."""
+def prepare(target, config, out, listed):
+    """All of a new sample that needs no machine: the request, the plan, a kept sample that already is what is asked
+    for, and the preflight. Returns what ``take`` goes on with, its "found" the kept sample where there is one."""
     settings = settings_of(config)
     work = Path(out).resolve() / "new"
     work.mkdir()
@@ -484,7 +485,7 @@ def take(target, config, out, listed):
             kept = "kept from an earlier run of the same workload, commit, image, recipe and AITER stack"
             if plan["stand_in"]:
                 kept = f"a rehearsal's, made by stand-ins and {kept}: nothing in it was measured"
-            return found, kept + (f".{passed_over}" if passed_over else "")
+            return {"plan": plan, "found": (found, kept + (f".{passed_over}" if passed_over else ""))}
 
     deadline = time.time() + plan["limits_s"]["total"]
     values = {
@@ -534,7 +535,27 @@ def take(target, config, out, listed):
             "them on the machine, so no machine was asked for."
         )
         raise Stop("preflight", public)
+    return {
+        "settings": settings,
+        "work": work,
+        "plan": plan,
+        "values": values,
+        "own": own,
+        "deadline": deadline,
+        "look": look,
+        "weights": answer["weights"]["status"],
+        "passed_over": passed_over,
+        "found": None,
+    }
 
+
+def take(target, config, out, listed):
+    """``(entry of samples.json, how the sample was had)`` for the request ``target``, or Stop."""
+    prepared = prepare(target, config, out, listed)
+    if prepared["found"]:
+        return prepared["found"]
+    settings, work, plan, values = (prepared[name] for name in ("settings", "work", "plan", "values"))
+    own, deadline, look, passed_over = (prepared[name] for name in ("own", "deadline", "look", "passed_over"))
     machine = sample_on_a_machine(settings, plan, work, deadline, values, look)
 
     for name, data in own.items():

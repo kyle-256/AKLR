@@ -1,0 +1,118 @@
+"""Stands in for the programs and the machines of a rehearsed flow (discover/flow/rehearse.py), with what fault.json of
+its set-up says to break.
+
+    python3 -m discover.standins.flow <set-up directory> preflight|capture|admission|card <arguments of that program>
+
+As a provider of machines (provider.py) it is fake_machine's, which isolates nothing.
+"""
+
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from discover import fake_machine  # noqa: E402
+from discover.flow.rehearse import fault_of  # noqa: E402
+from discover.standins import admission, capture, preflight  # noqa: E402
+
+THROUGHPUT, TTFT, TPOT = 1000.0, 500.0, 20.0
+
+
+def point(conc, scale):
+    raw = {
+        "total_token_throughput": THROUGHPUT * scale,
+        "p90_ttft_ms": TTFT / scale,
+        "p90_tpot_ms": TPOT / scale,
+    }
+    return {"conc": conc, "raw": raw, "error": None}
+
+
+def repetitions(conc, scales):
+    """A B B A: each version's two repetitions, at ``scales`` times the stand-in speed."""
+    order = [("A", 0), ("B", 0), ("B", 1), ("A", 1)] if "B" in scales else [("A", 0), ("A", 1)]
+    return [{"version": v, "error": None, "points": [point(conc, scales[v][i])]} for v, i in order]
+
+
+def write(path, said):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(said, indent=1) + "\n")
+
+
+def sample(fault, argv):
+    if fault.get("sample") == "machine":
+        print("the stand-in machine fails", file=sys.stderr)
+        return 3
+    code = capture.main(argv)
+    plan, out = json.loads(Path(argv[0]).read_text()), Path(argv[1])
+    # two samplings are never the same files, and a kept sample is named by them
+    (out / "capture/rehearsal_taken.txt").write_text(f"{time.time_ns()}\n")
+    scales = {"A": (1.0, 1.2 if fault.get("baseline") == "noisy" else 1.004)}
+    said = {"outcome": "measured", "stand_in": True, "repetitions": repetitions(plan["concurrency"], scales)}
+    write(out / "baseline/results.json", said)
+    return code
+
+
+def compared(conc, patches, scale):
+    said = {"outcome": "measured", "error": None, "stand_in": True, "candidate": {"patches": patches}}
+    return said | {"repetitions": repetitions(conc, {"A": (1.0, 1.004), "B": (scale, scale * 1.004)})}
+
+
+def card(fault, argv):
+    """The first candidate gains 8 %, the second less than the spread of its repetitions."""
+    job, out = json.loads(Path(argv[0]).read_text()), Path(argv[1])
+    checks = {"stand_in": "no server is started"}
+    passed = fault.get("card") != "isolation"
+    write(out / "isolation_check.json", {"passed": passed, "checks": checks, "stand_in": True})
+    conc, gained = job["concurrency"], []
+    for index, (item, files) in enumerate(sorted(job["candidates"].items())):
+        digest = hashlib.sha256(Path(files["patch"]).read_bytes()).hexdigest()
+        broken = fault.get("card") if index == 0 else None
+        vram = {"fits": broken != "memory", "steady_gb": 100.0, "peak_gb": 104.0}
+        vram |= {"kv_left_gb": 10.0 if broken == "memory" else 60.0, "kv_needed_gb": 40.0}
+        record = {"patch_sha256": digest, "stand_in": True, "vram": vram}
+        record["hit"] = {"served": True, "evidence": "stand-in"}
+        record["precision"] = {"above_native": broken == "precision"}
+        write(out / f"card/{item}.json", record)
+        scale = 1.001 if fault.get("compare") == "noise" or index else 1.08
+        write(out / f"compare/{item}.json", compared(conc, [digest], scale))
+        if scale > 1.01:
+            gained.append(digest)
+    if len(gained) > 1:
+        write(out / "combined.json", compared(conc, gained, 1.1))
+    return 0
+
+
+def run(argv):
+    setup, program, rest = argv[0], argv[1], argv[2:]
+    fault = fault_of(setup)
+    if program == "preflight":
+        extra = ["--block", "image"] if fault.get("preflight") == "image" else []
+        return preflight.main(rest + extra)
+    if program == "admission":
+        extra = ["--fail", "disturbance_gate"] if fault.get("sample") == "admission" else []
+        return admission.main(rest + extra)
+    return {"capture": sample, "card": card}[program](fault, rest)
+
+
+class Provider(fake_machine.Provider):
+    """fake_machine's, where the card job's machine can be left not seen to be gone (decide:restore)."""
+
+    def __init__(self, state, setup):
+        super().__init__(state)
+        self.setup = setup
+
+    def start(self, job):
+        if job["name"].startswith("flow-card") and fault_of(self.setup).get("decide") == "restore":
+            self.mode = "not-verified"
+        return super().start(job)
+
+
+def provider(settings):
+    return Provider(**settings)
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))

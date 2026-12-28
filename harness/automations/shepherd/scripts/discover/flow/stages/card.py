@@ -1,0 +1,136 @@
+"""⑧ The candidates that passed, on one machine and in one install: the card check of each (does it hit, are its errors
+no larger than the engine's, does the memory still hold the load) and then the same workload with and without it. The
+runner names the machine program (programs.card); it gets a job file and writes below its out directory:
+
+    isolation_check.json     {"passed": bool, "checks": {...}, "stand_in": bool}, before any server is started
+    card/<candidate>.json    {"patch_sha256", "hit": {"served": bool, "evidence"}, "precision": {"above_native": bool},
+                              "vram": {"fits": bool, "steady_gb", "peak_gb", "kv_left_gb", "kv_needed_gb"}, "stand_in"}
+    compare/<candidate>.json a results.json of `python3 -m workload measure` with versions A (as sampled) and B (A and
+                             this candidate alone), and "candidate": {"patches": [sha256]}
+    combined.json            the same with every candidate that gained on its own in B, where two or more did
+
+Nothing is taken from the machine on its word but these records; this stage and the next judge them.
+"""
+
+import json
+import sys
+import time
+
+from discover import provider
+from discover.flow import state
+from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
+
+SECONDS = {"start": 1800, "card": 14400}
+
+
+def read(path):
+    """A record the machine wrote, or None."""
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        said = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
+        return None
+    return said if isinstance(said, dict) else None
+
+
+class Card(ItemStage):
+    name, label, needs = "card", "⑧", ("sample",)
+
+    def run(self, context, out, items):
+        command = context.runner["programs"].get("card")
+        if not command:
+            raise Stop("not_connected", "card", "the runner's configuration names no card program")
+        candidates = {}
+        for item in items:
+            candidates[item] = {
+                name: str(context.output(stage, name, item))
+                for stage, name in (("patch", "patch"), ("review", "record"), ("triage", "triage"))
+                if name in context.items(stage)[item]["outputs"]
+            }
+        machine = out / "machine"
+        record = self._on_a_machine(context, out, machine, command, candidates)
+        if record is None:
+            said = "the machine failed twice"
+            return {item: Outcome(FAILED, "machine", "the card job", said) for item in items}
+        isolation = read(machine / "isolation_check.json")
+        if not isolation or isolation.get("passed") is not True:
+            said = json.dumps(isolation)[:500] if isolation else "the machine wrote no isolation check"
+            raise Stop("isolation", "the machine's isolation check", said)
+        if isolation.get("stand_in") and not context.rehearsal:
+            raise Stop("stand_in", "the machine's isolation check", "a stand-in's record in a real run")
+        return {item: self._judge(context, machine, item, record) for item in items}
+
+    def _on_a_machine(self, context, out, machine, command, candidates):
+        plan = context.facts("preflight")
+        limits = SECONDS | context.runner["limits_s"]
+        for go in (1, 2):
+            if machine.exists():
+                machine.rename(out / f"machine-failed-{go - 1}")
+            machine.mkdir()
+            job_file = out / f"job-{go}.json"
+            said = {"candidates": candidates, "goal": context.config["goal"], "tree": context.runner["tree"]}
+            said |= {name: context.config[name] for name in ("workload", "concurrency")}
+            state.write_json(job_file, said)
+            words = {"python": sys.executable, "job": str(job_file), "out": str(machine)}
+            words["tree"] = context.runner["tree"]
+            gpus = plan.get("gpus", context.config["gpus"])  # a kept sample's preflight says no number
+            job = {
+                "name": f"flow-card-{go}",
+                "command": [word.format(**words) for word in command],
+                "out": str(machine),
+                "plan": str(job_file),
+                "deadline": time.time() + limits["card"],
+            }
+            record = {"provider": context.runner["provider"], "stand_in": context.rehearsal}
+            settings = context.runner.get("provider_settings", {})
+            with context.machine(gpus, limits["start"] + limits["card"]):
+                try:
+                    machines = provider.load(context.runner["provider"], settings)
+                    poll = context.runner.get("poll_s", 5.0)
+                    provider.run_on(machines, job, record, out / f"machine-{go}.json", limits["start"], poll)
+                    return record
+                except provider.MachineError as error:
+                    context.log(f"the card machine failed: {error}")
+        return None
+
+    def _judge(self, context, machine, item, record):
+        said = read(machine / f"card/{item}.json")
+        outputs = {}
+        for name, path in (("card", f"card/{item}.json"), ("compare", f"compare/{item}.json")):
+            if (machine / path).is_file() and not (machine / path).is_symlink():
+                outputs[name] = f"machine/{path}"
+        if (machine / "combined.json").is_file():
+            outputs["combined"] = "machine/combined.json"
+        facts = {"machine_gone": bool(record.get("gone_verified"))}
+        if said is None or "card" not in outputs:
+            return Outcome(FAILED, "no_card_record", "the card check", facts=facts)
+        if said.get("stand_in") and not context.rehearsal:
+            return Outcome(FAILED, "stand_in", "the card check", "a stand-in's record", facts=facts)
+        patch = context.items("patch")[item]["outputs"].get("patch")
+        if patch and said.get("patch_sha256") != patch["sha256"]:
+            return Outcome(
+                FAILED, "other_patch", "the card check", "the record is of another patch", facts=facts
+            )
+        try:
+            found = {
+                "hit": said["hit"]["served"] is True,
+                "precision": said["precision"]["above_native"] is False,
+                "vram": said["vram"]["fits"] is True,
+            }
+        except (KeyError, TypeError) as error:
+            return Outcome(FAILED, "card_record", "reading the card record", f"{error}", facts=facts)
+        facts |= {"rules": found, "vram": said["vram"]}
+        for rule, reason in (("hit", "not_hit"), ("precision", "precision"), ("vram", "memory")):
+            if not found[rule]:
+                return Outcome(
+                    JUDGED,
+                    reason,
+                    "the card check",
+                    destination="rolled_back",
+                    outputs=outputs,
+                    facts=facts,
+                )
+        if "compare" not in outputs:
+            return Outcome(FAILED, "no_comparison", "the workload with and without it", facts=facts)
+        return Outcome(PASSED, outputs=outputs, facts=facts)

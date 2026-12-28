@@ -1,0 +1,49 @@
+"""④ The evidence pack of the sample behind its completeness gate, the diagnosing and reviewing agents, the checker and
+the ranking (discover.job). The candidates of the run are the ranked questions, one a phase and id."""
+
+import json
+
+from discover import job
+from discover.flow import rehearse, state
+from discover.flow.interface import Done, Stage, Stop
+
+SECTIONS = ("reuse", "kernel", "check", "hold", "low")
+
+
+def candidates_of(run_directory):
+    """``{phase-id: the ranked row, with the section of the list it stands in}``."""
+    found = {}
+    for path in sorted(run_directory.glob("*/rank/ranked.json")):
+        ranked = json.loads(path.read_text())
+        phase = path.parent.parent.name
+        for section in SECTIONS:
+            for row in ranked.get(section, []):
+                found[f"{phase}-{row['id']}"] = row | {"phase": phase, "section": section}
+    return found
+
+
+class Analyse(Stage):
+    name, label, needs = "discover", "④", ("sample",)
+
+    def run(self, context, out):
+        entry = state.read_json(context.output("sample", "entry"))
+        config = context.config
+        target = {name: config[name] for name in ("workload", "concurrency")} | {"sample": entry["id"]}
+        state.write_json(out / "plan.json", {"targets": [target]})
+        state.write_json(out / "samples.json", {"samples": [entry]})
+        argv = ["--plan", str(out / "plan.json"), "--samples", str(out / "samples.json")]
+        argv += ["--out", str(out / "job")]
+        if context.rehearsal:
+            with rehearse.answered(context, out) as extra:
+                code = job.main(argv + extra)
+        else:
+            code = job.main(argv)
+        try:
+            said = state.read_json(out / "job/job.json")
+        except (OSError, ValueError) as error:
+            raise Stop("no_record", "the analysis job", str(error)) from error
+        if code or not said.get("ok"):
+            raise Stop("analysis_failed", str(said.get("stage")), str(said.get("why"))[-2000:])
+        found = candidates_of(out / "job/run")
+        state.write_json(out / "candidates.json", found)
+        return Done({"candidates": "candidates.json"}, {"count": len(found)}, items=list(found))

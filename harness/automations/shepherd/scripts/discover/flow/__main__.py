@@ -1,0 +1,131 @@
+"""The command of discover/flow (see the package)."""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from discover import new_sample  # noqa: E402
+from discover.flow import engine, rehearse, state  # noqa: E402
+from discover.flow.stages import stages  # noqa: E402
+from discover.trusted_tree import DECLARED  # noqa: E402
+
+REPOSITORY = Path(__file__).resolve().parents[6]
+GOAL = {"metric": "total_token_throughput", "repeats": 2, "max_noise": 0.05}
+METRICS = ("total_token_throughput", "p90_ttft_ms", "p90_tpot_ms")
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(
+        prog="discover.flow", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--out", required=True, type=Path, help="the run's directory")
+    parser.add_argument("--config", type=Path, help="flow.json")
+    parser.add_argument("--resume", action="store_true", help="go on with the run in --out")
+    parser.add_argument(
+        "--allow-new-programs",
+        action="store_true",
+        help="keep what stages left that ran before this repository's programs changed",
+    )
+    parser.add_argument("--redo", action="append", default=[], metavar="STAGE[:ITEM]")
+    parser.add_argument("--until", metavar="STAGE", help="end after this stage; --resume goes on")
+    parser.add_argument("--rehearse", action="store_true", help="no GPU, no model: stand-ins throughout")
+    parser.add_argument("--tree", type=Path, default=REPOSITORY, help="of a rehearsal (default: this one)")
+    parser.add_argument("--setup", type=Path, help="of a rehearsal (default: <out>.setup)")
+    parser.add_argument(
+        "--break", action="append", default=[], dest="broken", metavar="STAGE:FAULT", help="of a rehearsal"
+    )
+    args = parser.parse_args(argv)
+    if args.rehearse == bool(args.config):
+        parser.error("give --config, or --rehearse which writes its own")
+    if args.broken and not args.rehearse:
+        parser.error("--break is for a rehearsal")
+    args.faults = {}
+    for said in args.broken:
+        name, _, fault = said.partition(":")
+        if fault not in rehearse.FAULTS.get(name, ()):
+            known = ", ".join(f"{n}:{f}" for n, faults in rehearse.FAULTS.items() for f in faults)
+            parser.error(f"--break takes one of: {known}")
+        args.faults[name] = fault
+    return args
+
+
+def load(path):
+    """The configuration of a run, with its defaults filled in and its paths resolved; or engine.Refused."""
+    path = Path(path).resolve()
+    try:
+        said = state.read_json(path)
+        for name in ("runner", "samples"):
+            said[name] = str((path.parent / said[name]).resolve())
+        said.setdefault("sample", "new")
+        said.setdefault("again", False)
+        said.setdefault("gpus", 8)
+        said["goal"] = GOAL | {"points": [said["concurrency"]]} | said.get("goal", {})
+        goal, limits = said["goal"], said["limits"]
+        wrong = [n for n in ("workload", "sample") if not isinstance(said[n], str)]
+        wrong += [] if type(said["concurrency"]) is int else ["concurrency"]
+        wrong += [] if goal["metric"] in METRICS else ["goal.metric"]
+        wrong += [] if type(goal["repeats"]) is int and goal["repeats"] >= 2 else ["goal.repeats"]
+        wrong += [] if 0 < goal["max_noise"] < 1 else ["goal.max_noise"]
+        points = goal["points"]
+        wrong += [] if points and all(type(p) is int for p in points) else ["goal.points"]
+        wrong += [
+            f"limits.{n}" for n in ("machine_starts", "card_hours") if type(limits[n]) not in (int, float)
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise engine.Refused(f"the configuration cannot be read: {type(error).__name__}: {error}") from error
+    if wrong:
+        raise engine.Refused(f"wrong in the configuration: {', '.join(wrong)}")
+    return said
+
+
+def main(argv=None):
+    args = arguments(argv)
+    try:
+        if args.rehearse:
+            setup = args.setup or args.out.with_name(args.out.name + ".setup")
+            args.config = rehearse.set_up(setup, args.tree, args.faults)
+        config = load(args.config)
+        try:
+            runner = new_sample.settings_of(config["runner"])
+        except new_sample.Stop as stop:
+            raise engine.Refused(stop.why) from stop
+        fixed = {
+            "config": state.digest(args.config),
+            "runner": state.digest(config["runner"]),
+            "tree": engine.tree_commit(runner["tree"]),
+        }
+        # the programs this starts are run as modules of this package, and import only the tree the run is on
+        os.environ["PYTHONPATH"] = os.pathsep.join(
+            [str(rehearse.SCRIPTS), *filter(None, [os.environ.get("PYTHONPATH")])]
+        )
+        os.environ[DECLARED] = fixed["tree"]
+        context = engine.Context(
+            state.Records(args.out),
+            config,
+            runner,
+            config["runner"],
+            config["samples"],
+            fixed,
+            args.faults,
+        )
+        ended = engine.run(
+            stages(),
+            context,
+            fixed,
+            resume=args.resume,
+            allow_new_programs=args.allow_new_programs,
+            redo=args.redo,
+            until=args.until,
+        )
+    except engine.Refused as refused:
+        print(f"refused: {refused}", file=sys.stderr)
+        return engine.REFUSED
+    print(f"report: {context.out / 'report.md'}", flush=True)
+    return ended
+
+
+if __name__ == "__main__":
+    sys.exit(main())
