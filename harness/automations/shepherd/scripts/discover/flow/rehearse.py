@@ -131,15 +131,16 @@ def triage(context, out, items):
     outcomes = {}
     for item in items:
         section = found[item]["section"]
+        state.write_json(out / f"{item}.json", {"class": section, "why": "stand-in", "stand_in": True})
+        left = {"triage": f"{item}.json"}  # every candidate has one, as of the program it stands for
         if context.fault.get("triage") == "unknown" and item == walked[0]:
             said = "its contract is not in the tree's list"
-            outcomes[item] = Outcome(JUDGED, "unknown_contract", "triage", said, "cannot_judge")
+            outcomes[item] = Outcome(JUDGED, "unknown_contract", "triage", said, "cannot_judge", outputs=left)
         elif item in walked:
-            state.write_json(out / f"{item}.json", {"class": "route", "why": "stand-in", "stand_in": True})
-            outcomes[item] = Outcome(PASSED, outputs={"triage": f"{item}.json"})
+            outcomes[item] = Outcome(PASSED, outputs=left)
         else:
             where = {"kernel": "kernel_target", "hold": "waits_for_person"}.get(section, "cannot_judge")
-            outcomes[item] = Outcome(JUDGED, section, "triage", "", where)
+            outcomes[item] = Outcome(JUDGED, section, "triage", "", where, outputs=left)
     return outcomes
 
 

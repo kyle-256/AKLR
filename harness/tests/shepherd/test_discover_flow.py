@@ -531,6 +531,20 @@ def told(place, run):
     return json.loads((place / run / "report.json").read_text())
 
 
+def left_open(place, run):
+    """``{(round, candidate): (destination, {output: the file's text})}`` of what the run's next/ still holds."""
+    directory = place / run / "next"
+    decided = json.loads((directory / "next.json").read_text())["decided"]
+    return {
+        (entry["round"], entry["candidate"]): (
+            entry["destination"],
+            {name: (directory / held["path"]).read_text() for name, held in entry.get("files", {}).items()},
+        )
+        for entry in decided
+        if entry["destination"] not in ("kept", "rolled_back")
+    }
+
+
 def test_the_next_round_waits_for_a_person_who_names_what_was_kept(tmp_path):
     rehearse(tmp_path)  # a run of its own: going on from it writes in it
     run, config = tmp_path / "run", tmp_path / "run/next/flow.json"
@@ -591,6 +605,10 @@ def test_what_is_left_over_the_limit_is_gone_on_with_on_the_same_sample(tmp_path
     assert candidate(tmp_path, GAINLESS) == ("not_tried", "over_candidate_limit")
     left = json.loads((tmp_path / "run/next/next.json").read_text())
     assert left["kind"] == "continue" and left["not_tried"]
+    open_ = left_open(tmp_path, "run")
+    # what was not walked goes somewhere, and what says where goes with it
+    assert open_ and all("stand-in" in files["triage"] for _, files in open_.values())
+    assert "## Left to do, all rounds" in (tmp_path / "run/report.md").read_text()
 
     ran = following(tmp_path, "run", "run-2")  # nobody is asked: the tree is the same
     assert ran.returncode == 0, ran.stdout[-3000:] + ran.stderr[-3000:]
@@ -603,6 +621,9 @@ def test_what_is_left_over_the_limit_is_gone_on_with_on_the_same_sample(tmp_path
     assert facts["from_round"] == 1 and "retried" not in second
     assert not list((tmp_path / "run-2/03-discover").rglob("job.json"))  # nothing was analysed again
     assert second["next"]["kind"] == "none" and "nothing is left untried" in second["next"]["why"]
+    # nothing of round 1 is lost: the last run's own directory holds the files, not a path into the run before
+    assert open_.items() <= left_open(tmp_path, "run-2").items()
+    assert second["open"] and {entry["round"] for entry in second["open"]} == {1}
 
     kept = tmp_path / "run/next/next.json"
     kept.write_text(kept.read_text().replace('"continue"', '"merge"'))

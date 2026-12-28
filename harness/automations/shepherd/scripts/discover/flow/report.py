@@ -70,6 +70,7 @@ def collect(records, stages, ended, reached):
         said["next"] = {name: after[name] for name in ("kind", "why", "commit") if after.get(name)}
         if after["kind"] != "none":
             said["next"]["command"] = rounds.command(records.out)
+        said["open"] = [e for e in after.get("decided", []) if e["destination"] in rounds.OPEN]
     return said
 
 
@@ -127,6 +128,14 @@ def markdown(said):
         for _, _, key in SCHEMA_FILES:
             if place := said["candidates"].get(item, {}).get(key):
                 lines.append(f"- {key.replace('_', ' ')}: {place}")
+    if left := said.get("open"):
+        lines += ["", "## Left to do, all rounds", ""]
+        lines += ["| Candidate | Round | Goes to | Why | What says so, under next/ |"]
+        lines += ["| --- | --- | --- | --- | --- |"]
+        for entry in sorted(left, key=lambda e: (e["destination"], e["round"], e["candidate"])):
+            files = ", ".join(held["path"] for _, held in sorted(entry.get("files", {}).items()))
+            row = [entry["candidate"], str(entry["round"]), entry["destination"], entry["reason"], files]
+            lines.append(f"| {' | '.join(row)} |")
     if following := said.get("next"):
         lines += ["", "## Next round", ""]
         if following["kind"] == "merge":

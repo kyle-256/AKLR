@@ -1,6 +1,7 @@
 """Rounds: what a run that ended leaves for the next one, and what the next one takes over. A round is a run.
 
     <run>/next/next.json      what the next round is: "merge", "continue", or "none" and why
+    <run>/next/open/          what the stage that judged it left of every candidate that still has somewhere to go
     <run>/next/flow.json      its configuration
     <run>/next/runner.json    its runner: the same one, for "merge" on the approved tree
     <run>/next/repo.git       of "merge": the commit, what was kept applied to the run's base
@@ -18,6 +19,9 @@ tree does not change.
 Counted over all rounds: rounds, machine starts, card hours and model use. The limits are those of the round's own
 configuration, so a raised one is written there. What an earlier round judged is not done again unless the sample, the
 AKLR commit or the programs are others, and the report says which.
+
+A candidate that was judged and still needs something done (a measurement, a kernel, a person) keeps where it goes and
+the files that say what: each round copies on what the one before held, so the last one has all of them.
 """
 
 import json
@@ -31,6 +35,8 @@ from discover.flow.interface import JUDGED, Outcome
 
 SCHEMA = "discover-flow-next/1"
 MAY_CHANGE = ("aklr/plugins/", "tests/")  # where a kept change may lie
+# judged, and there is still something for somebody to do
+OPEN = ("to_measure", "kernel_target", "waits_for_person", "cannot_judge")
 NOBODY = ("discover.flow", "discover-flow@localhost")  # where the runner's checkout names no author
 
 
@@ -206,6 +212,36 @@ def _commit(context, directory, kept):
     return commit, measured
 
 
+def _files(context, stage, item):
+    """``{output: {"path", "sha256"}}`` of what ``stage`` left of one candidate."""
+    left = context.items(stage).get(item, {}).get("outputs", {}) if stage != "discover" else {}
+    return {
+        name: {"path": str(context.output(stage, name, item)), "sha256": held["sha256"]}
+        for name, held in left.items()
+    }
+
+
+def _copy_open(directory, entries):
+    """Copy under ``directory``/open the files of ``entries`` and name them from ``directory``."""
+    shutil.rmtree(directory / "open", ignore_errors=True)
+    copied = []
+    for entry in entries:
+        files = {}
+        for name, held in entry.get("files", {}).items():
+            source = Path(held["path"])
+            linked = source.is_symlink() or (
+                source.is_dir() and any(p.is_symlink() for p in source.rglob("*"))
+            )
+            if linked or state.digest(source) != held["sha256"]:
+                raise Refused(f"{source} is not what was left of {entry['candidate']}, or holds a link")
+            into = directory / "open" / f"{entry['round']}-{entry['candidate']}" / name / source.name
+            into.parent.mkdir(parents=True)
+            (shutil.copytree if source.is_dir() else shutil.copyfile)(source, into)
+            files[name] = {"path": into.relative_to(directory).as_posix(), "sha256": held["sha256"]}
+        copied.append(entry | ({"files": files} if files else {}))
+    return copied
+
+
 def _decided(context, decisions, round_):
     """What has been judged up to this round, one entry a candidate, and which of what was rolled back before this
     round did again, with what had changed."""
@@ -225,7 +261,10 @@ def _decided(context, decisions, round_):
             retried.append({"candidate": item, "round": entry["round"], "changed": changed})
         if decision["destination"] != "not_tried":
             said = {"candidate": item, "key": key_of(found[item]), "round": round_, "basis": now}
-            entries.append(said | {name: decision[name] for name in ("destination", "reason")})
+            said |= {name: decision[name] for name in ("destination", "reason")}
+            if said["destination"] in OPEN:
+                said["files"] = _files(context, decision["stage"], item)
+            entries.append(said)
     return entries + [e for e in before if e not in seen], retried
 
 
@@ -253,7 +292,7 @@ def write(context, complete):
             "target": {name: context.config[name] for name in ("workload", "concurrency", "goal")},
             "used": run["used"],
             "limits": context.config["limits"],
-            "decided": decided,
+            "decided": _copy_open(directory, decided),
             "not_tried": untried,
         }
         config = context.config | {"runner": str(directory / "runner.json")}
@@ -345,6 +384,14 @@ def _approved_tree(previous, said):
         raise Refused(f"{approved} is not the approved commit as it was checked out")
 
 
+def _from(directory, entry):
+    """``entry`` of the next.json in ``directory``, its files named by where they are."""
+    if "files" not in entry:
+        return entry
+    files = {name: held | {"path": str(directory / held["path"])} for name, held in entry["files"].items()}
+    return entry | {"files": files}
+
+
 def follow(previous, config, out, resume):
     """What the round in ``out`` takes over from the run in ``previous``; raises Refused where it may not start."""
     previous, out = Path(previous).resolve(), Path(out).resolve()
@@ -382,7 +429,8 @@ def follow(previous, config, out, resume):
         _approval(previous, said)
         _approved_tree(previous, said)
     state.write_json(taken, {"out": str(out)})
-    after = {name: said[name] for name in ("kind", "decided", "used")}
+    after = {name: said[name] for name in ("kind", "used")}
+    after["decided"] = [_from(previous / "next", entry) for entry in said["decided"]]
     after |= {"round": round_, "previous": str(previous), "sha256": run["next"]}
     after["raised"] = sorted(n for n, v in config["limits"].items() if v != said["limits"].get(n))
     if said["kind"] == "continue":
