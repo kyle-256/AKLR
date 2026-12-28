@@ -33,7 +33,7 @@ def main(tree, schema_path, axes, given, out, device):
             got = built.bind(inputs, json.loads(axes))()
             exchange.store(Path(out) / call, {name: got[name] for name in outputs})
     except (Exception, SystemExit) as error:  # whatever stops the kernel is what the result says of it
-        why = f"{type(error).__name__}{exchange.raised_at(error)}: {str(error)[:400]}"
+        why = f"{type(error).__name__}{exchange.raised_at(error)}: {exchange.shortened(str(error))}"
         (Path(out) / "error.json").write_text(json.dumps({"why": why}))
         raise SystemExit(1) from None
 

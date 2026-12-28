@@ -47,6 +47,15 @@ def raised_at(error):
     return f" at {Path(frames[-1].filename).name}:{frames[-1].lineno} ({(frames[-1].line or '')[:200]})"
 
 
+def shortened(text, most=600):
+    """``text`` with its middle left out where it is longer than ``most``: a compiler's error opens with the source and
+    says at its end what is wrong."""
+    if len(text) <= most:
+        return text
+    head = most // 3
+    return f"{text[:head]} [...] {text[head - most :]}"
+
+
 def store(directory, values):
     """Write ``values``, {name: a tensor or a JSON value}, into ``directory``, which is made."""
     import torch

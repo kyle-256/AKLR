@@ -285,3 +285,13 @@ def test_what_the_candidates_process_printed_stays_with_the_run(tmp_path, monkey
     said = [(tmp_path / f"candidate-{n}.log").read_text() for n in (1, 2)]
     assert said == ["said at 4\n", "said at 8\n"]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["candidate-1.log", "candidate-2.log"]
+
+
+def test_a_kernels_long_error_keeps_what_it_says_at_its_end(tmp_path, candidate):
+    schema, through = candidate(
+        "def run(*, a, b, trans_b, bias, out_dtype, out):\n"
+        "    raise RuntimeError('at 2:4:' + ' source line' * 200 + ' M is not a multiple of 192')\n"
+    )
+    with pytest.raises(crashes.CandidateFailed) as stopped:
+        outputs(schema, through, tmp_path / "scratch")
+    assert str(stopped.value).endswith("M is not a multiple of 192") and " [...] " in str(stopped.value)

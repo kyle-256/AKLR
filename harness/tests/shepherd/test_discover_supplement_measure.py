@@ -933,3 +933,16 @@ def test_every_row_is_there_when_the_card_cannot_even_be_set_up(tmp_path, monkey
     with pytest.raises(OSError, match="no space left"):
         measure.main([*words, "--out", str(tmp_path / "out")])
     assert [one["failed"] for one in rows_of(tmp_path)] == ["not_measured", "not_measured"]
+
+
+def test_a_long_error_keeps_what_it_says_at_its_end(tmp_path):
+    of_kernels(tmp_path, "a")
+
+    class Refusing(Steps):
+        def errors(self, entry, axes):
+            raise RuntimeError("at 2:4:" + " source line" * 200 + " M is not a multiple of 192")
+
+    measure.run(tmp_path / "plan", tmp_path / "out", Refusing(tmp_path), 1.0)
+    [result] = rows_of(tmp_path)
+    assert "at 2:4:" in result["why"] and result["why"].endswith("M is not a multiple of 192")
+    assert " [...] " in result["why"] and len(result["why"]) < 900

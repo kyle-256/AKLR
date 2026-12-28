@@ -53,7 +53,7 @@ sys.path.insert(0, str(SCRIPTS))
 from discover.patch import baseline_check  # noqa: E402
 from discover.supplement import compare, launches  # noqa: E402
 from discover.supplement import crash as crashes  # noqa: E402
-from discover.supplement.exchange import raised_at  # noqa: E402
+from discover.supplement.exchange import raised_at, shortened  # noqa: E402
 
 CHECK_FILE = Path(baseline_check.__file__)
 LAUNCHES_FILE = Path(launches.__file__)
@@ -440,7 +440,7 @@ def judge(entry, index, steps, least, native):
                 refused.append(f"nothing shows that the kernel reads the finer dtype of {', '.join(unread)}")
         said["speed"], written = steps.validate(entry, index)
     except Exception as error:  # one entry that cannot run does not take the card's other entries with it
-        said_of_it, crash = f"{type(error).__name__}{raised_at(error)}: {str(error)[:400]}", None
+        said_of_it, crash = f"{type(error).__name__}{raised_at(error)}: {shortened(str(error))}", None
         if isinstance(error, crashes.CandidateFailed):  # already what the candidate's process says of itself
             said_of_it, crash = str(error), error.crash
         why = "; ".join([*refused, said_of_it])

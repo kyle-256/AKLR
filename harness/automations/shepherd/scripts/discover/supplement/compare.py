@@ -171,7 +171,7 @@ def failed(out, log, code):
     crash = crashes.crash_of(code, log)
     try:
         with exchange.opened(out) as held:
-            raised = str(json.loads(exchange.read(held, "error.json", exchange.TEXT_LIMIT))["why"])[:700]
+            raised = str(json.loads(exchange.read(held, "error.json", exchange.TEXT_LIMIT))["why"])[:1200]
     except (OSError, ValueError, KeyError, TypeError):
         raised = None
     if crash:
