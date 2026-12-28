@@ -12,7 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
-from discover.patch import baseline_check, calls, chain, verify, write  # noqa: E402
+from discover.patch import baseline_check, calls, chain, handoff, verify, write  # noqa: E402
 
 CHECKED = {
     "served": {"verdict": "taken", "kernel_state": ["served"]},
@@ -460,3 +460,24 @@ def test_the_builders_get_what_the_writers_left_of_the_budget(tmp_path):
     assert left == {"requests": 6, "weighted_input_tokens": 60, "weights": weights}
     (tmp_path / "rows.json").write_text(json.dumps({"model_use": {"used": {"requests": 10}}}))
     assert chain.budget_left(tmp_path / "budget.json", tmp_path / "rows.json") is None
+
+
+def test_the_case_takes_the_start_command_that_the_sample_records(tmp_path):
+    recipes = tmp_path / "benchmarks/e2e_perf/recipes/Any/mi355x/sglang"
+    recipes.mkdir(parents=True)
+    launch = {"command": ["serve", "--of-the-recipe"], "env": {"A": "1"}}
+    (recipes / "serving.one.json").write_text(json.dumps({"launch": launch}))
+    listed, unlisted = "one/mi355x/sglang/8k1k", "two/mi355x/sglang/8k1k"
+    sampled = {"baseline": {"command": ["serve", "--as-sampled"]}}
+    said = handoff.server_of(tmp_path, {"workload": listed, "launch": sampled})
+    assert (said["command"], said["env"], said["command_of"]) == (
+        ["serve", "--as-sampled"],
+        {"A": "1"},
+        "sample",
+    )
+    said = handoff.server_of(tmp_path, {"workload": listed})
+    assert (said["command"], said["command_of"]) == (["serve", "--of-the-recipe"], "recipe")
+    # a model that no recipe of the tree has is started as its sample was
+    said = handoff.server_of(tmp_path, {"workload": unlisted, "launch": sampled})
+    assert said == {"recipe": None, "command": ["serve", "--as-sampled"], "env": {}, "command_of": "sample"}
+    assert handoff.server_of(tmp_path, {"workload": unlisted}) is None

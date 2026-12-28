@@ -543,7 +543,8 @@ def publish_server(server):
         runtime_context.get_context().set_server_args(server_args)
     except (Exception, SystemExit) as e:  # noqa: BLE001
         return {"published": False, "why": f"{type(e).__name__}: {e}"[:200]}
-    return {"published": True, "resolved": resolved, "from": server.get("recipe")}
+    said = {"published": True, "resolved": resolved, "from": server.get("recipe")}
+    return said | {"command_of": server.get("command_of")}
 
 
 def card_is_there(device, compute_units):

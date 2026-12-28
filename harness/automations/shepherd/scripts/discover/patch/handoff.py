@@ -550,19 +550,24 @@ def target_of(identifier, question, answer, stack, manifest, declined=None, aite
     } | ({"declined": True} if declined else {})
 
 
-def server_of(tree, workload):
-    """How the tree's recipe starts this workload's server; None unless the tree holds exactly one recipe for it."""
-    key, hardware, engine = (str(workload).split("/") + ["", "", ""])[:3]
+def server_of(tree, manifest):
+    """How the sample's server was started: the command of the measured launch as ``manifest`` records it, else that of
+    the tree's recipe for the workload where it holds exactly one. "env" is the recipe's: a card takes the sampled
+    environment from the manifest itself. None where neither gives a command."""
+    key, hardware, engine = (str(manifest.get("workload")).split("/") + ["", "", ""])[:3]
     found = sorted(
         Path(tree, "benchmarks/e2e_perf/recipes").glob(f"*/{hardware}/{engine}/serving.{key}.json")
     )
-    if len(found) != 1:
+    recipe = found[0] if len(found) == 1 else None
+    launch = (json.loads(recipe.read_text()).get("launch") or {}) if recipe else {}
+    sampled = ((manifest.get("launch") or {}).get("baseline") or {}).get("command")
+    if not (command := sampled or launch.get("command")):
         return None
-    launch = json.loads(found[0].read_text()).get("launch") or {}
     return {
-        "recipe": found[0].relative_to(tree).as_posix(),
-        "command": launch.get("command"),
+        "recipe": recipe.relative_to(tree).as_posix() if recipe else None,
+        "command": command,
         "env": launch.get("env") or {},
+        "command_of": "sample" if sampled else "recipe",
     }
 
 
@@ -630,7 +635,7 @@ def main(argv=None):
     sources = ((inputs.get("sources") or {}).get("aiter") or {}).get("root")
     device = {"arch": args.arch or arch_of(args.tree, hardware), "hardware": hardware}
     records = read_by_hand(args.verified, args.pack, args.tree)
-    server = server_of(args.tree, manifest.get("workload"))
+    server = server_of(args.tree, manifest)
     out = Path(args.out)
     out.mkdir(parents=True)
     index = []
