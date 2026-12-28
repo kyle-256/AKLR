@@ -3,6 +3,7 @@ kernel of AKLR's through a torch operator, or a sign that the tree is not the sa
 which, not the kernel's name."""
 
 import json
+import subprocess
 
 import capture
 import check
@@ -35,6 +36,12 @@ def tree(tmp_path, monkeypatch):
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"kernel": {"entry_point": "main", "sources": [SOURCE]}}))
     monkeypatch.setattr(ev.binding, "Binder", NoAklr)
+    # the check imports a tree only as a clean checkout at the declared commit (discover/trusted_tree.py)
+    git = ["git", "-C", str(tmp_path / "tree"), "-c", "user.name=test", "-c", "user.email=test@invalid"]
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "tree"]):
+        subprocess.run(git + command, check=True, capture_output=True)
+    head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout
+    monkeypatch.setenv("DISCOVER_BASE_COMMIT", head.strip())
     return tmp_path / "tree"
 
 
