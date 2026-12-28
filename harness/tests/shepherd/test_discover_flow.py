@@ -143,7 +143,7 @@ def test_the_card_stage_asks_for_the_number_of_cards_the_sample_was_taken_with(t
 
     def facts(config):
         config = {"sample": "s-0", "workload": "w", "concurrency": 1} | config
-        return Preflight().run(SimpleNamespace(config=config, samples=None), tmp_path).facts
+        return Preflight().run(SimpleNamespace(config=config, samples=None, rehearsal=True), tmp_path).facts
 
     (kept / "plan.json").write_text('{"gpus": 1}')
     assert facts({})["gpus"] == facts({"gpus": 1})["gpus"] == 1
@@ -174,6 +174,22 @@ def test_the_card_stage_asks_for_the_number_of_cards_the_sample_was_taken_with(t
         with pytest.raises(Asked if found else Stop):
             Card()._on_a_machine(context, tmp_path, tmp_path / f"machine-{go}", ["run"], tmp_path)
     assert asked == [1]
+
+
+def test_a_real_run_stops_at_once_where_a_later_stage_has_nothing_to_run_on(tmp_path):
+    from discover.flow.interface import Stop
+    from discover.flow.stages.preflight import Preflight
+
+    (tmp_path / "image/rootfs").mkdir(parents=True)
+    (tmp_path / "image/config.json").write_text("{}")
+    check = {"gate": ["gate"], "image": str(tmp_path / "image")}
+    for runner, reason in (
+        ({"programs": {"card": ["run"]}}, "check_not_configured"),
+        ({"programs": {}, "check": check}, "not_connected"),
+    ):
+        with pytest.raises(Stop) as refused:  # nothing else of the context is read
+            Preflight().run(SimpleNamespace(rehearsal=False, runner=runner), tmp_path)
+        assert refused.value.reason == reason
 
 
 def test_why_the_machine_program_stopped_is_kept(tmp_path):

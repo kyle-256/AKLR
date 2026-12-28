@@ -7,6 +7,7 @@ from pathlib import Path
 from discover import intake, new_sample, registry
 from discover.flow import state
 from discover.flow.interface import Done, Stage, Stop
+from discover.flow.stages.patch import check_faults
 
 
 def kept_cards(entry):
@@ -30,10 +31,21 @@ def cards_of_the_run(config, cards):
     return cards
 
 
+def connected(runner):
+    """Stops where ⑥ or ⑧ would have nothing to run on: said before any model or machine is asked for."""
+    if faults := check_faults(runner):
+        raise Stop("check_not_configured", 'reading the runner\'s "check"', "; ".join(faults))
+    if not runner["programs"].get("card"):
+        why = "the runner's configuration names no card program"
+        raise Stop("not_connected", "reading the runner's programs", why)
+
+
 class Preflight(Stage):
     name, label = "preflight", "①"
 
     def run(self, context, out):
+        if not context.rehearsal:
+            connected(context.runner)
         config = context.config
         try:
             if config["sample"] != "new":
