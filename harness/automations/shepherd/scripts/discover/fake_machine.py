@@ -63,6 +63,8 @@ class Provider:
         left = max(1.0, job["deadline"] - time.time())
         if self.mode == "stop-fails":
             left += LINGERS
+        if self.mode == "hangs":
+            left += 30  # the caller's limit is what is to end it, however late the caller looks
         wrapped = [sys.executable, "-c", WRAPPER, str(ended), str(left), *command]
         with (self.state / "log").open("ab") as log:
             env = run.quiet_environment()
