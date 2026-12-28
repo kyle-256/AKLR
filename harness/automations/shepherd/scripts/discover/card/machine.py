@@ -116,6 +116,7 @@ CREDENTIAL_FILES = (
 TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # the seconds a step may take; the runner's deadline for the whole job ends it sooner
 INSTALL_S, FETCH_S, CARD_S, MEASURE_S, SHORT_S = 1800, 900, 3600, 7200, 300
+COLLECT_S = 1  # how often what has ended below this program is collected while a step runs
 LIVE_S = 30  # how often the end of the server log being written is put where whoever looks may read it
 SERVED, UNCHECKED = "wired_served", "wired_numbers_unchecked"
 # of the server without a change, what one with it is held against
@@ -325,6 +326,32 @@ def below(kept):
     return found
 
 
+def collect(ours):
+    """Collects the processes right below this one that have ended, those of ``ours`` left to who started them."""
+    for entry in os.listdir("/proc"):
+        if entry.isdigit() and int(entry) not in ours:
+            try:
+                state, parent = Path("/proc", entry, "stat").read_text().rsplit(")", 1)[1].split()[:2]
+                if state == "Z" and int(parent) == os.getpid():
+                    os.waitpid(int(entry), os.WNOHANG)
+            except (OSError, ValueError, IndexError):
+                continue
+
+
+def waited(process, seconds, kept):
+    """``process`` to its end, or 124 after ``seconds``. What ends below this program meanwhile is collected at once: a
+    server's helpers outlive it and come here, the subreaper, and a group that holds one which ended and was not
+    collected is still there to whoever stops the server, who then waits the whole grace."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            return process.wait(timeout=max(0, min(COLLECT_S, end - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= end:
+                return 124
+        collect(kept | {process.pid})
+
+
 def sweep(kept):
     """Ends what a step left below this process: a server or a helper of it that left the group it was started in."""
     for _ in range(50):
@@ -430,9 +457,7 @@ class Machine:
                 start_new_session=True,
             )
             try:
-                code = process.wait(timeout=seconds)
-            except subprocess.TimeoutExpired:
-                code = 124
+                code = waited(process, seconds, kept)
             finally:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)  # the group it was started in, and no other

@@ -613,6 +613,48 @@ keeper.kill()
     assert done.returncode == 0, done.stdout + done.stderr
 
 
+# a step that starts a server with a helper in its group and stops it the way the benchmarks do (utils.server.stop)
+STOPS_A_SERVER = """
+import os, signal, subprocess, sys, time
+helper = "[sys.executable, '-c', 'import time; time.sleep(60)']"
+server = f"import subprocess, sys, time; subprocess.Popen({helper}); time.sleep(60)"
+server = subprocess.Popen([sys.executable, "-c", server], start_new_session=True)
+time.sleep(1)
+began = time.monotonic()
+os.killpg(server.pid, signal.SIGTERM)
+while time.monotonic() - began < 30:
+    server.poll()
+    try:
+        os.killpg(server.pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.1)
+print("STOPPED", time.monotonic() - began, flush=True)
+"""
+
+
+def test_a_server_stopped_inside_a_step_is_gone_at_once(tmp_path):
+    """The helper outlives the server and comes to this program, the subreaper. Left uncollected until the step ends,
+    it would hold the server's group, and whoever stops a server would wait its whole grace."""
+    script = f"""
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("card_machine", {str(CARD / "machine.py")!r})
+machine = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(machine)
+machine.subreaper()
+made = machine.Machine.__new__(machine.Machine)
+made.base, made.out, made.env = Path({str(tmp_path / "base")!r}), Path({str(tmp_path / "out")!r}), dict(os.environ)
+made.base.mkdir()
+made.out.mkdir()
+print(made.run("stop", [sys.executable, "-c", {STOPS_A_SERVER!r}], 120))
+"""
+    done = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True, timeout=90)
+    assert done.returncode == 0, done.stdout + done.stderr
+    took = float(done.stdout.split("STOPPED ")[1].split()[0])
+    assert took < 10, done.stdout
+
+
 def test_calls_served_count_only_where_the_patch_was_in(tmp_path):
     ranks = {"0": {"served": {"a@1": 2}}, "1": {"served": {"a@1": 3, "b@1": 9}}}
     verdict = {"contract": "a@1", "ranks": {"P": ranks, "N": ranks, "F": ranks, "S": ranks}}
