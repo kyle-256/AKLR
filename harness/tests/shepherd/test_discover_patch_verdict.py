@@ -3,6 +3,7 @@ nothing from facts that are incomplete, speak of another call or name code the p
 
 import ast
 import json
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -315,3 +316,29 @@ def test_only_the_engine_s_own_refusal_counts_as_unpublished_config():
     assert not unpublished(raised_at("/x/aklr/plugins/sglang/route.py", text))
     assert not unpublished(raised_at(engine, "unknown config leaf"))
     assert publish_server(None) == {"published": False, "why": verdict.NO_COMMAND}
+
+
+# a process of its own: what stands in for the card replaces torch's functions for good
+STOOD_IN = """
+import ast, sys, types
+
+sys.path.insert(0, sys.argv[1])
+import torch
+from discover.patch import built_call
+
+source = ast.parse(open(sys.argv[2]).read())
+picked = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == "card_is_there"]
+space = {"types": types, "built_call": built_call}
+exec(compile(ast.Module(picked, []), "verify_in_image", "exec"), space)
+space["card_is_there"]({"arch": "gfx950", "hardware": "a card"}, 64)
+print(torch._C._cuda_getCurrentRawStream(0), torch.cuda.get_device_name(0))
+"""
+
+
+def test_a_compiled_call_that_asks_for_the_current_stream_is_answered_without_a_card():
+    pytest.importorskip("torch")
+    patch = Path(verdict.__file__).parent
+    argv = [sys.executable, "-B", "-c", STOOD_IN, str(patch.parents[1]), str(patch / "verify_in_image.py")]
+    done = subprocess.run(argv, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "0 a card"

@@ -58,6 +58,20 @@ def per_group_quant(x, branch):
     out = torch.ops.aiter.per_token(x)
     return torch.ops.aiter.smooth(out) if branch == 2 else out
 """
+# AITER's guard, which is imported under two names, each with switches of its own
+GUARD = """
+switches = {"python_ops": False, "host_scalars": False}
+
+
+def run_python_ops_for_real(enabled):
+    previous, switches["python_ops"] = switches["python_ops"], enabled
+    return previous
+
+
+def run_host_scalar_ops_for_real(enabled):
+    previous, switches["host_scalars"] = switches["host_scalars"], enabled
+    return previous
+"""
 CHECK = """
 import json, sys
 from types import SimpleNamespace
@@ -73,6 +87,13 @@ from aiter import ops
 
 
 def run(x):
+    python_ops = sys.modules["aiter.jit.utils.torch_guard"].switches["python_ops"]
+    if python_ops and said["stops"]:
+        raise RuntimeError("no ROCm-capable device is detected")
+    if python_ops and said["sized"]:  # a body that first works out a size on the host, as one does before a matmul
+        if not sys.modules["torch_guard"].switches["host_scalars"]:
+            raise TypeError("Unable to cast NoneType to C++ type")
+        torch.tanh(x)
     for branch in said["routed_branches"]:
         ops.per_group_quant(x, branch)
     if said["direct"]:
@@ -82,21 +103,31 @@ def run(x):
 
 
 contract = SimpleNamespace(contract_id="c@1", baseline=SimpleNamespace(baseline=run))
-print(json.dumps(baseline_check(contract, {"x": torch.ones(2, 2)}, said["sample"])))
+found = baseline_check(contract, {"x": torch.ones(2, 2)}, said["sample"])
+guards = [sys.modules[n] for n in ("torch_guard", "aiter.jit.utils.torch_guard")]
+print(json.dumps(found | {"left_on": [k for one in guards for k, on in one.switches.items() if on]}))
 """
 
 
 @pytest.fixture
 def check(tmp_path):
     pytest.importorskip("torch")
-    plugin = tmp_path / "aiter/plugin"
+    plugin, utils = tmp_path / "aiter/plugin", tmp_path / "aiter/jit/utils"
     plugin.mkdir(parents=True)
-    (tmp_path / "aiter/__init__.py").write_text("")
+    utils.mkdir(parents=True)
+    (tmp_path / "aiter/__init__.py").write_text(
+        "import torch_guard\nfrom aiter.jit.utils import torch_guard as _\n"
+    )
+    for package in (utils.parent, utils):
+        (package / "__init__.py").write_text("")
+    for guard in (tmp_path / "torch_guard.py", utils / "torch_guard.py"):
+        guard.write_text(GUARD)
     (plugin / "__init__.py").write_text(PLUGIN)
     (tmp_path / "aiter/ops.py").write_text(OPS)
 
-    def run(sample, branches=(0,), open=True, direct=False):
+    def run(sample, branches=(0,), open=True, direct=False, sized=False, stops=False):
         said = {"sample": sample, "routed_branches": branches, "open": open, "direct": direct}
+        said |= {"sized": sized, "stops": stops}
         done = subprocess.run(
             [sys.executable, "-B", "-c", CHECK, str(SCRIPTS), str(tmp_path), json.dumps(said)],
             capture_output=True,
@@ -186,3 +217,23 @@ def test_an_operator_is_named_as_a_profiler_names_it(check):
     """A dispatch mode says aten::add.Tensor where the sample, from a profiler, says aten::add."""
     said = check(handoff.native_of([record(0, 0, "aten::add"), record(1, 0, "aten::mm")]), branches=[])
     assert said["status"] == "same", said
+
+
+def test_a_size_worked_out_on_the_host_lets_the_body_run_on(check):
+    said = check(handoff.native_of([record(0, 0, "aten::tanh")]), branches=[], sized=True)
+    assert said["status"] == "same", said
+    assert "stopped" not in said and not said["left_on"]
+
+
+def test_what_a_pass_that_stopped_did_not_run_is_not_said_to_be_absent(check):
+    said = check(handoff.native_of([record(0, 0, "aten::tanh")]), branches=[], stops=True)
+    assert said["status"] == "unchecked", said
+    assert said["why"].startswith("a pass stopped with RuntimeError: no ROCm-capable device")
+    assert "the Baseline does not run aten::tanh" in said["why"]
+    assert not said["left_on"]
+
+
+def test_a_pass_that_stopped_is_said_where_the_other_saw_everything(check):
+    said = check(handoff.native_of([record(0, 0, "aten::mm")]), branches=[], stops=True)
+    assert said["status"] == "same", said
+    assert "no ROCm-capable device" in said["stopped"]

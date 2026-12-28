@@ -5,7 +5,10 @@ Both sides are read at one level, the operator nearest each kernel, and by one n
 (without the overload). AITER routes some operators through a provider
 (``aiter_routed::x``), one custom op whose body no dispatch mode sees into. ``open_routed``, called before AITER is
 imported, has these run as plain functions while a check is on. What launched inside one has to be the same on both
-sides, its name alone says nothing, and a check in which one ran whole is unchecked."""
+sides, its name alone says nothing, and a check in which one ran whole is unchecked.
+
+The Baseline is run without and with AITER's Python bodies. A pass that stops is said ("stopped"), and then nothing is
+concluded from what was not seen: the check is unchecked where it would have said the two differ."""
 
 import functools
 import importlib.abc
@@ -18,6 +21,8 @@ else:  # beside the other files of the check inside the image
     import built_call
 
 ROUTED = "aiter_routed::"
+# AITER's guard is imported under both of these names, each a module with switches of its own; compiled ops take the first
+GUARDS = ("torch_guard", "aiter.jit.utils.torch_guard")
 # operators that only look at a tensor differently: not what computes
 VIEWS = {
     f"aten::{n}"
@@ -115,6 +120,22 @@ def open_routed():
         sys.meta_path.insert(0, _Opening())
 
 
+def host_scalars_run(enabled):
+    """A scalar an AITER op works out on the host, a padded size say, has no value to give on a fake tensor: while this
+    is on the op's function runs and gives it. Returns what puts the switches back."""
+    switched = []
+    for name in GUARDS:
+        switch = getattr(sys.modules.get(name), "run_host_scalar_ops_for_real", None)
+        if switch is not None:
+            switched.append((switch, switch(enabled)))
+
+    def restore():
+        for switch, previous in switched:
+            switch(previous)
+
+    return restore
+
+
 def baseline_check(contract, call_args, sample):
     """Whether the contract's Baseline, which every kernel is compared with, runs what the sample ran. Only "same"
     allows kernel work: a kernel as accurate as another implementation may be less accurate than the engine's."""
@@ -138,6 +159,7 @@ def baseline_check(contract, call_args, sample):
     passes, failed = [], []
     for bodies in (False, True):
         previous = built_call.bodies_run(bodies)
+        restore = host_scalars_run(bodies)
         ran.clear()
         _state.inside = []
         try:
@@ -152,8 +174,11 @@ def baseline_check(contract, call_args, sample):
             _state.inside = None
             if previous is not None:
                 built_call.bodies_run(previous)
+            restore()
     if not passes:
         return said | {"status": "unchecked", "why": f"the Baseline cannot run here: {failed[0]}"[:200]}
+    if failed:
+        said["stopped"] = failed[0][:300]
     every = [seen for one in passes for seen in one]
     said["baseline_ops"] = sorted({op for op, _ in every if not op.startswith(ROUTED)} - VIEWS)
     whole = sorted({op for op, _ in every if op.startswith(ROUTED)})
@@ -178,6 +203,9 @@ def baseline_check(contract, call_args, sample):
             wrong.append(f"inside {name} the Baseline does not run {', '.join(lacking)}")
         if more:
             wrong.append(f"inside {name} the Baseline also runs {', '.join(more)}")
+    if wrong and failed:
+        why = f"a pass stopped with {said['stopped']}; as far as it was followed, {'; '.join(wrong)}"
+        return said | {"status": "unchecked", "why": why[:600]}
     if wrong:
         return said | {"status": "differs", "why": "; ".join(wrong)}
     if not wanted or sample.get("launches_without_an_operator") or len(wanted) < len(given):

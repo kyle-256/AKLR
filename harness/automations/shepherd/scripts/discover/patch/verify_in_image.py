@@ -573,6 +573,8 @@ def card_is_there(device, compute_units):
     torch.cuda.get_device_properties = lambda device=None: card
     torch.cuda.get_device_capability = lambda device=None: (major, minor)
     torch.cuda.get_device_name = lambda device=None: card.name
+    # AITER takes the current stream as a raw handle before a compiled call, also one that only works out a size
+    torch._C._cuda_getCurrentRawStream = lambda device=None: 0
     # a fake tensor on a card there is would open a real one
     from torch._subclasses import fake_tensor
 
