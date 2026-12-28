@@ -3,12 +3,14 @@
     python3 -I plan.py --tree AKLR --reviewed FILE --out NEW_DIR [--chain OUT]
         [--schemas DIR --site CONTRACT=module.Class.method ...] [--server case.json] [--tokens N,N]
         [--measured DIR] [--concurrency N] [--settle SECONDS] [--glue FAR] [--every N] [--compared N] [--image-env config.json]
+        [--review-record FILE ...]
 
 Two kinds of change go on a card, in one plan or each in its own:
 
 - a patch of the plugins, from ``OUT``, what patch/chain.py wrote. It has to apply, change the plugins and their tests
   alone, have passed its tests with no unheld double, have been found "taken" without a card with its numbers matching,
-  and hold no number that the question and the engine disagree on.
+  and hold no number that the question and the engine disagree on. Where the check without a card decided nothing
+  ("undecided") a review record of the patch, ``--review-record``, may stand for it (README.md).
 - schema files with their measurements and no change of code, from ``DIR``, what supplement/measure.py wrote: the files
   it suggests, under accepted/. ``--site`` names the function whose route asks each contract. A file that the tree
   already has may differ from it in its measurements alone.
@@ -44,6 +46,9 @@ WORDS = "model kernel batch token layer weight cache stream shard node graph ten
 # prompts of set token counts: ids any tokenizer of a large model knows
 IDS = range(100, 30000)
 MOST_SIZES, LARGEST = 8, 65536
+# what a review record says, and what it has to say for a patch the check decided nothing about to get a card
+RECORD = ("patch_sha256", "reviewer", "conclusion", "cause", "why")
+CARRIED = {"conclusion": "verify_on_card", "cause": "check_environment"}
 
 
 def read(path):
@@ -84,13 +89,49 @@ def patch_faults(tree, patch):
     return faults
 
 
+def review_records(paths):
+    """{sha256 of a patch: the review records of it}. A file that is no record stops the plan."""
+    records = {}
+    for path in paths:
+        try:
+            said = read(path)
+        except ValueError:
+            said = None
+        if not isinstance(said, dict) or not all(
+            isinstance(said.get(k), str) and said[k].strip() for k in RECORD
+        ):
+            raise SystemExit(f"{path} is not a review record: it needs {', '.join(RECORD)}")
+        records.setdefault(said["patch_sha256"], []).append({k: said[k] for k in RECORD})
+    return records
+
+
+def verdict_faults(verdict, records):
+    """(what the check without a card leaves against a patch, the review record that stood for the check). A record
+    stands for a check that decided nothing, and for no other."""
+    found, status = verdict.get("verdict"), (verdict.get("numbers") or {}).get("status")
+    if found == "taken" and status == "match":
+        return [], None
+    if found == "taken":
+        return [f"without a card its numbers were not found to match: {status or 'not compared'}"], None
+    if found != "undecided" or status == "differ":
+        return [f"without a card its call was not found taken: {found or 'not checked'}"], None
+    why = verdict.get("why") or "no reason given"
+    if not records:
+        return [f"nothing was decided without a card ({why}) and no review record is of this patch"], None
+    for record in records:
+        if record["conclusion"] != CARRIED["conclusion"]:
+            return [f"a review record of this patch says {record['conclusion']}"], None
+        if record["cause"] != CARRIED["cause"]:
+            return [
+                f"a review record puts it down to {record['cause']}, not to the environment of the check"
+            ], None
+    return [], records[0] | {"check_said": why}
+
+
 def question_faults(row, handed, verdict):
-    """What keeps a question off a card by what the chain found of it. What was not found keeps it off too."""
+    """What keeps a question off a card by what the chain found of it, beside the verdict of the check. What was not
+    found keeps it off too."""
     faults = []
-    if (found := verdict.get("verdict")) != "taken":
-        faults.append(f"without a card its call was not found taken: {found or 'not checked'}")
-    if (status := (verdict.get("numbers") or {}).get("status")) != "match":
-        faults.append(f"without a card its numbers were not found to match: {status or 'not compared'}")
     tests = row.get("tests") or {}
     if tests.get("exit") != 0:
         faults.append("its tests did not pass")
@@ -107,7 +148,7 @@ def target_of(site):
     return f"{site['file'].removesuffix('.py').replace('/', '.')}.{site['function']}"
 
 
-def patch_questions(chain, tree, reviewed):
+def patch_questions(chain, tree, reviewed, records):
     """{id: what the plan says of the question}, {sha256: patch file}, the servers the sample ran."""
     questions, patches, servers = {}, {}, []
     for row in read(chain / "summary.json")["rows"]:
@@ -133,10 +174,12 @@ def patch_questions(chain, tree, reviewed):
             said["refused"] = ["no patch was written"]
             continue
         said["patch"] = sha256(patch.read_bytes())
-        said["refused"] = patch_faults(tree, patch) + question_faults(row, handed, verdict)
+        undecided, review = verdict_faults(verdict, records.get(said["patch"], []))
+        said["refused"] = patch_faults(tree, patch) + undecided + question_faults(row, handed, verdict)
         if said["patch"] not in reviewed:
             said["refused"].append("no reviewer passed this patch")
         if not said["refused"]:
+            said |= {"review": review} if review else {}
             patches[said["patch"]] = patch
             servers.append(case["server"])
     return questions, patches, servers
@@ -291,6 +334,7 @@ def main(argv=None):
     for name in ("chain", "schemas", "server", "measured", "image-env"):
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--site", action="append", default=[], metavar="CONTRACT=module.Class.method")
+    parser.add_argument("--review-record", action="append", default=[], type=Path, metavar="FILE")
     parser.add_argument("--tokens", default="")
     parser.add_argument("--concurrency", type=int, default=48)
     parser.add_argument("--settle", type=float, default=3.0)
@@ -306,7 +350,8 @@ def main(argv=None):
     reviewed = {line.split()[0] for line in args.reviewed.read_text().splitlines() if line.strip()}
     if args.chain:
         base = read(args.chain / "summary.json")["base"]
-        questions, patches, servers = patch_questions(args.chain.resolve(), tree, reviewed)
+        records = review_records(args.review_record)
+        questions, patches, servers = patch_questions(args.chain.resolve(), tree, reviewed, records)
     else:
         base = git(tree, "rev-parse", "HEAD").stdout.strip()
         questions, patches, servers = {}, {}, []
@@ -355,8 +400,8 @@ def main(argv=None):
         "sizes_left_out": left,
         "passes": 2,
         "limit": 100,
-        # arm S: of the calls of one function at one set of input shapes, one in "shadow_every" is compared, the first
-        # included, "shadow_calls" of them at the most; "shadow_total" of one process
+        # arm S, for each request, function and set of input shapes: the first call is compared, after it one in
+        # "shadow_every", "shadow_calls" of them at the most; "shadow_total" beyond the first ones in one process
         "shadow_every": args.every,
         "shadow_calls": args.compared,
         "shadow_total": 96,
@@ -369,7 +414,8 @@ def main(argv=None):
     }
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")
     for name, question in questions.items():
-        print(name, "on a card" if not question["refused"] else f"refused: {'; '.join(question['refused'])}")
+        card = "on a card by a person's review" if question.get("review") else "on a card"
+        print(name, card if not question["refused"] else f"refused: {'; '.join(question['refused'])}")
     shared = sum("alone" not in group for group in groups)
     print(f"{shared} server groups, {len(groups) - shared} more for a question alone")
     if left:

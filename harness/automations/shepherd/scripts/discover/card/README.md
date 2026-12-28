@@ -28,8 +28,9 @@ verdict.
 A patch:
 
 - changes `aklr/plugins/` and `tests/` alone, and makes no link, rename or copy;
-- was found "taken" without a card with its numbers matching, and neither the question nor the patch carries a number of
-  its own where the engine has one of the call's;
+- was found "taken" without a card with its numbers matching, or the check decided nothing about it and a review record
+  of it says so (below); one found "not_taken" never gets a card;
+- carries no number of its own where the engine has one of the call's, and neither does the question;
 - passed its tests, with no test double that nothing held to the op's contract.
 
 Schema files:
@@ -41,6 +42,21 @@ Schema files:
 Every patch and every schema file needs its sha256 in the reviewer's list. The server is the one the handed-over
 questions name, or that of `--server`, a `case.json` of the sample; there is one sample a plan. The requests, the sizes,
 every setting and the thresholds are written into the plan, which is not changed once a server ran.
+
+### A patch the check without a card decided nothing about
+
+The check can end "undecided" because of where it ran and not because of the patch. A person who read the patch may
+record that, one JSON file a record, and pass it with `--review-record FILE`:
+
+```json
+{"patch_sha256": "<sha256 of plugin.patch>", "reviewer": "<who>", "conclusion": "verify_on_card",
+ "cause": "check_environment", "why": "<why nothing could be decided without a card>"}
+```
+
+All five are needed. Any other conclusion or cause keeps the patch off the card, and so does a record of another sha256:
+a patch changed by a byte is reviewed again. A record stands for the check alone: "not_taken", numbers that differ,
+constants, tests and the reviewer's list count as without it. `plan.json` and `judge.json` carry the record with what the
+check itself said, and the outcome says that the question was undecided without a card and went on one by that review.
 
 ## The servers
 
@@ -66,11 +82,14 @@ The requests are the same for every server: prompts of words, one of token ids f
 
 ## The numbers
 
-In arm S some calls run twice. At each set of input shapes one call in `--every` (7) does, the first included,
-`--compared` (6) of them at the most: a model calls such a function once a layer with the same shapes, so the first
-calls alone would be its first layers, and a step that shares no factor with the number of layers reaches others.
-Such a call runs with AKLR serving the contract under test, then with it handed back. The engine gets the second result, and every other call of the group's contracts is handed back too, so the
-server has to answer as N did. Which calls run twice depends on shapes and order alone, which the ranks of a model share.
+In arm S some calls run twice, counted apart for each request, function and set of input shapes: the first such call
+always does, and after it one in `--every` (7), `--compared` (6) of them at the most, while the process has compared
+fewer than 96 beyond the first ones. The judging is by request, so no request is left without a shape it ran. A model
+calls such a function once a layer with the same shapes, so the first calls alone would be its first layers, and a step
+that shares no factor with the number of layers reaches others. Such a call runs with AKLR serving the contract under
+test, then with it handed back. The engine gets the second result, and every other call of the group's contracts is
+handed back too, so the server has to answer as N did. Which calls run twice depends on the request, shapes and order
+alone, which the ranks of a model share.
 
 `shadow.py` judges the saved calls on the card afterwards. First, of every compared call, what the function returned
 with AKLR serving is held to what it returned without: the relative L2 of a floating tensor and the share of differing

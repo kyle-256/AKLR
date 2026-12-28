@@ -460,7 +460,11 @@ def test_an_engine_that_is_not_the_same_twice_is_not_judged_by_bits(world):
     [
         ({}, False, "no reviewer passed this patch"),
         ({"holds": ["constants"]}, True, "a number that was not read"),
-        ({"checked": {"verdict": "undecided", "numbers": {"status": "unchecked"}}}, True, "not found taken"),
+        (
+            {"checked": {"verdict": "undecided", "numbers": {"status": "unchecked"}}},
+            True,
+            "nothing was decided",
+        ),
         ({"checked": {"verdict": "taken"}}, True, "numbers were not found to match"),
         ({"tests": 1}, True, "its tests did not pass"),
         ({"unheld": ["tests/test_decode_q1.py"]}, True, "nothing held to the op's contract"),
@@ -1021,16 +1025,79 @@ def test_compared_calls_reach_past_the_first_layers():
     spec = importlib.util.spec_from_file_location("card_probe_alone", CARD / "probe" / "card_probe.py")
     probe = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(probe)
-    recorder = probe.Recorder({"shadow": {"every": 7, "calls": 3, "total": 5}})
+    recorder = probe.Recorder({"shadow": {"every": 7, "calls": 3, "total": 3}})
 
-    def compared(name, rows, calls):
-        return [n for n in range(calls) if recorder.chosen(name, (torch.zeros(rows, 2),), {})]
+    def compared(request, name, rows, calls):
+        return [n for n in range(calls) if recorder.chosen(request, name, (torch.zeros(rows, 2),), {})]
 
-    # one function at one set of shapes: each seventh call, the first included, and no more than asked
-    assert compared("moe", 16, 40) == [0, 7, 14]
-    # other shapes are counted apart, and one process compares no more than "total" calls
-    assert compared("moe", 1, 40) == [0, 7]
-    assert compared("score", 16, 40) == []
+    # one request, function and set of shapes: the first call, then each seventh, and no more than asked
+    assert compared("0", "moe", 16, 40) == [0, 7, 14]
+    # other shapes are counted apart, and no more than "total" calls are compared beyond the first ones
+    assert compared("0", "moe", 1, 40) == [0, 7]
+    # the judging is by request: every one has its first call of each shape, however many were compared before
+    assert compared("1", "moe", 16, 40) == [0]
+    assert compared("load", "score", 16, 40) == [0]
+    # a second pass of a request goes on counting where the first ended
+    assert compared("1", "moe", 16, 1) == []
+
+
+def review(world, patch_file, **changed):
+    """A person's record of the patch, and the words that give it to plan.py."""
+    said = {
+        "patch_sha256": hashlib.sha256(patch_file.read_bytes()).hexdigest(),
+        "reviewer": "a-reviewer",
+        "conclusion": "verify_on_card",
+        "cause": "check_environment",
+        "why": "the check has no such engine to import",
+    }
+    record = world / "review.json"
+    record.write_text(json.dumps({k: v for k, v in (said | changed).items() if v is not None}))
+    return ("--review-record", record)
+
+
+NOTHING_DECIDED = {"verdict": "undecided", "why": "the check cannot import the engine here"}
+
+
+@pytest.mark.parametrize(
+    ("record", "sample", "said"),
+    [
+        (None, {}, "no review record is of this patch"),
+        ({"patch_sha256": "0" * 64}, {}, "no review record is of this patch"),
+        ({"conclusion": "do_not_verify"}, {}, "says do_not_verify"),
+        ({"cause": "patch"}, {}, "puts it down to patch"),
+        ({"reviewer": None}, {}, "is not a review record"),
+        ({}, {"checked": {"verdict": "not_taken"}}, "not found taken: not_taken"),
+        ({}, {"checked": NOTHING_DECIDED | {"numbers": {"status": "differ"}}}, "not found taken"),
+        ({}, {"holds": ["constants"]}, "a number that was not read"),
+        ({}, {"tests": 1}, "its tests did not pass"),
+    ],
+    ids=[
+        "no record",
+        "another patch",
+        "says no",
+        "the patch's fault",
+        "no reviewer",
+        "not taken",
+        "numbers differ",
+        "constants",
+        "tests",
+    ],
+)
+def test_a_review_record_stands_for_an_undecided_check_and_nothing_else(world, record, sample, said):
+    chain, patch = chain_of(world, route(), **{"checked": NOTHING_DECIDED} | sample)
+    done, _ = planned(world, chain, patch, words=() if record is None else review(world, patch, **record))
+    assert done.returncode != 0 and said in done.stdout + done.stderr, done.stdout + done.stderr
+
+
+def test_a_reviewed_patch_goes_on_a_card_and_the_outcome_says_by_whose_review(world):
+    chain, patch = chain_of(world, route(), checked=NOTHING_DECIDED)
+    done, plan = planned(world, chain, patch, words=review(world, patch))
+    assert done.returncode == 0 and "on a card by a person's review" in done.stdout, done.stdout + done.stderr
+    record = json.loads((plan / "plan.json").read_text())["questions"]["decode-q1"]["review"]
+    assert record["reviewer"] == "a-reviewer" and record["check_said"] == NOTHING_DECIDED["why"]
+    _, why, runs = checked(world, plan)
+    assert json.loads((runs / "judge.json").read_text())["decode-q1"]["review"] == record
+    assert why.startswith("undecided without a card: on a card by the review of a-reviewer"), why
 
 
 def test_a_layout_is_undone_whichever_it_is():

@@ -10,8 +10,8 @@ starting), so that the driver can say which request a call belongs to. Each proc
 "out": first what it wrapped, then one line a call.
 
 "shadow": {"dir": directory, "contracts": {target: the contracts compared in it}, "hand_back": [contracts], "every":
-one call in this many is compared, counted per function and set of input shapes, the first included, "calls": how many
-of one function at one set of shapes at the most, "total": how many of one process, "ranks": the ranks whose compared
+counted per request, function and set of input shapes, the first call is compared and after it one in this many, "calls":
+how many of them at the most, "total": how many beyond the first ones in one process, "ranks": the ranks whose compared
 calls are saved}. AKLR hands every call of a "hand_back" contract back, as it does with the contract
 disabled, except while a compared call runs the first time: then the target's contracts are served. That call then
 runs again on the same arguments and the engine gets this second result, so it goes on as the unpatched one would.
@@ -158,8 +158,9 @@ class Recorder:
         self.inside = False  # while a compared call runs, either time
         self.capture = None  # while it runs with AKLR: what the served kernels of its contracts were given
         self.taking = set()  # those contracts
-        self.seen = {}  # {(target, shapes): calls made}
-        self.taken = {}  # {(target, shapes): calls compared}
+        self.seen = {}  # {(request, target, shapes): calls made}
+        self.taken = {}  # {(request, target, shapes): calls compared}
+        self.further = 0  # compared calls that were not the first of their request and shapes
         self.saved = 0
 
     def write(self, line):
@@ -182,18 +183,21 @@ class Recorder:
             self.counts[key] = self.counts.get(key, 0) + 1
             return self.counts[key] - 1
 
-    def chosen(self, name, args, kwargs):
-        """Whether this call is one to compare; the same answer on every rank of a model."""
+    def chosen(self, request, name, args, kwargs):
+        """Whether this call is one to compare; the same answer on every rank of a model. The judging is by request: the
+        first call of a function at each set of input shapes in each one always is."""
         shadow = self.config["shadow"]
-        key = (name, tuple(shapes_of((args, kwargs), [])))
+        key = (request, name, tuple(shapes_of((args, kwargs), [])))
         with self.lock:
             seen = self.seen.get(key, 0)
             self.seen[key] = seen + 1
             # not the first calls alone: a model that calls a function once a layer does so with the same shapes
             if seen % shadow["every"] or self.taken.get(key, 0) >= shadow["calls"]:
                 return False
-            if sum(self.taken.values()) >= shadow["total"]:
-                return False
+            if seen:
+                if self.further >= shadow["total"]:
+                    return False
+                self.further += 1
             self.taken[key] = self.taken.get(key, 0) + 1
             return True
 
@@ -213,7 +217,11 @@ class Recorder:
             window = self.window()
             number = self.next_call((window, name))
             line = {"target": name, "window": window, "n": number, "rank": rank(), "asked": []}
-            if self.config.get("shadow") and window.startswith("s") and self.chosen(name, args, kwargs):
+            if (
+                self.config.get("shadow")
+                and window.startswith("s")
+                and self.chosen(window.split(".", 1)[1], name, args, kwargs)
+            ):
                 return self.shadowed(line, function, args, kwargs)
             if number >= self.config["limit"]:
                 return function(*args, **kwargs)

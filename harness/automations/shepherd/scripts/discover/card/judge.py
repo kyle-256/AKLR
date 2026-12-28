@@ -255,6 +255,9 @@ def main(argv=None):
     said = {}
     for name, question in plan["questions"].items():
         said[name] = judged(plan, args.runs, name, question)
+        if review := question.get("review"):
+            by = f"undecided without a card: on a card by the review of {review['reviewer']}"
+            said[name] |= {"review": review, "why": [by, *said[name]["why"]]}
         print(name, said[name]["outcome"], "; ".join(said[name]["why"]))
     (args.runs / "judge.json").write_text(json.dumps(said, indent=1, ensure_ascii=False) + "\n")
     return 0
