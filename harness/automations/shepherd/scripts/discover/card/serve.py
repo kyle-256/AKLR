@@ -40,6 +40,8 @@ ARMS = ("P", "N", "F", "S")
 GRAPH_FLAGS = ("--cuda-graph-backend-decode", "--cuda-graph-backend-prefill")
 # of this process's environment, what a server gets where the image's own is not given
 KEPT = ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PYTHONPATH", "ROCM_PATH", "HIP_PATH")
+# how many times the quiet time ranks of a group that are not level are waited for (settled())
+PATIENCE = 20
 # which cards the job was given: the server's whatever its environment is made of
 CARDS = ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
 
@@ -261,26 +263,48 @@ def standing(calls):
     states = rank_states(calls)
     if any((s.get("last") or {}).get("state") == "entered" for s in states):
         return None
-    return sorted((s["pid"], sum(s["collectives"].values())) for s in states)
+    return sorted(
+        (s["pid"], sum(s["collectives"].values()), sum(s.get("calls", {}).values())) for s in states
+    )
 
 
-def settled(calls, seconds, limit):
-    """True once what the last request left running is done on every rank: ``seconds`` in which no rank entered a
-    collective and none was inside one. False where that did not come within ``limit`` seconds."""
+def in_step(states):
+    """Whether the ranks of each group the server talks in are where each other is: none inside a collective, each
+    having entered the group's collectives as often and started as many calls of each sampled function."""
+    if incomplete(states):
+        return False
+    calls = {s["rank"]: json.dumps(s.get("calls", {}), sort_keys=True) for s in states}
+    groups = {key.rpartition("@")[2] for s in states for key in s.get("collectives", {})}
+    return all(len({calls.get(int(r)) for r in among.split(",")}) == 1 for among in groups if among)
+
+
+def settled(calls, seconds, limit, apart=None):
+    """True once what the last request left running is done on every rank: for ``seconds`` no rank entered a collective
+    or started a sampled call and none was inside one, and the ranks of each group stand level (in_step), so that none
+    is still on its way to a call the others have made. Ranks that stay quiet and not level for PATIENCE times
+    ``seconds`` do not do the same, which judge.py reads from what they wrote: they are taken as they stand, and
+    ``apart``, a list the caller keeps, is told, so that this is waited for once. False where none of this came within
+    ``limit`` seconds."""
+    apart = [] if apart is None else apart
     end = time.monotonic() + max(limit, seconds)
     before, since = standing(calls), time.monotonic()
-    while before is None or time.monotonic() - since < seconds:
+    while True:
+        if before is not None and (quiet := time.monotonic() - since) >= seconds:
+            if apart or in_step(rank_states(calls)):
+                return True
+            if quiet >= PATIENCE * seconds:
+                apart.append(True)
+                return True
         if time.monotonic() > end:
             return False
         time.sleep(0.05)
         if (now := standing(calls)) != before or now is None:
             before, since = now, time.monotonic()
-    return True
 
 
 def settle(args, plan):
     """Before the label changes: every rank has to find the same one at the same call."""
-    if not settled(args.out / "calls", plan["settle_s"], plan["first_s"]):
+    if not settled(args.out / "calls", plan["settle_s"], plan["first_s"], args.apart):
         raise Unanswered(plan["first_s"], "the ranks were not done with a request after")
 
 
@@ -332,6 +356,7 @@ def main(argv=None):
     parser.add_argument("--python", default=sys.executable)
     args = parser.parse_args(argv)
     args.plan, args.tree, args.out = args.plan.resolve(), args.tree.resolve(), args.out.resolve()
+    args.apart = []  # settled(): the ranks of a group were found not to do the same
     plan = json.loads((args.plan / "plan.json").read_text())
     given = (args.plan / "requests.json").read_bytes()
     if hashlib.sha256(given).hexdigest() != plan["requests_sha256"]:

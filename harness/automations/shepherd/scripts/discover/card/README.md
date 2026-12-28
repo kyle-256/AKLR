@@ -119,7 +119,10 @@ results.
 The requests are the same for every server: prompts of words, one of token ids for each size of the schema files' rows
 (and of `--tokens`), since a kernel is served at its listed sizes alone, and a load sent all at once. An engine may run a
 step on after an answer has left. The requests are told apart by a label the ranks read as they call, so it changes only
-once no rank has entered a collective for `--settle` seconds (3) and none is inside one.
+once, for `--settle` seconds (3), no rank has entered a collective or started a sampled call and none is inside one, and
+the ranks of each group have done the same number of both: a rank that is slow to a call the others have made is waited
+for, however quiet the server is. Ranks that stay quiet and unlike for twenty times as long do not do the same, which
+`judge.py` reports, and are waited for that once.
 
 ## Ranks that no longer go in step
 

@@ -1671,6 +1671,42 @@ def test_the_label_waits_until_no_rank_is_still_running(tmp_path):
     step.join()
 
 
+@pytest.mark.parametrize("behind", ["collectives", "calls"])
+def test_the_label_waits_for_a_rank_that_is_slow_to_what_the_others_have_done(tmp_path, behind):
+    # nothing moves and no rank is inside a collective: rank 1 is merely late to the next call of its group
+    sys.path[:0] = [str(REPO), str(CARD.parents[1])]
+    import threading
+
+    from discover.card import serve
+
+    def said(rank, **done):
+        held = {"pid": rank, "rank": rank, "collectives": {"gather@0,1": 2}, "calls": {"m.f": 2}}
+        if done:
+            held[behind] = {key: done["count"] for key in held[behind]}
+        file = tmp_path / f"comm-{rank}.json"
+        staged = file.with_suffix(".new")
+        staged.write_text(json.dumps(held | {"last": {"state": "returned"}}))
+        staged.replace(file)
+
+    said(0)
+    said(1, count=1)
+    late = threading.Timer(1.0, said, args=(1,))
+    started = time.monotonic()
+    late.start()
+    apart = []
+    assert serve.settled(tmp_path, 0.1, 10, apart) and not apart
+    assert time.monotonic() - started >= 1.0
+    late.join()
+    # ranks that stay apart do not do the same: waited for once, and then only until they are quiet
+    said(1, count=1)
+    started = time.monotonic()
+    assert serve.settled(tmp_path, 0.1, 10, apart) and apart == [True]
+    assert time.monotonic() - started >= serve.PATIENCE * 0.1
+    started = time.monotonic()
+    assert serve.settled(tmp_path, 0.1, 10, apart)
+    assert time.monotonic() - started < serve.PATIENCE * 0.1
+
+
 def test_a_rank_that_skips_a_collective_is_caught_and_the_job_stops(real_world):
     env = EIGHT["env"] | {"STAND_IN_SKIPS": "1"}
     given = chain_of(real_world, real_route(), function="forward", env=env, words=EIGHT["words"])

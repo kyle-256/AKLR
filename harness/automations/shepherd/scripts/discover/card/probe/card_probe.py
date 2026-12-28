@@ -187,7 +187,14 @@ class Recorder:
         self.taken = {}  # {(request, target, shapes): calls compared}
         self.further = 0  # compared calls that were not the first of their request and shapes
         self.saved = 0
-        self.comm = {"served": {}, "handed_back": {}, "sampled": {}, "collectives": {}, "last": None}
+        self.comm = {
+            "served": {},
+            "handed_back": {},
+            "sampled": {},
+            "collectives": {},
+            "calls": {},
+            "last": None,
+        }
         self.state = (None, None)  # (process id, file descriptor)
         self.width = 8192  # of comm-<pid>.json, which only ever grows
 
@@ -279,6 +286,9 @@ class Recorder:
                 return function(*args, **kwargs)
             window = self.window()
             number = self.next_call((window, name))
+            # counted once the label is read: ranks of a group that have started as many calls have all read it
+            self.tally("calls", name)
+            self.noted()
             line = {"target": name, "window": window, "n": number, "rank": rank(), "asked": []}
             if (
                 self.config.get("shadow")
