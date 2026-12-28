@@ -580,6 +580,11 @@ def test_the_two_that_gained_are_measured_together(tmp_path, monkeypatch):
         made, "measure", lambda label, b_tree, plan: seen.append((b_tree / path).read_text()) or ({}, {}, {})
     )
     shutil.rmtree(made.trusted / "tree-combined")
+    made.ends = time.monotonic() + 100  # no time for a fourth and fifth server run: nothing is put together
+    (made.out / "combined.json").unlink(missing_ok=True)
+    made.combined(done, {})
+    assert seen == [] and not (made.out / "combined.json").exists()
+    made.ends = None
     made.combined(done, {})
     assert seen == ["one\n"]
     said = json.loads((made.out / "combined.json").read_text())["candidate"]
@@ -644,6 +649,7 @@ machine = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(machine)
 machine.subreaper()
 made = machine.Machine.__new__(machine.Machine)
+made.ends = None
 made.base, made.out, made.env = Path({str(tmp_path / "base")!r}), Path({str(tmp_path / "out")!r}), dict(os.environ)
 made.base.mkdir()
 made.out.mkdir()
@@ -653,6 +659,41 @@ print(made.run("stop", [sys.executable, "-c", {STOPS_A_SERVER!r}], 120))
     assert done.returncode == 0, done.stdout + done.stderr
     took = float(done.stdout.split("STOPPED ")[1].split()[0])
     assert took < 10, done.stdout
+
+
+def test_candidates_run_as_ranked_and_only_while_the_jobs_time_lasts(tmp_path, monkeypatch):
+    job = {"goal": {"repeats": 2}, "order": ["c2", "c3", "c1"], "limit_s": 10000}
+    job["candidates"] = {name: {"measure_plan": "x"} for name in ("c1", "c2", "c3")}
+    made = a_machine(tmp_path, monkeypatch, job)
+    for name in ("install", "toolchain", "restore_built", "warm", "keep_built", "combined"):
+        monkeypatch.setattr(made, name, lambda *_: None)
+    # three card servers and four runs without and with it at 600 s each, and the measurement of its entries
+    assert made.needs({"measure_plan": "x"}) == 4800 and made.needs({"patch": "p"}) == 4200
+    ran = []
+
+    def candidate(item, files, weights, plan):
+        ran.append(item)
+        made.ends -= 4000  # as long as it took
+
+    monkeypatch.setattr(made, "candidate", candidate)
+    made.run_workload({}, None)
+    assert ran == ["c2", "c3"]
+    said = json.loads((made.out / "card/c1.json").read_text())
+    assert set(said) == {"not_run", "stand_in"} and "it may take 4800 s" in said["not_run"], said
+    assert sorted(path.name for path in (made.out / "card").iterdir()) == ["c1.json"]
+    # what this job's own server runs took is what the next one is reckoned by
+    made.server_runs_s = [300, 450]
+    assert made.needs({"patch": "p"}) == 7 * 450
+    shutil.rmtree(made.base)
+
+
+def test_a_step_is_ended_by_the_jobs_clock(tmp_path, monkeypatch):
+    made = a_machine(tmp_path, monkeypatch, {"limit_s": machine.WRITE_S + 3})
+    began = time.monotonic()
+    with pytest.raises(machine.Broke, match="ended 124"):
+        made.run("sleeps", ["sleep", "60"], 600)
+    assert time.monotonic() - began < 20
+    shutil.rmtree(made.base)
 
 
 def test_calls_served_count_only_where_the_patch_was_in(tmp_path):

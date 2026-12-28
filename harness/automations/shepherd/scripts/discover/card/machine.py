@@ -4,11 +4,11 @@
 
 JOB is job.json of the stage's job directory: {"candidates": {name: {"patch", "record"?, "chain"} or
 {"measure_plan"}}, "goal", "workload", "concurrency", "sample": {"manifest", "plan"?, "registered"?},
-"image_ref"?, "sites"?}, its paths below that directory. "image_ref" and "sites", {name: {contract:
-function}}, come with a candidate to be measured. "registered" is the runner's file of models e2e.yaml does
-not have, where the workload is one of those; the recipes it names are beside it. "plan" is the sample's: a
-workload that resolves here to another one than was sampled is not run. The weights are those of HF_HUB_CACHE.
-OUT gets what flow/stages/card.py lists.
+"image_ref"?, "sites"?, "order"?, "limit_s"?}, its paths below that directory. "image_ref" and "sites", {name:
+{contract: function}}, come with a candidate to be measured. "registered" is the runner's file of models
+e2e.yaml does not have, where the workload is one of those; the recipes it names are beside it. "plan" is the
+sample's: a workload that resolves here to another one than was sampled is not run. The weights are those of
+HF_HUB_CACHE. OUT gets what flow/stages/card.py lists.
 
 The order, each step only after the one before:
 
@@ -37,6 +37,10 @@ The order, each step only after the one before:
    run), OUT/measured/<name> gets results.json and the accepted schema files the results name, and where there is one,
    plan.py cards them as a schema change and B holds them. Where there is none, no server is started and the card record
    says why.
+   Candidates are run as "order" ranks them. "limit_s" is what this program may take from its start: a candidate, and the
+   measurement of the ones together, is started only where what it may take is left, reckoned by the server runs this
+   job has timed, and a step still running then ends by this clock, so that the records are written. Of a candidate not
+   started, card/<name>.json is {"not_run": why} and nothing else.
 4. combined.json, where two or more candidates gained on their own.
 
 --warm-cache (also the runner's programs.card) names a store of warm_cache.py, on a disk that samplings and this program
@@ -116,6 +120,9 @@ CREDENTIAL_FILES = (
 TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # the seconds a step may take; the runner's deadline for the whole job ends it sooner
 INSTALL_S, FETCH_S, CARD_S, MEASURE_S, SHORT_S = 1800, 900, 3600, 7200, 300
+# what a run of one server is reckoned at until one of the job's has been timed, what measuring the entries of a
+# candidate may take, the servers of a card check, and what is left at the end to write the records
+SERVER_S, ENTRIES_S, CHECK_SERVERS, WRITE_S = 600, 600, 3, 60
 COLLECT_S = 1  # how often what has ended below this program is collected while a step runs
 LIVE_S = 30  # how often the end of the server log being written is put where whoever looks may read it
 SERVED, UNCHECKED = "wired_served", "wired_numbers_unchecked"
@@ -386,9 +393,13 @@ def write(path, said):
 
 class Machine:
     def __init__(self, job_file, tree, out, programs, shared=(), warm_cache_store=None):
+        # when the job's time for this program is up, where it says it, and what a server run of this job has taken
+        self.ends, self.server_runs_s = None, []
         # the store of warm_cache.py, and its use by this run
         self.store, self.built, self.ended_well = warm_cache_store, None, False
         self.job = json.loads(job_file.read_text())
+        if limit := self.job.get("limit_s"):
+            self.ends = time.monotonic() + limit
         self.at, self.out = job_file.parent, out
         self.programs, self.stand_in = programs, programs is not None
         self.base = Path(tempfile.mkdtemp(prefix="card-job-"))
@@ -445,6 +456,8 @@ class Machine:
         log.parent.mkdir(exist_ok=True)
         print(f"== {step}", flush=True)
         began = time.monotonic()
+        if (left := self.left()) is not None:  # ended here, with its records written, and not from outside
+            seconds = min(seconds, max(1, left - WRITE_S))
         kept = set(below(()))
         with open(log, "w") as held:
             process = subprocess.Popen(
@@ -478,6 +491,26 @@ class Machine:
         return self.run(
             step, [sys.executable, "-B", "-c", script, *args], seconds, self.tree / "benchmarks", env
         )
+
+    # the job's time
+
+    def left(self):
+        return None if self.ends is None else self.ends - time.monotonic()
+
+    def server_s(self):
+        return max(self.server_runs_s, default=SERVER_S)
+
+    def too_late(self, needs):
+        """Why work that may take ``needs`` seconds is not started, or None."""
+        if (left := self.left()) is None or left >= needs + WRITE_S:
+            return None
+        return f"not started: {max(left, 0):.0f} s of the job's time are left and it may take {needs:.0f} s"
+
+    def needs(self, files):
+        """What a candidate may take: its measurement where it lacks one, the card check, and the workload without and
+        with it."""
+        servers = CHECK_SERVERS + 2 * self.job["goal"]["repeats"]
+        return servers * self.server_s() + (0 if "patch" in files else ENTRIES_S)
 
     def resolve(self):
         if self.programs and "resolve" in self.programs:
@@ -1025,7 +1058,9 @@ class Machine:
         words += self.measured_words(versions.values(), self.job["goal"]["repeats"], out)
         env = self.shut_env() | {"PYTHONPATH": str(self.tree / "benchmarks")}
         step, made = f"measure-{label}", f"compare-{label}"
+        began = time.monotonic()
         looked, total, window = self.watched(step, self.shut(words, self.work), env, made)
+        took = (time.monotonic() - began) / (len(versions) * self.job["goal"]["repeats"])
         out = self.take(out, f"compare-{label}")
         results = read(out / "results.json")
         if results is None:
@@ -1057,6 +1092,8 @@ class Machine:
         ]
         if faults and results.get("outcome") == "measured":
             results |= {"outcome": "unverified", "error": "; ".join(faults)[:2000]}
+        if results.get("outcome") == "measured":
+            self.server_runs_s.append(took)
         return results | {"checked": crosscheck.CHECKED}, vram, logs
 
     def candidate(self, item, files, weights, plan):
@@ -1172,6 +1209,9 @@ class Machine:
             patches, schemas, count = patches + mine, schemas | files, count + 1
         if count < 2:
             return
+        if why := self.too_late(2 * self.job["goal"]["repeats"] * self.server_s()):
+            print(f"no combined measurement: {why}", flush=True)
+            return
         b_tree = self.tree_with("tree-combined", [patch for _, patch in patches], schemas)
         results, record, _ = self.measure("combined", b_tree, plan)
         write(self.out / "combined.json", results | {"candidate": in_b(patches, schemas), "vram": record})
@@ -1222,8 +1262,14 @@ class Machine:
             ):  # what of the entry the run hit and what it built anyway; it was shut in: nothing is saved
                 write(self.out / "warm_cache.json", self.built.count())
             return
-        done = {}
-        for item, files in sorted(self.job["candidates"].items()):
+        done, candidates = {}, self.job["candidates"]
+        ranked = [item for item in self.job.get("order", ()) if item in candidates]
+        for item in ranked + sorted(set(candidates) - set(ranked)):
+            files = candidates[item]
+            if why := self.too_late(self.needs(files)):
+                print(f"{item}: {why}", flush=True)
+                write(self.out / f"card/{item}.json", {"not_run": why, "stand_in": self.stand_in})
+                continue
             try:
                 if held := self.candidate(item, files, weights, plan):
                     done[item] = held
