@@ -3,7 +3,7 @@ its plugins' hooks, it wraps the sampled functions and AKLR's dispatcher and wri
 function, which contracts were asked inside it and what they answered, and, where digests are asked for, a digest of
 the tensors it was given and of what it handed back. It changes nothing that is computed.
 
-PS_CARD_PROBE names a JSON file: {"targets": ["module.Class.method", ...], "out": directory, "digests": bool,
+PS_CARD_PROBE names a JSON file: {"targets": ["module.Class.method", ...], "out": directory, "env": [names], "digests": bool,
 "window": a file, "limit": the calls of one function that are written down under one label, "collectives":
 ["module.Class.method", ...], "shadow": null or what follows}. The label is what the window file holds when the call is made ("" while there is none: the server is
 starting), so that the driver can say which request a call belongs to. Each process writes calls-<pid>.jsonl into
@@ -453,9 +453,21 @@ class After(importlib.abc.MetaPathFinder):
         return spec
 
 
+def keep_environment(config):
+    """Write env-<pid>.json: what this process was started with, of the names in "env" and AKLR's own. Read now, before
+    the engine names its processes, which writes over the memory /proc/<pid>/environ is read from."""
+    asked = config.get("env") or []
+    held = {name: value for name, value in os.environ.items() if name in asked or name.startswith("AKLR_")}
+    path = os.path.join(config["out"], f"env-{os.getpid()}.json")
+    with open(f"{path}.part", "w") as out:
+        json.dump(held, out)
+    os.replace(f"{path}.part", path)
+
+
 def start(config_file):
     with open(config_file) as given:
         recorder = Recorder(json.load(given))
+    keep_environment(recorder.config)  # before the file below: a process the driver looks at has this record
     # before anything can hang: the driver signals the processes that left this file, and no other
     stacks = open(os.path.join(recorder.config["out"], f"stacks-{os.getpid()}.txt"), "a")
     faulthandler.register(signal.SIGUSR2, file=stacks, all_threads=True, chain=False)

@@ -112,19 +112,23 @@ def unlike_sample(plan, group, arm, environ):
 
 
 def env_differs(plan, group, arm, process, calls):
-    """unlike_sample of every process of the server's own group that loaded the probe, the launched one among them, as
-    the machine says each was started."""
+    """unlike_sample of every process of the server's own group that loaded the probe, the launched one among them, by
+    what each recorded as it started (the probe). Not by /proc/<pid>/environ: the engine names its processes, which
+    writes over what that reads. A process without a record does not stand."""
     pids = {process.pid} | {int(file.stem.split("-")[1]) for file in calls.glob("stacks-*.txt")}
     differs, read = set(), 0
     for pid in sorted(pids):
         try:
             if os.getpgid(pid) != process.pid:
                 continue
-            said = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace")
-        except (ProcessLookupError, FileNotFoundError):
+        except ProcessLookupError:
             continue
         read += 1
-        environ = dict(entry.split("=", 1) for entry in said.split("\0") if "=" in entry)
+        try:
+            environ = json.loads((calls / f"env-{pid}.json").read_text())
+        except (OSError, ValueError):
+            differs.add("a process of the server left no record of its environment")
+            continue
         differs |= set(unlike_sample(plan, group, arm, environ))
     return sorted(differs) if read else ["no process of the server could be read"]
 
@@ -428,6 +432,7 @@ def main(argv=None):
     probe = {
         "targets": group["targets"],
         "out": str(calls),
+        "env": sorted(set(plan.get("sampled_env") or ()) - set(OWN)),  # recorded by each process (the probe)
         "digests": args.arm in ("N", "F"),
         "limit": plan["limit"],
         "window": str(args.out / "window"),

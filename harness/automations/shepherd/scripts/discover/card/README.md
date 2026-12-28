@@ -25,8 +25,9 @@ Each server runs with the job's cards, the sample's own settings and what `scrip
 `aklr.env`, taken from the job's environment: load that file before `job.py`, as the sampling does. With
 `plan.py --capture-manifest`, the sample's `capture/manifest.json`, a server also gets all the sample's server was
 launched with, AKLR's switches among it, on top of the job's whole environment, as the sampling's server has it. Once
-ready, the environment its processes were started with is held against that record: a server that has another one gets
-no request, and no server is started after it. `--image-env` gives the servers the image's environment in place of the
+ready, what each of its processes recorded as it started is held against that record (the engine names its processes,
+which writes over what `/proc/<pid>/environ` reads): a server that has another environment gets no request, and no
+server is started after it. `--image-env` gives the servers the image's environment in place of the
 job's; without either they get the basic variables of it.
 
 Each step has its own limit: a server `--ready-seconds` (3600) to be ready, the first two requests `--first-seconds`

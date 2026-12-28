@@ -75,6 +75,7 @@ def answer(served, prompt):
 """,
     "sglang/launch_server.py": """
 import argparse
+import ctypes
 import json
 import os
 import subprocess
@@ -107,6 +108,16 @@ if args.tp > 1:
     torch.distributed.init_process_group(
         "gloo", init_method=f"file://{os.getcwd()}/store", rank=args.rank, world_size=args.tp
     )
+
+
+def retitle():
+    # what naming a process does (setproctitle, which SGLang's processes call): the memory it was started with is
+    # written over, so /proc/<pid>/environ no longer says what it was started with
+    fields = open("/proc/self/stat").read().rsplit(")", 1)[1].split()
+    ctypes.memset(int(fields[47]), 0, int(fields[48]) - int(fields[47]))
+
+
+retitle()
 
 
 def told(prompt=""):
@@ -1135,6 +1146,25 @@ def test_a_server_is_held_to_what_the_sample_was_launched_with(tmp_path, monkeyp
         serve.unlike_sample(plan, group, "P", env | {"AKLR_TRACE": "op", "AKLR_KERNEL_CACHE_DIR": "/c"}) == []
     )
     assert serve.unlike_sample(plan | {"sampled_env": None}, group, "P", {}) == []
+
+
+def test_the_environment_is_what_each_process_recorded_and_a_missing_record_does_not_stand(tmp_path):
+    serve = card_serve()
+    plan = {"sampled_env": {"HF_HUB_OFFLINE": "1"}}
+    server = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+
+        def differs():
+            return serve.env_differs(plan, {"contracts": []}, "P", server, tmp_path)
+
+        assert differs() == ["a process of the server left no record of its environment"]
+        (tmp_path / f"env-{server.pid}.json").write_text(json.dumps({"HF_HUB_OFFLINE": "1"}))
+        assert differs() == []
+        (tmp_path / f"env-{server.pid}.json").write_text(json.dumps({"HF_HUB_OFFLINE": "0"}))
+        assert differs() == ["HF_HUB_OFFLINE"]
+    finally:
+        server.kill()
+        server.wait()
 
 
 def manifest_of(world, env):
