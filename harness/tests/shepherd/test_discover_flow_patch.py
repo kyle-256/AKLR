@@ -22,13 +22,24 @@ def ranked(section="reuse", verdict="route_missing", **more):
     return {"id": "Q1", "phase": "decode", "section": section, "verdict": verdict} | more
 
 
+def short(*statuses, needs="kernel"):
+    """A ranked question whose entry lacks points of these statuses."""
+    return ranked("kernel", needs=[needs], originals=[{"points": [{"status": one} for one in statuses]}])
+
+
 @pytest.mark.parametrize(
     ("given", "kind", "destination"),
     [
         ({"row": ranked(), "handed": ROUTED}, "route", ""),
         ({"row": ranked("check"), "handed": ROUTED}, "route", ""),
         ({"row": ranked("check"), "handed": ROUTED, "held": "constants"}, "measure", "to_measure"),
-        ({"row": ranked("kernel", needs=["kernel"]), "handed": ROUTED}, "kernel", "kernel_target"),
+        ({"row": short("no_schema"), "handed": ROUTED}, "kernel", "kernel_target"),
+        ({"row": short("no_point_same_precision", "no_schema"), "handed": ROUTED}, "kernel", "kernel_target"),
+        ({"row": short("not_qualified", needs="faster_kernel"), "handed": ROUTED}, "kernel", "kernel_target"),
+        # a shape that is not listed, one part of which may be served: the route is written and the check says
+        ({"row": short("no_workload"), "handed": ROUTED}, "route", ""),
+        ({"row": short("no_workload", "no_schema"), "handed": ROUTED}, "route", ""),
+        ({"row": ranked("kernel", needs=["kernel"]), "handed": ROUTED}, "route", ""),
         ({"row": ranked("kernel", needs=["measurement"]), "handed": ROUTED}, "route", ""),
         ({"row": ranked("hold", holds={"replaces_aiter": None})}, "person", "waits_for_person"),
         ({"row": ranked("low"), "handed": ROUTED}, "later", "not_tried"),
@@ -99,7 +110,7 @@ def test_a_route_goes_on_with_its_case_and_a_kernel_to_write_with_its_target(tmp
     assert outcome.status == PASSED
     assert outcome.outputs == {"triage": "decode-Q1.json", "case": "targets/decode-q1"}
     assert outcome.facts == {"class": "route", "handoff": "decode-q1"}
-    outcome = triage.judged(tmp_path, "decode-Q1", ranked("kernel", needs=["kernel"]), handed, {})
+    outcome = triage.judged(tmp_path, "decode-Q1", short("no_schema"), handed, {})
     assert (outcome.status, outcome.destination) == (JUDGED, "kernel_target")
     assert json.loads((tmp_path / outcome.outputs["target"]).read_text()) == {"id": "decode-q1"}
 

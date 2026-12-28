@@ -20,7 +20,8 @@ DESTINATION = {
     UNCLEAR: "cannot_judge",
     LATER: "not_tried",
 }
-NEW_KERNEL = {"kernel", "faster_kernel"}  # of a ranked row's "needs"
+# statuses of a point that a route cannot use: no kernel of the contract, or none at the native precision
+NO_KERNEL = {"no_schema", "no_point_same_precision"}
 # of supplement/candidates.py's tiers
 NEEDS_WRITING, NEEDS_MEASURING = {"write", "faster"}, {"measure", "try"}
 # a verdict of the diagnosis that the ranking lists none of (section "said")
@@ -73,6 +74,19 @@ def missing_points(row, tiers):
     return Place(UNCLEAR, "points_unkeyed", "what the sample holds does not give the keys of its points")
 
 
+def no_kernel_for(row):
+    """Why a route would reach nothing that could serve the call, else None. A shape the contract's workload merely does
+    not list is no such reason: the kernel is there, and the check says what serves it."""
+    needs = set(row.get("needs") or ())
+    if "faster_kernel" in needs:
+        return "the kernel that exists is slower than the native one"
+    points = [point for entry in row.get("originals") or () for point in entry.get("points") or ()]
+    statuses = {point.get("status") for point in points}
+    if "kernel" in needs and statuses and statuses <= NO_KERNEL:
+        return "the contract has no kernel for it, or none at the native precision"
+    return None
+
+
 def of_the_handoff(row, handed, held):
     """A question whose call no route asks about, or whose route declines it."""
     if not handed or not handed.get("handed_over"):
@@ -81,8 +95,8 @@ def of_the_handoff(row, handed, held):
         return Place(
             kind, (handed or {}).get("outlet") or "not_handed_over", f"{said}: {why}" if said else why
         )
-    if NEW_KERNEL & set(row.get("needs") or ()):
-        return Place(KERNEL, "kernel_missing", "the call needs a route and a kernel that does not exist")
+    if why := no_kernel_for(row):
+        return Place(KERNEL, "kernel_missing", f"the call needs a route and a kernel: {why}")
     if held:
         return Place(MEASURE, "compare_first", f"both kernels' errors have to be measured first: {held}")
     return Place(ROUTE, "route", "wiring alone reaches AKLR; what serves it is found by the check")
