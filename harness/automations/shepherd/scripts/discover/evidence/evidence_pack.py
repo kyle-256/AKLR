@@ -23,6 +23,7 @@ import queue
 import re
 import shutil
 import statistics
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -1356,6 +1357,7 @@ def main(argv=None):
     from discover.trusted_tree import declare
 
     declare(a.tree.resolve())  # the tree named to this program is the one it may import
+    tree_commit = commit_of(a.tree)  # before the long work: a pack that cannot say it is not made
     if not a.check_only and a.out is None:
         ap.error("--out is needed")
     if not a.check_only and any((a.out / x).exists() for x in ("index.json", "items", "source_frames.json")):
@@ -1674,7 +1676,7 @@ def main(argv=None):
                 for role, files in (("timed", timed_traces), ("stacks", stack_traces))
                 for p in files
             ],
-            "tree": {"path": str(a.tree), "commit": commit_of(a.tree), "measured_files": used},
+            "tree": {"path": str(a.tree), "commit": tree_commit, "measured_files": used},
             "sources": {k: {"root": str(v.root)} for k, v in sources.items() if k != "aklr"},
             "program_sha256": digest(__file__),
         },
@@ -1726,14 +1728,23 @@ def main(argv=None):
 
 
 def commit_of(tree):
-    head = tree / ".git" / "HEAD"
-    try:
-        text = head.read_text().strip()
-        if text.startswith("ref: "):
-            return (tree / ".git" / text[5:]).read_text().strip()
-        return text
-    except OSError:
-        return None
+    """HEAD of the checkout whose top is ``tree``: the commit the pack's line numbers are of. git reads it, as inputs.py
+    does, so that a linked worktree and a packed ref are read like any other checkout. Where git cannot say it, no pack
+    is made: a missing commit is not recorded as if it were an answer."""
+    command = [
+        "git",
+        "--no-optional-locks",
+        "-c",
+        f"safe.directory={tree.resolve()}",
+        "-c",
+        "core.fsmonitor=false",
+    ]
+    command += ["-C", str(tree), "rev-parse", "HEAD"]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=300, check=False)
+    if done.returncode or not (tree / ".git").exists():
+        why = done.stderr.strip()[:200] or "it is not the top of a checkout"
+        raise SystemExit(f"the commit of {tree} cannot be read, so no pack is made: {why}")
+    return done.stdout.strip()
 
 
 if __name__ == "__main__":
