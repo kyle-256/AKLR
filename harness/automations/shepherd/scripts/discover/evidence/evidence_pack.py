@@ -589,7 +589,12 @@ def collective_of(name, stacks, ranks, launches):
 
 
 def overlay(tree, into):
-    """The tree's aklr/ with measured/schemas read in place of the committed files, as the service reads them."""
+    """The tree's aklr/ with measured/schemas read in place of the committed files, as the service reads them. What
+    imports the copy imports the tree: one that may not be imported is refused here."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from discover.trusted_tree import base_tree
+
+    tree = Path(base_tree(tree))
     shutil.copytree(tree / "aklr", into / "aklr", ignore=shutil.ignore_patterns("__pycache__"))
     measured, used = tree / "measured" / "schemas", []
     for path in sorted(measured.rglob("*.json")) if measured.is_dir() else []:

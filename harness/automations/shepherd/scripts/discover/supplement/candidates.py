@@ -65,7 +65,9 @@ class Tree:
 
     def __init__(self, tree):
         check = checker()
-        self.root = Path(tree).resolve()
+        from discover.trusted_tree import base_tree
+
+        self.root = Path(base_tree(tree))
         self.served = check.as_served(self.root).resolve()
         sys.path[:0] = [str(self.served)]
         import aklr_bind

@@ -518,7 +518,10 @@ def declared(tree, contracts):
 
 
 def main():
-    tree, here = sys.argv[1], sys.argv[2]
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from discover.trusted_tree import not_candidate
+
+    tree, here = not_candidate(sys.argv[1]), sys.argv[2]
     sys.path.insert(0, tree)
     sys.path.append(here)
     answers, sys.stdout = sys.stdout, sys.stderr  # whatever the tree prints is not an answer

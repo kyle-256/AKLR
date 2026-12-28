@@ -35,6 +35,7 @@ from discover import agents, endpoint, review, sandbox
 ANSWERS, REVIEW = "answers.json", "review.json"
 # The checker that runs over every pack.
 CHECKER = Path(__file__).resolve().parent / "campaign/check"
+TRUSTED_TREE = Path(__file__).resolve().parent / "trusted_tree.py"
 # How much of the run a person had a hand in.
 NATURES = ("assisted", "regression", "blind", "automatic")
 # What has been used of the model, a line after every change: the record is written only between steps.
@@ -783,6 +784,7 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
             command += stage.sampled_aiter
             reads = [stage.inputs, args.rank.resolve().parent, out / "reviewed.json", out / "about.json"]
             reads += [args.tree, *sandbox.git_places(args.tree), *compared, *verified]
+            reads += [TRUSTED_TREE]  # what contract_facts.py asks before it imports the tree
             reads += [part for path in stage.sampled_aiter[1:2] for part in checkout_places(path)]
             done = run_apart(lambda made: [*command, "--out", str(made)], reads, out / "rank", 1800)
             step("rank", exit=done.returncode, said=(done.stdout + done.stderr)[-600:])

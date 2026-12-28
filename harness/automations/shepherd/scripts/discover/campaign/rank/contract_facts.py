@@ -10,6 +10,7 @@ still shows nothing of the native kernel.
 """
 
 import argparse
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -47,7 +48,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not (args.tree / "aklr/core/contract/registry.py").is_file():
         parser.error(f"{args.tree} is no AKLR tree")
-    sys.path.insert(0, str(args.tree.resolve()))
+    # by its file: this program runs confined, where that file is readable and the package around it need not be
+    spec = importlib.util.spec_from_file_location(
+        "trusted_tree", Path(__file__).resolve().parents[2] / "trusted_tree.py"
+    )
+    trusted = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trusted)
+    sys.path.insert(0, trusted.base_tree(args.tree))
     from aklr.core.contract.registry import ContractRegistry
 
     found = {c.contract_id: facts_of(c) for c in ContractRegistry.default().contracts()}
