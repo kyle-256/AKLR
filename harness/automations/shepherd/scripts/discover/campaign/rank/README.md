@@ -46,8 +46,16 @@ diff $OUT/decode/report.md example/expected/decode.md && diff $OUT/overview.md e
   the plugin rule itself. One that says the way breaks another rule, that the work is not needed, or that a fact is missing holds it, and so does one that nobody classified.
 - **What only the sampled AITER keeps closed waits for another sample.** Where the AITER that `stack.json` names opens the
   function, the question is on hold as `other_version`, and the report counts those that nothing else holds.
-- **The gain is an upper bound.** It is the question's share of the step times (1 - launch floor / median launch). It
-  knows nothing of memory bandwidth, so it is far too high for a kernel that already runs at the memory's speed.
+- **The gain is an upper bound.** It is the question's share of the step times (1 - floor / median launch). The floor
+  is the launch floor of the sample. A dense matrix product has a second one, the read floor: the bytes of its operands
+  that the card's last-level cache cannot hold, at the card's peak memory bandwidth. It takes the launch floor's place
+  where it is the higher one, for the launches at least that long (a shorter launch is not one that reads the operands,
+  such as the reduction of a split GEMM). Both cache and bandwidth are the maker's figures, taken so that they take off
+  the least, so the bound stays one; the report says both bounds. A card or an operand that is not known takes nothing
+  off, and the report says why. Other calls have the launch floor alone, so their bound is far too high for a kernel
+  that already runs at the memory's speed. Beside the bound of a matrix product the report says what it would be were
+  the operands read whole from memory, nothing from the cache, where that is another figure: it is what to expect of
+  a product whose operands the cache does not serve, it is not a bound, and nothing is ordered by it.
 - **One call can stand for several launches.** `removes` names the items, covered by other questions, whose launches the
   takeover makes unnecessary; they count toward its bound, and once in the sum over all questions. `removes_open` names
   those of which nothing shows that they go; they are not counted, and the report says so.
@@ -109,6 +117,7 @@ Without either, a kernel that exists stays in `check`.
 - `pack/time.json`: `step_us_median`, or `step_us_baseline` with `"step_from": "baseline"`; `launch_floor_us`; and per
   item `us_per_step`, `one_launch_us_median` and optionally `off_critical_path`. `request.phase_fraction` is optional.
 - `pack/items/<id>.json`: the item's sampled `stacks`, each a list of `frames` from the inside out.
+- `pack/index.json`: optional; `load_info.workload`, `<model>/<card>/<engine>/<load>`, names the card of the read floor.
 - `merged.json`: `questions`, each with `verdict`, `covers`, `share`, `originals` and `review`. The files in `example/`
   hold every field that is read.
 

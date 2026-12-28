@@ -240,6 +240,20 @@ def answer_rejected(prompt, entries):
     )
 
 
+def answer_returned(prompt, entries):
+    """The prompt of a group whose first answers the checker rejected; {OUT}/previous.json holds them."""
+    return (
+        prompt
+        + "\n## Returned by the checker (your answer, correct it once)\n\n"
+        + "The checker returned the questions below of the answer you gave, for these reasons. "
+        + "{OUT}/previous.json holds that answer. Correct what the reasons say; where you cannot, say "
+        + "what is missing. Copy the questions not listed as they are. Still write the whole "
+        + "{OUT}/answers.json.\n\n```json\n"
+        + json.dumps(entries, ensure_ascii=False, indent=1)
+        + "\n```\n"
+    )
+
+
 def answer_again(prompt, objections):
     """The prompt of a group asked once more; its earlier answers are in {OUT}/previous.json."""
     return (

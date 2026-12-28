@@ -543,14 +543,42 @@ def once_more(stage, pack, out, ask, prompts, refused, second):
     return (second if code else fixed), record
 
 
-def second_round(stage, pack, out, ask, first, said_first, step):
-    """Ask the groups whose conclusions were refused once more, check again and review what changed. ``first``: the
-    reviewed list of the first round, ``said_first``: ``{question id: (who, entry)}`` of its reviews. Returns the
-    new reviewed list, or ``first`` where nothing was refused with a place to check or the answers do not merge."""
+def returned(stage, pack, out, ask, budget, refused):
+    """The groups whose first answers the checker rejected get its reasons back, once: what it rejects then stays as
+    the checker leaves it. Returns ``(the directory whose answers and merge count, what to record)``, with what the
+    agents asked again used; the first answers count where the new ones do not merge."""
+    before = budget.report()["used"]
+    first = {g: (out / "answers" / g / ANSWERS).read_bytes() for g in pack.prompts}
+    asked = {f"{g}_returned": review.answer_returned(pack.prompts[g], said) for g, said in refused.items()}
+    given = {f"{g}_returned": {"previous.json": first[g]} for g in refused}
+    ran = ask(asked, "logs/returned", ANSWERS, given=given)
+    fixed = out / "returned"
+    for group in pack.prompts:
+        record = ran.get(f"{group}_returned")
+        (fixed / "answers" / group).mkdir(parents=True)
+        data = record["answer"] if record and answered(record) else first[group]
+        (fixed / "answers" / group / ANSWERS).write_bytes(data)
+    code, said = merge(stage, fixed, pack.prompts)
+    used = {name: value - before.get(name, 0) for name, value in budget.report()["used"].items()}
+    record = {"rejected": {g: [e["id"] for e in said_] for g, said_ in refused.items()}}
+    record |= {"agents": keep(ran, fixed / "replies", ANSWERS), "used": used, "exit": code}
+    if code:
+        record["said"] = said[-600:]
+        return out, record
+    still = review.rejected(json.loads((fixed / "merged/checked.json").read_text()), refused)
+    record["still_rejected"] = {g: [e["id"] for e in said_] for g, said_ in still.items()}
+    return fixed, record
+
+
+def second_round(stage, pack, out, ask, answers, first, said_first, step):
+    """Ask the groups whose conclusions were refused once more, check again and review what changed. ``answers``:
+    where the answers of the first round are, ``first``: its reviewed list, ``said_first``:
+    ``{question id: (who, entry)}`` of its reviews. Returns the new reviewed list, or ``first`` where nothing was
+    refused with a place to check or the answers do not merge."""
     objections = {g: said for g, said in review.challenged(first).items() if g in pack.prompts}
     if not objections:
         return first
-    previous = {g: (out / "answers" / g / ANSWERS).read_bytes() for g in pack.prompts}
+    previous = {g: (answers / g / ANSWERS).read_bytes() for g in pack.prompts}
     prompts = {f"{g}_second": review.answer_again(pack.prompts[g], said) for g, said in objections.items()}
     given = {f"{g}_second": {"previous.json": previous[g]} for g in objections}
     ran = ask(prompts, "logs/second", ANSWERS, given=given)
@@ -708,14 +736,24 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
         step("check", exit=code, said=said[-600:])
         if code:
             raise Stopped("the answers could not be merged")
-        merged = json.loads((out / "merged/merged.json").read_text())
+        counted = out  # whose answers and merge the review reads
+        checked_first = json.loads((out / "merged/checked.json").read_text())
+        if refused := review.rejected(checked_first, pack.prompts):
+            # a run replayed from a record made before answers were returned has none to give
+            if args.replay and not (args.replay / phase / "logs/returned").is_dir():
+                step("returned", skipped="the record replayed holds no answer to a returned one")
+            else:
+                counted, what = returned(stage, pack, out, ask, budget, refused)
+                step("returned", **what)
+        merged = json.loads((counted / "merged/merged.json").read_text())
         checked, entries = reviewers_of(ask, pack, merged["questions"], "logs/review")
         by = {name: f"{name} {agents.MODEL}" for name in entries}
         reviews = {by[name]: list(held.values()) for name, held in entries.items()}
-        first = confirm(stage, out / "merged/merged.json", out / "said", reviews, out / "reviewed_first.json")
+        listed = counted / "merged/merged.json"
+        first = confirm(stage, listed, out / "said", reviews, out / "reviewed_first.json")
         step("review", agents=keep(checked, out / "reviews", REVIEW), stands=tally(first))
         said = {key: (by[name], entry) for name, held in entries.items() for key, entry in held.items()}
-        final = second_round(stage, pack, out, ask, first, said, step)
+        final = second_round(stage, pack, out, ask, counted / "answers", first, said, step)
         (out / "reviewed.json").write_text(json.dumps(final, ensure_ascii=False, indent=1))
         step("reviewed", stands=tally(final))
         said_of = about(pack, phase, record, budget, args)

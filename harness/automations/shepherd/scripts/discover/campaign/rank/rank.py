@@ -25,6 +25,10 @@ contract_facts.py wrote of one. The tree that a pack names is never run: a pack 
 
 The gain is what the step would save if every launch of the question took no longer than the shortest launches of the
 sample take: its time in the step x (1 - launch floor / its median launch). It is an upper bound, not a forecast.
+A launch of a dense matrix product (DENSE) has a second floor, the read floor: the bytes of its operands that the card's
+last-level cache cannot hold, at the card's peak memory bandwidth (CARDS). Where it is the higher one and the launch is
+at least that long, it takes the launch floor's place. The card is the one the pack's workload names. Beside that bound
+the report says what it would be were the operands read whole from memory: not a bound, and nothing is ordered by it.
 ``about`` (JSON) says what the report is of: load, versions, commit, run, how it was made.
 """
 
@@ -46,6 +50,30 @@ PACKAGES = ("aklr", "aiter", "sglang", "vllm")
 LOW = 0.001
 COMMENT_LIMIT = 60000  # GitHub takes 65536 characters in one comment
 LISTED = ("declined", "route_missing", "points_missing")
+# A card's last-level cache and peak memory bandwidth, as its maker states them. The cache is read as MiB, the larger of
+# the two readings, and the bandwidth is the peak: neither takes more off a bound than the card's figures allow.
+CARDS = {
+    # AMD Instinct MI355X data sheet (amd.com, documents/instinct-tech-docs/product-briefs,
+    # amd-instinct-mi355x-gpu-brochure.pdf): 256 MB Infinity Cache, 8 TB/s peak memory bandwidth
+    "mi355x": {"cache_bytes": 256 << 20, "bytes_per_us": 8e6},
+}
+# the contracts that are one dense matrix product, and the operands that a launch of it reads
+DENSE = {
+    "bmm@1.0": ("a", "b"),
+    "gemm@1.0": ("a", "b"),
+    "gemm_a4w4_mxfp4@1.0": ("a", "b"),
+    "gemm_a8w8@1.0": ("a", "b"),
+    "gemm_a8w8_blockwise_scaled@1.0": ("a", "b"),
+    "glm53_head@1.0": ("hidden_states", "lm_head_weight"),
+    "mxfp8_bf16_linear@1.0": ("x", "weight"),
+    "mxfp8_linear@1.0": ("x", "w"),
+}
+BYTES = {
+    **dict.fromkeys(("float64", "int64"), 8),
+    **dict.fromkeys(("float32", "int32"), 4),
+    **dict.fromkeys(("bfloat16", "float16"), 2),
+    **dict.fromkeys(("float8_e4m3fn", "float8_e5m2", "int8", "uint8", "bool"), 1),
+}
 # the checker's record of the two sides' small constants that asks for no comparison
 NOTHING_OPEN = ("same", "none")
 LISTS = ("reuse", "kernel", "check", "hold", "low")
@@ -159,9 +187,9 @@ class Times:
             if not (isinstance(value, (int, float)) and value > 0):
                 raise SystemExit(f"time.json has no positive {name}")
 
-    def bounds(self, covers, reached=None):
+    def bounds(self, covers, reached=None, read=None):
         """{item: (its share of the step, upper bound of what the step saves of it)}. Of an item only the part a change
-        at the call site reaches can be saved."""
+        at the call site reaches can be saved. ``read``: {item: the read floor of its launches, us}."""
         out = {}
         for i in covers:
             one = self.items.get(i)
@@ -171,13 +199,17 @@ class Times:
                 raise SystemExit(f"time.json has no us_per_step and one_launch_us_median of {i}")
             part = one["us_per_step"] / self.step_us
             launch = one["one_launch_us_median"]
-            above = 1 - self.floor_us / launch if launch > self.floor_us else 0.0
+            floor, to_read = self.floor_us, (read or {}).get(i, 0.0)
+            # a launch shorter than the read is not one that reads the operands, such as a split GEMM's reduction
+            if launch >= to_read:
+                floor = max(floor, to_read)
+            above = 1 - floor / launch if launch > floor else 0.0
             out[i] = (part, part * (reached or {}).get(i, 1.0) * above)
         return out
 
-    def bound(self, covers, reached=None):
+    def bound(self, covers, reached=None, read=None):
         """The two of all the items together."""
-        each = self.bounds(covers, reached).values()
+        each = self.bounds(covers, reached, read).values()
         return sum(share for share, _ in each), sum(gain for _, gain in each)
 
 
@@ -187,6 +219,47 @@ def read_in(pack, name):
     if not path.is_relative_to(pack.resolve()):
         raise SystemExit(f"{name} is not inside the pack")
     return json.loads(path.read_text())
+
+
+def card_of(pack):
+    """The card of the sample, by the workload the pack's index names (<model>/<card>/<engine>/<load>), or None."""
+    if not (pack / "index.json").is_file():
+        return None
+    workload = (read_in(pack, "index.json").get("load_info") or {}).get("workload")
+    parts = workload.split("/") if isinstance(workload, str) else []
+    return parts[1] if len(parts) > 1 else None
+
+
+def read_floor(question, card):
+    """What a launch of this question takes at least to read the operands the last-level cache cannot hold, or why
+    nothing is taken off for it. None for a question that is not a dense matrix product."""
+    operands = [DENSE.get((one.get("takeover") or {}).get("contract")) for one in question["originals"]]
+    if not all(operands):
+        return None
+    if card not in CARDS:
+        return {
+            "us_per_launch": 0.0,
+            "why_none": "the pack names no card whose cache and bandwidth are known here",
+        }
+    sizes = []
+    for one, names in zip(question["originals"], operands):
+        params = one["takeover"].get("params") or {}
+        args = {arg.get("name"): arg for arg in one.get("args") or []}
+        total = 0
+        for name in names:
+            arg = args.get(params[name]) if isinstance(params.get(name), str) else None
+            shape = (arg or {}).get("shape")
+            if not (shape and arg.get("dtype") in BYTES and all(isinstance(n, int) and n > 0 for n in shape)):
+                return {
+                    "us_per_launch": 0.0,
+                    "why_none": f"the shape or dtype of its operand {params.get(name) or name} is not read",
+                }
+            total += math.prod(shape) * BYTES[arg["dtype"]]
+        sizes.append(total)
+    # the smallest of the calls the question holds: no launch is taken to read more than each of them does
+    held = CARDS[card]
+    us = max(0, min(sizes) - held["cache_bytes"]) / held["bytes_per_us"]
+    return {"us_per_launch": round(us, 3), "operand_bytes": min(sizes), "card": card} | held
 
 
 def stack_of(pack, question):
@@ -447,6 +520,7 @@ def list_of(question, holds, gain, facts, compared):
 
 def ranked(pack, merged, times, facts, compared, records=None):
     lists = {name: [] for name in LISTS}
+    card = card_of(pack)
     for question in merged["questions"]:
         if question["verdict"] not in LISTED and not question.get("earlier"):
             continue
@@ -455,12 +529,21 @@ def ranked(pack, merged, times, facts, compared, records=None):
             one | {"source_reading": records.of(one) if records else None} for one in question["originals"]
         ]
         question = question | {"originals": originals}
-        share, gain = times.bound(question["covers"], question.get("reached"))
+        read = read_floor(question, card)
+        floors = dict.fromkeys(question["covers"], read["us_per_launch"]) if read else None
+        share, gain = times.bound(question["covers"], question.get("reached"), floors)
+        by_launch = times.bound(question["covers"], question.get("reached"))[1]
         # one call of the kernel also stands for these launches, which other questions cover
         removes = question.get("removes") or {}
         gone = times.bound(removes, removes)[1]
         unsure = question.get("removes_open") or {}
         gain += gone
+        by_launch += gone
+        whole = None
+        if read and "operand_bytes" in read:
+            us = read["operand_bytes"] / read["bytes_per_us"]
+            floors = dict.fromkeys(question["covers"], us)
+            whole = round(times.bound(question["covers"], question.get("reached"), floors)[1] + gone, 6)
         holds = holds_of(question)
         which, not_compared = list_of(question, holds, gain, facts, compared)
         one = question["originals"][0]
@@ -474,6 +557,9 @@ def ranked(pack, merged, times, facts, compared, records=None):
                 "share_of_kernel_time": question["share"],
                 "share_of_step": round(share, 6),
                 "gain_bound_of_step": round(gain, 6),
+                "gain_bound_by_launch_floor_of_step": round(by_launch, 6),
+                "read_floor": read,
+                "gain_bound_if_read_whole_of_step": whole,
                 "reached": question.get("reached") or {},
                 "removes": removes,
                 "launches": question.get("launches") or {},
@@ -628,6 +714,36 @@ def how_to_verify(question, which):
     )
 
 
+def read_whole(question):
+    """The bound were the operands read whole, where that is another figure than the bound itself, or None."""
+    whole = question.get("gain_bound_if_read_whole_of_step")
+    if whole is None or f"{whole:.2%}" == f"{question['gain_bound_of_step']:.2%}":
+        return None
+    return whole
+
+
+def read_line(read, question):
+    """What a question says of its read floor, the second floor, beside the launch floor."""
+    if why := read.get("why_none"):
+        return f"- **Read floor**: none taken off, {why}"
+    size, cache = read["operand_bytes"], read["cache_bytes"]
+    whole = read_whole(question)
+    beside = (
+        ""
+        if whole is None
+        else f". Were its operands read whole from memory, nothing from the cache, the bound would be {whole:.2%}: "
+        "that one is not a bound"
+    )
+    if not read["us_per_launch"]:
+        return f"- **Read floor**: none, its operands ({size / 1e6:.0f} MB a launch) fit in the last-level cache{beside}"
+    return (
+        f"- **Read floor**: {read['us_per_launch']:.1f} us a launch: {size / 1e9:.2f} GB of operands, less what the "
+        f"{cache >> 20} MiB last-level cache holds, at {read['bytes_per_us'] / 1e6:g} TB/s peak ({read['card']}). It "
+        "counts for the launches at least that long; by the launch floor alone the bound would be "
+        f"{question['gain_bound_by_launch_floor_of_step']:.2%} of the step{beside}"
+    )
+
+
 def details(question, which, times):
     out = [
         f"#### {question['priority'] or '—'} · {question['id']} · {plain(question['call_site']['function'])}"
@@ -648,6 +764,8 @@ def details(question, which, times):
     beside = sum(o.get("off_critical_path") or 0 for o in items) / max(
         sum(o["us_per_step"] for o in items), 1e-9
     )
+    if read := question.get("read_floor"):
+        out.append(read_line(read, question))
     partly = {i: r for i, r in question["reached"].items() if r < 0.995}
     if partly:
         said = ", ".join(f"{r:.0%} of {i}" for i, r in partly.items())
@@ -803,13 +921,23 @@ def union_of(counted):
     return max(least, *unnamed, 0.0), min(1.0, most + sum(unnamed))
 
 
+def read_floors(questions):
+    """{item: the read floor that every question counting it allows}; none for one that a question makes unnecessary."""
+    floors = {}
+    for question in questions:
+        us = (question.get("read_floor") or {}).get("us_per_launch", 0.0)
+        for item in question["covers"]:
+            floors[item] = min(floors.get(item, us), us)
+    return floors | {item: 0.0 for question in questions for item in question["removes"]}
+
+
 def together(questions, times):
     """{item: (the least, the most)}: between which the bound lies of what the step saves of it by all the questions."""
     counted = {}
     for question in questions:
         for item, one in counted_of(question).items():
             counted.setdefault(item, []).append(one)
-    whole = {item: gain for item, (_, gain) in times.bounds(counted).items()}
+    whole = {item: gain for item, (_, gain) in times.bounds(counted, read=read_floors(questions)).items()}
     return {item: tuple(whole[item] * part for part in union_of(held)) for item, held in counted.items()}
 
 
@@ -870,17 +998,27 @@ def report(lists, merged, times, about):
         "",
     ]
     if given or lists["check"]:
+        # a column of its own only where some question has a second figure
+        beside = any(read_whole(q) is not None for which in KINDS for q in lists[which])
+        second = " If read whole (not a bound) |" if beside else ""
         out += [
-            "| Priority | Question | Kind | Call site | Contract | At most of the step | Note |",
-            "|---|---|---|---|---|---|---|",
+            f"| Priority | Question | Kind | Call site | Contract | At most of the step |{second} Note |",
+            "|---|---|---|---|---|---|---|" + ("---|" if beside else ""),
         ]
         for which in KINDS:
-            out += [
-                f"| {q['priority']} | {q['id']} | {kind_of(which, q)} | "
-                f"{code(q['call_site']['function'])} | {code(q['contract'])} | {q['gain_bound_of_step']:.2%} | "
-                f"{plain('; '.join(q['marks'])) or '—'} |"
-                for q in lists[which]
-            ]
+            for q in lists[which]:
+                whole = read_whole(q)
+                if not beside:
+                    second = ""
+                elif whole is None:
+                    second = " — |"
+                else:
+                    second = f" {whole:.2%}; the bound takes {q['read_floor']['cache_bytes'] >> 20} MiB of cache off |"
+                out.append(
+                    f"| {q['priority']} | {q['id']} | {kind_of(which, q)} | {code(q['call_site']['function'])} | "
+                    f"{code(q['contract'])} | {q['gain_bound_of_step']:.2%} |{second} "
+                    f"{plain('; '.join(q['marks'])) or '—'} |"
+                )
         out.append("")
     for which in LISTS:
         if lists[which]:
@@ -978,6 +1116,7 @@ def main(argv=None):
         "step_us_median": times.step_us,
         "step_from": times.step_from,
         "launch_floor_us": times.floor_us,
+        "card": card_of(args.pack),
         "merged_sha256": hashlib.sha256(args.merged.read_bytes()).hexdigest(),
         "suggested": len(lists["reuse"]) + len(lists["kernel"]),
         "to_compare": len(lists["check"]),

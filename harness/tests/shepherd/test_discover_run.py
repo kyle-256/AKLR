@@ -191,10 +191,18 @@ elif "silent" not in words:
     again = (here / "previous.json").is_file()
     index = (inputs / "evidence/index.json").read_text()
     saw = {"index": index, "task": (inputs / "TASK.md").read_text(), "tree": sorted(p.name for p in inputs.iterdir())}
-    file = "weak.py" if "weak" in words and not (again and "stubborn" not in words) else "strong.py"
+    back = "## Returned by the checker" in prompt
+    kept = "weak" in words and (not (again and "stubborn" not in words) or ("obstinate" in words and back))
+    file = "weak.py" if kept else "strong.py"
     item = {"id": "A1", "covers": [here.name.split("_")[0]], "evidence": [{"file": file}], "saw": saw}
-    if "sloppy" in words and again and "## Returned by the checker" not in prompt:
+    if "sloppy" in words and again and not back:
         item["bad"] = True
+    if "careless" in words and (not back or "stubborn" in words):
+        item["bad"] = True
+    if "broken" in words and back:
+        item["broken"] = True
+    if again and "careless" in words:  # anything added to an item makes it another claim
+        item["had_bad"] = json.loads((here / "previous.json").read_text())["items"][0].get("bad", False)
     (here / "answers.json").write_text(json.dumps({"items": [item]}))
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False}))
 """
@@ -212,6 +220,8 @@ assert pathlib.Path(args.tree).name == "aklr_tree" and (pathlib.Path(args.tree) 
 items = []
 for path in map(pathlib.Path, args.answers):
     items += [item | {"id": f"{path.parent.name}:{item['id']}"} for item in json.loads(path.read_text())["items"]]
+if any(item.get("broken") for item in items):
+    raise SystemExit("an answer that cannot be merged")
 shape = {"verdict": "declined"}
 questions = [{"id": f"Q{n}", "covers": [i["id"]], "originals": [i]} | shape for n, i in enumerate(items, 1)]
 pathlib.Path(args.out).mkdir(parents=True)
@@ -481,6 +491,52 @@ def test_a_second_answer_the_checker_rejects_goes_back_once_with_the_reasons(tmp
     )  # what it was asked before, and why not this answer
     final = json.loads((out / "decode/reviewed.json").read_text())
     assert [q["originals"][0].get("bad") for q in final["questions"]] == [None, None]
+
+
+@pytest.mark.parametrize(
+    "words, still",
+    [("careless", {}), ("careless stubborn", {"g1": ["A1"]})],
+    ids=["corrected", "still wrong"],
+)
+def test_a_first_answer_the_checker_rejects_goes_back_once_and_what_it_cost_is_recorded(
+    tmp_path, client, words, still
+):
+    pack = make_pack(tmp_path, {"decode": {"g1": words, "g2": ""}})
+    out = tmp_path / "out"
+    assert run.main([*given(pack), "--out", str(out)], client=client) == 0
+    back = json.loads((out / "run_record.json").read_text())["stages"]["decode/returned"]
+    assert back["rejected"] == {"g1": ["A1"]} and back["still_rejected"] == still
+    assert list(back["agents"]) == ["g1_returned"] and back["exit"] == 0 and "output_tokens" in back["used"]
+    asked = (out / "decode/logs/returned/g1_returned.prompt.txt").read_text()
+    assert "no such line" in asked and "## The review" not in asked
+    final = json.loads((out / "decode/reviewed.json").read_text())
+    assert [q["originals"][0].get("bad", False) for q in final["questions"]] == [bool(still), False]
+    # the first answers stay beside the ones that count
+    first = json.loads((out / "decode/answers/g1/answers.json").read_text())
+    assert first["items"][0]["bad"]
+
+
+def test_an_answer_given_back_that_does_not_merge_leaves_the_one_before_it(tmp_path, client):
+    """In both places where the checker's reasons go back: the first answers and the second ones."""
+    pack = make_pack(
+        tmp_path, {"decode": {"g1": "careless broken", "g2": ""}, "prefill": {"g1": "weak sloppy broken"}}
+    )
+    out = tmp_path / "out"
+    assert run.main([*given(pack), "--out", str(out)], client=client) == 0
+    stages = json.loads((out / "run_record.json").read_text())["stages"]
+    for fixes in (stages["decode/returned"], stages["prefill/second"]["once_more"]):
+        assert fixes["exit"] and "cannot be merged" in fixes["said"] and "still_rejected" not in fixes
+    for phase in ("decode", "prefill"):
+        original = json.loads((out / phase / "reviewed.json").read_text())["questions"][0]["originals"][0]
+        assert original["bad"] and "broken" not in original
+
+
+def test_the_second_round_starts_from_the_answers_the_review_read(tmp_path, client):
+    pack = make_pack(tmp_path, {"decode": {"g1": "careless weak obstinate", "g2": ""}})
+    out = tmp_path / "out"
+    assert run.main([*given(pack), "--out", str(out)], client=client) == 0
+    second = json.loads((out / "decode/second/answers/g1/answers.json").read_text())
+    assert second["items"][0]["had_bad"] is False  # it was given the corrected answer, not the first one
 
 
 def concluded(name, verdict, covers, stands=None, reviewed=True, why="w"):
