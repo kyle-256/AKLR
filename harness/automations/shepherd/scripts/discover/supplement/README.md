@@ -1,0 +1,78 @@
+# Supplement missing measurements
+
+Some calls stay native only because no schema holds a measured point for them. This lists such points from a sample,
+measures them on one GPU and writes the schema files that may be suggested. Nothing is written into the AKLR tree, and
+nothing here says what a service gains.
+
+```bash
+# off the card: what only lacks a measurement. --records takes AKLR's call records (AKLR_EXPORT=1)
+python3 candidates.py --tree AKLR --out LIST --records EXPORT_DIR \
+    --reviewed run/prefill/reviewed.json=PACK/prefill/evidence --evidence PACK/prefill/evidence
+# only for a call site whose launches the sample names no operator for
+python3 launches.py TRACE.json.gz... --at KERNEL_NAME_PART --before 1 --after 3 \
+    --contract ID --axes '{"n_tokens": 64}' --out SITE.json
+python3 measure.py freeze --list LIST/measure.json --tree AKLR --out PLAN [--launches SITE.json]...
+# as root, with the serving image unpacked below DIR: does each Baseline run what the sample ran
+python3 -I native_check.py --plan PLAN --tree AKLR --image DIR --out CHECK.log [--env NAME=VALUE]...
+# prints the freeze number; --image is what the card has to run
+python3 measure.py seal --plan PLAN --native CHECK.log --tree AKLR --image REF@sha256:HEX
+# on the card, a machine of that image
+python3 measure.py run --plan PLAN --tree AKLR --image REF@sha256:HEX --out RUN --device 0
+```
+
+`candidates.py` reads the tree with the checker of [discover/campaign/check](https://github.com/zhenhuang12/AKLR/pull/185)
+and says so where the checkout does not have it. The other programs need only `discover/patch`.
+
+## Where a point comes from
+
+| Source | Gives the key | Notes |
+|---|---|---|
+| AKLR's call records | exactly | the serving process runs with `AKLR_EXPORT=1` and `AKLR_EXPORT_DIR` |
+| points of a checked question | exactly | only where a route already asks about the call |
+| a pack's route records | no | their fallbacks for a missing point are counted, not measured |
+
+## What is listed
+
+- **measure**: a compiled kernel sits at the point and is not measured.
+- **try**: no kernel sits at the point, and a neighbouring one may serve it: same contract, attributes and layout,
+  and either one input dtype or one constant axis apart and passing at these sizes, or the same key and passing at
+  sizes within a factor of 2 per axis.
+
+## The kernel has to replace what the sample ran
+
+A kernel as accurate as another implementation may be less accurate than the engine's, so an entry is measured only
+where the contract's Baseline is shown to run what the sample ran, first without a card and again on it.
+
+| The check says | When | Measured |
+|---|---|---|
+| `same` | the Baseline runs the operators of the sample's launches | yes |
+| `same_by_kernels` | the sample names no operator for some launches, or the Baseline cannot run without a card, and a graph capture of the Baseline on the card records the call site's kernels: the same names, grids and blocks, as many, in the same order | yes |
+| `differs` | it runs other operators | no |
+| `unchecked` | neither could be shown | no |
+
+For `same_by_kernels` the sample's launches have to be given (`--launches`, written by `launches.py` from the sample's
+traces). Only the launches between the capture's begin and end are compared: a profile holds others, such as the two
+fills `torch.cuda.graph` makes on entry. Where launches are given they have to match even if the operators do.
+
+`native_check.py` runs the commit of `--tree` in the image, confined as `discover/patch/verify.py` confines a patch,
+with no card. The image has to hold the AITER that the tree's `stack.json` names: another one dispatches otherwise, and
+the program stops instead of answering. `--import` names another engine module that binds its GPU names on import.
+
+`seal` records the check's and the matcher's version, the AITER and the commit of `--tree`, and the image. `run`
+measures nothing where one of these is another one. It asks the check again on the card before it measures the first
+entry: one that is not the same there is not measured and says why, the others are (`RUN/verdicts.json`). The image
+cannot be read from inside it, so `--image` is what the machine was asked for, by digest.
+
+## What `run` asks of an entry, in this order
+
+1. On the inputs of the seeds fixed by `freeze`, no error of the kernel against the contract's reference is above the
+   native implementation's, for any metric of any output.
+2. A kernel taken from a coarser input dtype gives other outputs and errors when that input is rounded to it. A kernel
+   taken from another constant axis needs no such proof: at the new size it has to agree with the reference.
+3. `python -m aklr validate` passes accuracy and reaches the least speedup at every listed size.
+
+A kernel refused by one of these three still has its errors at every size and its speed taken, so that the result says
+how far off it is. `RUN/results.json` holds, for every size, both kernels' errors pooled over the seeds, which is what
+is judged, and under `by_seed` those of each seed alone. `RUN/note.md` says errors and speed apart. The schema files
+under `RUN/accepted` go into a change of their own, and a comparison of the service with and without them is still to be
+run.
