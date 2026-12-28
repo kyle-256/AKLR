@@ -355,7 +355,7 @@ class Card(ItemStage):
                     provider.run_on(machines, job, record, asked, context.queue_s(limits["start"]), poll)
                     return record, ""
                 except provider.MachineError as error:
-                    context.log(f"the card machine failed: {error}")
+                    context.log(f"the card machine failed: {error} {record.get('why', '')}".rstrip())
                     # a request refused, or waited out: asking again at once would only repeat it
                     if provider.held_s(asked) is None:
                         if first is None:

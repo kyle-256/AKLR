@@ -11,7 +11,8 @@ object with:
                             three calls below, from any process.
     status(handle) -> {"state": "starting" | "running" | "succeeded" | "failed", "why": str}
                             "starting" until a machine runs the job. "failed" of a job that no machine ever ran says
-                            "ran": False.
+                            "ran": False. "starting" with "none_to_come": why says that no machine is to be expected for
+                            the job, though one was asked for, as where the cluster gave up on making one.
     stop(handle)            end the job and give the machine back; doing it twice is not an error
     gone(handle) -> bool    True only after looking and finding no such machine
 
@@ -180,6 +181,9 @@ def run_on(provider, job, record, path, queue_s, poll=1.0, between=BETWEEN):
                 record["why"] = str(said.get("why"))[:300]
                 raise MachineError("Sampling failed on the machine; its log is on the runner.")
             if "running_since" not in record:
+                if record["state"] == "starting" and said.get("none_to_come"):
+                    record["why"] = str(said["none_to_come"])[:300]
+                    raise MachineError("No machine is to be had for the job.")
                 if time.time() > began + queue_s:
                     raise MachineError("The machine did not come up in time.")
             elif time.time() > record["running_since"] + job["run_s"]:

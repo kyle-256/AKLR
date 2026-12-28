@@ -1213,6 +1213,20 @@ def test_a_job_that_runs_past_its_time_is_stopped_from_when_it_began_to_run(tmp_
     assert "passed its time limit" in raised and 1 <= held < 5
 
 
+def test_a_job_that_no_machine_is_to_be_had_for_is_given_up_without_waiting_it_out(tmp_path):
+    none = {"state": "starting", "none_to_come": "the cluster gave up on making a machine"}
+    began = time.time()
+    raised, record, held = ran_on(tmp_path, Queued(0, none), run_s=60, queue_s=60)
+    assert "No machine is to be had" in raised and time.time() - began < 30 and held is None
+    assert record["why"] == none["none_to_come"] and "cluster" not in raised
+
+
+def test_a_job_that_is_running_is_not_given_up_for_a_word_on_machines(tmp_path):
+    said = {"state": "running", "none_to_come": "no"}
+    raised, _, held = ran_on(tmp_path, Queued(0, said, {"state": "succeeded"}), run_s=60, queue_s=60)
+    assert not raised and held < 30
+
+
 @pytest.mark.parametrize("said, was_held", [({}, True), ({"ran": True}, True), ({"ran": False}, False)])
 def test_a_failed_job_held_a_machine_unless_the_provider_says_none_ran_it(tmp_path, said, was_held):
     raised, _, held = ran_on(tmp_path, Queued(0, {"state": "failed"} | said), run_s=60, queue_s=60)
