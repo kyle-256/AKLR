@@ -94,7 +94,10 @@ def loopback_up():
 
 
 def environment(env):
-    return {k: v for k, v in env.items() if not CREDENTIAL.search(k)} | LOOPBACK_ONLY
+    # git's settings by variables go as a whole: their names belong together (git stops at a count whose key is missing),
+    # and a header with a token is set this way
+    kept = {k: v for k, v in env.items() if not (CREDENTIAL.search(k) or k.startswith("GIT_CONFIG"))}
+    return kept | LOOPBACK_ONLY
 
 
 def landlock():

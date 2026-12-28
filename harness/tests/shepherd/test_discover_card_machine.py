@@ -31,7 +31,7 @@ SHUT = """
 import json, os, sys
 words = sys.argv[1:]
 if "-c" in words and "def unreached" in words[words.index("-c") + 1]:
-    names = ("egress", "metadata_and_token", "outside_hidden", "weights_read_only")
+    names = ("git_settings_gone", "egress", "metadata_and_token", "outside_hidden", "weights_read_only")
     bad = os.environ.get("STAND_IN_OPEN", "")
     print("LOOK " + json.dumps({name: [name != bad, ["as the stand-in says"]] for name in names}))
     sys.exit(0)
@@ -48,6 +48,10 @@ versions = [json.loads(Path(p).read_text()) for p in given("--version")]
 assert all(Path(v["checkout"], "aklr").is_dir() for v in versions)
 patched = [(Path(v["checkout"]) / "aklr/plugins/routes/decode_q1.py").is_file() for v in versions]
 assert patched == [False, True], patched
+# what was compiled before anything was shut in is there again, and nothing an earlier shut-in run left
+work = Path(given("--work")[0])
+assert (work / "compiled-before").is_file() and not (work.parent / "left-by-a-run").exists(), list(work.parent.iterdir())
+(work.parent / "left-by-a-run").write_text("x")
 gain = float(os.environ.get("STAND_IN_GAIN", "0.1"))
 repetitions = []
 for repeat in range(repeats):
@@ -67,6 +71,26 @@ for repeat in range(repeats):
         said = {"total_input_tokens": 90000, "total_output_tokens": 10000, "num_prompts": 100, "max_concurrency": 4}
         (folder / "w/c4/result.json").write_text(json.dumps(said))
 (out / "results.json").write_text(json.dumps({"outcome": "measured", "repetitions": repetitions}))
+(out / "not-a-record").symlink_to("/etc/hostname")
+"""
+# in place of the run that compiles beforehand: only the unchanged checkout, and it leaves what it compiled
+WARM = """
+import json, sys
+from pathlib import Path
+words = sys.argv[1:]
+given = lambda name: [words[k + 1] for k, word in enumerate(words) if word == name]
+[version] = [json.loads(Path(p).read_text()) for p in given("--version")]
+assert not (Path(version["checkout"]) / "aklr/plugins/routes/decode_q1.py").exists()
+Path(given("--work")[0]).mkdir(parents=True, exist_ok=True)
+(Path(given("--work")[0]) / "compiled-before").write_text("x")
+"""
+# job.py, leaving something behind that the next shut-in run must not find
+JOB = """
+import os, sys
+from pathlib import Path
+words = sys.argv[1:]
+(Path(words[words.index("--out") + 1]).parent / "left-by-a-run").write_text("x")
+os.execv(sys.executable, [sys.executable, "-B", *words])
 """
 WATCH = """
 import json, sys, time
@@ -90,7 +114,7 @@ def free_port():
 
 def stand_ins(at):
     """(the programs file, HF_HUB_CACHE) of a machine that needs no card."""
-    for name, text in (("shut", SHUT), ("measure", MEASURE), ("watch", WATCH)):
+    for name, text in (("shut", SHUT), ("measure", MEASURE), ("watch", WATCH), ("warm", WARM), ("job", JOB)):
         (at / f"stand_{name}.py").write_text(text)
     hub = at / "hub"
     repo = hub / "models--org--m"
@@ -110,7 +134,16 @@ def stand_ins(at):
         "fetch": nothing,
         "resolve": [sys.executable, "-c", f"print('RESOLVED ' + {json.dumps(json.dumps(plan))})"],
         "shut": [sys.executable, str(at / "stand_shut.py")],
-        "job": [*python, str(CARD / "job.py"), "--device", "cpu", "--port", str(free_port())],
+        "job": [
+            *python,
+            str(at / "stand_job.py"),
+            str(CARD / "job.py"),
+            "--device",
+            "cpu",
+            "--port",
+            str(free_port()),
+        ],
+        "warm": [*python, str(at / "stand_warm.py")],
         "measure": [*python, str(at / "stand_measure.py")],
         "watch": [*python, str(at / "stand_watch.py")],
         "homes": [str(at / "home")],
@@ -140,6 +173,11 @@ def job_of(world, patch_file, function="score", repeats=2):
     return at / "job.json", patch
 
 
+def git_of(*pair, count="1"):
+    """git's settings by variables: one pair of ``pair``."""
+    return {"GIT_CONFIG_COUNT": count, "GIT_CONFIG_KEY_0": pair[0], "GIT_CONFIG_VALUE_0": pair[1]}
+
+
 def command_of(world, job, out, programs):
     words = [sys.executable, "-I", "-B", CARD / "machine.py", job, out, "--tree", world / "tree"]
     return [str(word) for word in (*words, "--programs", programs)]
@@ -149,7 +187,8 @@ def on_the_machine(world, job, **more):
     """(exit code, what it printed, OUT)."""
     programs, hub = stand_ins(world)
     env = {name: value for name, value in os.environ.items() if not machine.shut.CREDENTIAL.search(name)}
-    env |= {"HF_HUB_CACHE": str(hub), "PYTHONPATH": os.pathsep.join([str(world / "image"), str(REPO)])} | more
+    env |= {"HF_HUB_CACHE": str(hub), "PYTHONPATH": os.pathsep.join([str(world / "image"), str(REPO)])}
+    env |= git_of("safe.directory", "*") | more
     out = world / "out"
     words = command_of(world, job, out, programs)
     done = subprocess.run(words, capture_output=True, text=True, timeout=900, env=env)
@@ -191,14 +230,34 @@ def test_a_route_that_hands_back_is_not_hit_and_is_not_measured(world):
 
 @pytest.mark.parametrize(
     ("more", "check"),
-    [({"STAND_IN_OPEN": "egress"}, "egress"), ({"SOME_API_KEY": "x"}, "credentials_environment")],
-    ids=["the network is reached", "a credential in the environment"],
+    [
+        ({"STAND_IN_OPEN": "egress"}, "egress"),
+        ({"SOME_API_KEY": "x"}, "credentials_environment"),
+        (git_of("http.extraheader", "x"), "credentials_environment"),
+        ({"TMPDIR": "SHARED"}, "nothing_needed_on_the_shared_disk"),
+        ({"HF_HUB_CACHE": "SHARED"}, "nothing_needed_on_the_shared_disk"),
+    ],
+    ids=[
+        "the network is reached",
+        "a credential in the environment",
+        "one among git's",
+        "the job on the shared disk",
+        "the weights on the shared disk",
+    ],
 )
 def test_no_server_is_started_where_isolation_does_not_hold(world, more, check):
     job, _ = job_of(world, cards.route(), function="mlp")
     programs, hub = stand_ins(world)
     env = {name: value for name, value in os.environ.items() if not machine.shut.CREDENTIAL.search(name)}
-    env |= {"HF_HUB_CACHE": str(hub)} | more
+    env |= {"HF_HUB_CACHE": str(hub)}
+    if "SHARED" in more.values():
+        # the disk the runner shares, and what is put on it
+        shared = world / "shared"
+        shutil.copytree(hub, shared / "hub", dirs_exist_ok=True)
+        said = json.loads(programs.read_text()) | {"shared": str(shared)}
+        programs.write_text(json.dumps(said))
+        more = {name: str(shared / "hub" if name == "HF_HUB_CACHE" else shared) for name in more}
+    env |= more
     out = world / "out"
     words = command_of(world, job, out, programs)
     done = subprocess.run(words, capture_output=True, text=True, timeout=300, env=env)
@@ -247,6 +306,7 @@ def test_what_is_looked_at_from_inside(tmp_path, reached):
     )
     said = {name: ok for name, (ok, _) in json.loads(done.stdout[5:]).items()}
     assert said == {
+        "git_settings_gone": True,
         "egress": not reached,
         "metadata_and_token": False,
         "outside_hidden": False,
@@ -324,3 +384,191 @@ def test_calls_served_count_only_where_the_patch_was_in(tmp_path):
     ranks = {"0": {"served": {"a@1": 2}}, "1": {"served": {"a@1": 3, "b@1": 9}}}
     verdict = {"contract": "a@1", "ranks": {"P": ranks, "N": ranks, "F": ranks, "S": ranks}}
     assert machine.served_calls(verdict) == 10
+
+
+GOOD = git_of("safe.directory", "/some/tree")
+
+
+@pytest.mark.parametrize(
+    ("env", "proven"),
+    [
+        ({}, []),
+        (GOOD, ["GIT_CONFIG_KEY_0"]),
+        (git_of("safe.directory", "*"), ["GIT_CONFIG_KEY_0"]),
+    ],
+    ids=["none", "a checkout it may read", "any checkout"],
+)
+def test_git_settings_that_only_say_what_may_be_read_are_no_credential(env, proven):
+    names, said = machine.git_settings(env)
+    assert names == proven and said["ok"] is True, said
+    assert "/some/tree" not in json.dumps(said)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        git_of("http.extraheader", "AUTHORIZATION: basic c2VjcmV0"),
+        git_of("url.https://x:t0ken@host/.insteadOf", "https://host/"),
+        git_of("url.ssh://host/.insteadOf", "/a"),
+        git_of("Safe.Directory", "/a"),
+        # one fewer than there are
+        GOOD | {"GIT_CONFIG_KEY_1": "safe.directory", "GIT_CONFIG_VALUE_1": "/b"},
+        git_of("safe.directory", "/a", count="2"),
+        git_of("safe.directory", "/a", count="9"),
+        git_of("safe.directory", "/a", count="01"),
+        git_of("safe.directory", "/a@b"),
+        git_of("safe.directory", "/a\n/b"),
+        git_of("safe.directory", "/https://host"),
+        git_of("safe.directory", "relative"),
+        {"GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "/a"},
+        GOOD | {"GIT_CONFIG_KEY_00": "safe.directory"},
+        GOOD | {"GIT_CONFIG_PARAMETERS": "'http.extraheader'='x'"},
+        GOOD | {"GIT_CONFIG_GLOBAL": "/a"},
+        {"GIT_CONFIG_SYSTEM": "/a"},
+    ],
+    ids=[
+        "a header",
+        "an address with a token",
+        "a rewritten address",
+        "another spelling",
+        "a count one short",
+        "a count one over",
+        "too many",
+        "a padded count",
+        "an @",
+        "a newline",
+        "an address as a path",
+        "a relative path",
+        "no count",
+        "a number with no pair",
+        "parameters",
+        "another global file",
+        "another system file",
+    ],
+)
+def test_git_settings_that_could_carry_a_credential_are_refused(env):
+    names, said = machine.git_settings(env)
+    assert names == [] and said["ok"] is False and said["why"], said
+    assert not any(
+        value in json.dumps(said) for value in env.values() if len(value) > 4 and value != "safe.directory"
+    )
+
+
+def test_nothing_of_gits_variables_is_left_to_what_is_shut_in():
+    env = GOOD | {
+        "GIT_CONFIG_PARAMETERS": "p",
+        "GIT_CONFIG_GLOBAL": "/a",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_DIR": "/d",
+    }
+    kept = machine.shut.environment(env)
+    assert not [name for name in kept if name.startswith("GIT_CONFIG")] and kept["GIT_DIR"] == "/d"
+
+
+def a_machine(tmp_path, monkeypatch, job=None, programs=None):
+    """A Machine of an empty tree, to call one step of."""
+    (tmp_path / "tree").mkdir()
+    (tmp_path / "job.json").write_text(json.dumps(job or {}))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    return machine.Machine(tmp_path / "job.json", tmp_path / "tree", tmp_path / "out", programs)
+
+
+REFUSED_MOUNT = (
+    "shut.py: PermissionError: [Errno 13] mount of /shared_nfs: Permission denied: nothing is started\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("first", "goes_on"),
+    [
+        (REFUSED_MOUNT, True),
+        (
+            "shut.py: PermissionError: [Errno 1] no mount and network namespace could be made: nothing is started\n",
+            False,
+        ),
+        ("shut.py: OSError: [Errno 22] mount of /x: Invalid argument: nothing is started\n", False),
+        ("Traceback\n", False),
+    ],
+    ids=["mount denied", "no namespace", "another failure of a mount", "something else"],
+)
+def test_the_cover_is_given_up_only_where_mount_is_denied(tmp_path, monkeypatch, first, goes_on):
+    made = a_machine(tmp_path, monkeypatch)
+    ran = []
+
+    def run(step, argv, *more):
+        ran.append(("--cover-network" in argv, step))
+        (made.base / "logs").mkdir(exist_ok=True)
+        (made.base / f"logs/{step}.log").write_text(first)
+        if len(ran) == 1:
+            raise machine.Broke("ended 97")
+        return "LOOK {}"
+
+    monkeypatch.setattr(made, "run", run)
+    if goes_on:
+        assert made.look(["true"]) == "LOOK {}"
+        assert ran == [(True, "isolation"), (False, "isolation-uncovered")]
+        # and every later shut-in run is started the same way
+        assert "--cover-network" not in made.shut(["true"], made.work)
+    else:
+        with pytest.raises(machine.Broke):
+            made.look(["true"])
+        assert ran == [(True, "isolation")] and made.cover is True
+    shutil.rmtree(made.base)
+
+
+@pytest.mark.parametrize("covered", [True, False])
+def test_the_isolation_record_says_what_is_left_uncovered(tmp_path, monkeypatch, covered):
+    made = a_machine(tmp_path, monkeypatch, programs={"homes": [], "shared": str(tmp_path / "none")})
+    made.cover = covered
+    monkeypatch.setattr(made, "look", lambda argv: "LOOK {}")
+    made.isolation(tmp_path)
+    said = json.loads((made.out / "isolation_check.json").read_text())
+    assert said["residual"] == ([] if covered else [machine.UNCOVERED])
+    assert covered or "cannot read, list or write" in said["residual"][0]
+    shutil.rmtree(made.base)
+
+
+def test_what_a_shut_in_run_left_is_taken_without_following_it(tmp_path, monkeypatch):
+    made = a_machine(tmp_path, monkeypatch)
+    (tmp_path / "secret.json").write_text('{"s": 1}')
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere/server.log").write_text("not of the run")
+    left = made.work / "compare-c1"
+    (left / "repetitions/1-A").mkdir(parents=True)
+    (left / "repetitions/1-A/server.log").write_text("said")
+    (left / "repetitions/1-A/dump.pt").write_text("large")
+    (left / "results.json").symlink_to(tmp_path / "secret.json")
+    (left / "repetitions/2-B").symlink_to(tmp_path / "elsewhere")
+    taken = made.take(left, "compare-c1")
+    assert sorted(str(p.relative_to(taken)) for p in taken.rglob("*") if p.is_file()) == [
+        "repetitions/1-A/server.log"
+    ]
+    assert not taken.is_relative_to(made.work)
+    # the directory itself turned into a link
+    (made.work / "compare-c2").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(machine.Broke):
+        made.take(made.work / "compare-c2", "compare-c2")
+    shutil.rmtree(made.base)
+
+
+def test_a_workload_that_is_not_the_one_sampled_is_not_run(tmp_path, monkeypatch):
+    sampled = {"weights": {"repo": "org/m"}, "recipe_sha256": "a", "registered_sha256": None, "commit": "c"}
+    (tmp_path / "plan.json").write_text(json.dumps(sampled))
+    made = a_machine(tmp_path, monkeypatch, {"sample": {"plan": "plan.json"}})
+    made.as_sampled(sampled | {"client": {}})
+    for other in ({"recipe_sha256": "b"}, {"weights": {"repo": "org/n"}}, {"registered_sha256": "r"}):
+        with pytest.raises(machine.Broke, match=next(iter(other))):
+            made.as_sampled(sampled | other)
+    shutil.rmtree(made.base)
+
+
+def test_the_registration_is_taken_with_the_recipes_beside_it(tmp_path, monkeypatch):
+    cards.write(
+        tmp_path, {"inputs/sample/registered.yaml": "models: {}\n", "inputs/sample/recipes/a.json": "{}"}
+    )
+    job = {"workload": "w", "concurrency": 4, "sample": {"registered": "inputs/sample/registered.yaml"}}
+    made = a_machine(tmp_path, monkeypatch, job)
+    assert made.registered == made.trusted / "registered/registered.yaml"
+    assert (made.registered.parent / "recipes/a.json").is_file()
+    assert made.measured_words([], 1, made.work)[-2:] == ["--registered", str(made.registered)]
+    shutil.rmtree(made.base)

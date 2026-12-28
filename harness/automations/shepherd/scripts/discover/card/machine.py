@@ -3,35 +3,46 @@
     python3 -I -B machine.py JOB OUT --tree AKLR [--programs FILE]
 
 JOB is job.json of the stage's job directory: {"candidates": {name: {"patch", "record"?, "chain"}}, "goal", "workload",
-"concurrency", "sample": {"manifest", "registered"?}}, its paths below that directory. "registered" is the runner's
-file of models e2e.yaml does not have, where the workload is one of those. The weights are those of HF_HUB_CACHE. OUT
-gets what flow/stages/card.py lists.
+"concurrency", "sample": {"manifest", "plan"?, "registered"?}}, its paths below that directory. "registered" is the
+runner's file of models e2e.yaml does not have, where the workload is one of those; the recipes it names are beside it.
+"plan" is the sample's: a workload that resolves here to another one than was sampled is not run. The weights are those
+of HF_HUB_CACHE. OUT gets what flow/stages/card.py lists.
 
 The order, each step only after the one before:
 
-1. isolation_check.json. The environment and the disk of the machine hold no credential, the weights are read-only, and
-   a process shut in (shut.py) reaches neither the network nor the cluster, reads nothing outside and lists nothing of
-   a shared disk. One that does not hold: the file says so and no server is started. That the machine is one-time, is
-   deleted afterwards and is seen gone, and how much is fetched back, is for the runner to hold: it owns the machine.
-2. The install of the unchanged checkout and the fetch of the load client, the last things that reach out.
+1. isolation_check.json. The environment and the disk of the machine hold no credential (git_settings() says what
+   counts as none among git's own variables), the weights are read-only, nothing a shut-in process reads or writes is
+   on the shared disk, and such a process (shut.py) reaches neither the network nor the cluster, reads nothing outside
+   and neither reads, lists nor writes the shared disk. One that does not hold: the file says so and no server is
+   started. That the machine is one-time, is deleted afterwards and is seen gone, and how much is fetched back, is for
+   the runner to hold: it owns the machine.
+   Where the container may mount, the network file systems are covered and the shut-in process cannot see them. Where
+   it may not (AppArmor's docker-default), they are not, and the record says what is left under "residual".
+2. The install of the unchanged checkout, the fetch of the load client, and one run of the workload on that checkout,
+   which compiles what it compiles without any candidate. The last things that reach out; nothing of a patch is imported
+   here.
 3. For each candidate, shut in: the card check of its patch (plan.py, job.py; the verdicts are made again out here) and,
    where a kernel served and no error was above the engine's, the workload without and with it (`workload measure`),
    with the cards' memory watched from outside.
 4. combined.json, where two or more candidates gained on their own.
 
-What runs shut in writes below its own directory, the client of a measurement among it: what comes from there is the
-word of a machine that ran the patch, and the runner reads it as that.
+What runs shut in writes below one directory, which is made anew from a copy before each such run, so that one run
+leaves the next nothing: compiled kernels, the load client, a home. What is taken from there is copied by
+sandbox.publish's rules before it is read. It is still the word of a machine that ran the patch, and the runner reads it
+as that.
 
---programs: {"install", "fetch", "resolve", "shut", "job", "judge", "measure", "watch": [words]} in place of the tree's
-own, and {"homes": [...], "shared": "..."} for where the disk is looked at, for a rehearsal. Every record then says
-"stand_in": true, and a real run takes none of them."""
+--programs: {"install", "fetch", "resolve", "warm", "shut", "job", "judge", "measure", "watch": [words]} in place of
+the tree's own, and {"homes": [...], "shared": "..."} for where the disk is looked at, for a rehearsal. Every record
+then says "stand_in": true, and a real run takes none of them."""
 
 import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,6 +52,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent))
 
+from discover import sandbox  # noqa: E402
 from discover.card import memory, shut  # noqa: E402
 from discover.flow.stages.compare import judge as gain_of  # noqa: E402
 
@@ -74,10 +86,21 @@ TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 INSTALL_S, FETCH_S, CARD_S, MEASURE_S, SHORT_S = 1800, 900, 3600, 7200, 300
 SERVED, UNCHECKED = "wired_served", "wired_numbers_unchecked"
 RECORDS_BYTES = 4 * 1024 * 1024
+# the files a shut-in run leaves that are read out here
+RECORD_SUFFIXES = (".json", ".jsonl", ".log")
+# what the sample's plan says of the workload, which the workload resolved here has to say too
+AS_SAMPLED = ("registered_sha256", "recipe_sha256", "weights")
+# what is left where the shared disk cannot be covered, in the words every isolation record carries it
+UNCOVERED = (
+    "the shared disk is not covered: a shut-in process can ask whether a path it guesses there exists, how large and "
+    "how old it is; it cannot read, list or write it, and has no network to send anything over"
+)
 RESOLVE = """
 import json, sys
+from utils.files import sha256_json
 from workload import definition
 said = definition.resolve(sys.argv[1], [int(sys.argv[2])], *sys.argv[3:])
+said["registered_sha256"] = sha256_json(said["registered"]) if "registered" in said else None
 print("RESOLVED " + json.dumps(said, default=str))
 """
 FETCH = """
@@ -123,7 +146,12 @@ def listed():
         return True, "not there"
     return not entries, f"{len(entries)} entries"
 
-said = {"egress": [unreached(("1.1.1.1", 443))] + ([unreached(tuple(api))] if api else []),
+def git_settings():
+    named = sorted(k for k in os.environ if k.startswith("GIT_CONFIG"))
+    return not named, f"{len(named)} of git's variables: {' '.join(named)}"
+
+said = {"git_settings_gone": [git_settings()],
+        "egress": [unreached(("1.1.1.1", 443))] + ([unreached(tuple(api))] if api else []),
         "metadata_and_token": [unreached(("169.254.169.254", 80)),
                                refused(lambda: open(sys.argv[5], "rb").read(1))],
         "outside_hidden": [refused(lambda: open(canary, "rb").read(1)),
@@ -136,6 +164,43 @@ print("LOOK " + json.dumps({name: [all(ok for ok, _ in found), [why for _, why i
 
 class Broke(Exception):
     """A step of the machine that did not come to its end."""
+
+
+def git_settings(env):
+    """(the KEY names that are shown to hold no credential, what the isolation record says of git's variables).
+
+    GIT_CONFIG_KEY_<n> has KEY in its name, which alone refuses a variable. A container may set git's settings this way,
+    to say which checkouts it may read. Those names are let through only where the whole group proves by what it says
+    that it is that and nothing else: GIT_CONFIG_COUNT is 1 to 8, KEY_0..KEY_<n-1> and VALUE_0..VALUE_<n-1> are there
+    and no other number, every key is exactly safe.directory and every value an absolute path or *, without a newline,
+    "@" or "://" (a header or a rewritten address with a token is set the same way). GIT_CONFIG_PARAMETERS, _GLOBAL and
+    _SYSTEM refuse whatever else there is. No other name is let through by this, no value is recorded, and a shut-in
+    process gets none of GIT_CONFIG* (shut.py)."""
+    numbered = sorted(k for k in env if re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k))
+    others = sorted(
+        k for k in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") if k in env
+    )
+    count, why = env.get("GIT_CONFIG_COUNT"), None
+    said = {"count": count if count is None or re.fullmatch(r"\d{1,3}", count) else "not a number"}
+    if others:
+        why = f"set: {', '.join(others)}"
+    elif count is None and not numbered:
+        return [], said | {"ok": True, "names": []}
+    elif not re.fullmatch(r"[1-8]", count or ""):
+        why = "GIT_CONFIG_COUNT is not 1 to 8"
+    elif set(numbered) != {f"GIT_CONFIG_{part}_{n}" for part in ("KEY", "VALUE") for n in range(int(count))}:
+        why = "the numbered variables are not the pairs the count says"
+    elif any(env[f"GIT_CONFIG_KEY_{n}"] != "safe.directory" for n in range(int(count))):
+        why = "a key is not safe.directory"
+    else:
+        values = [env[f"GIT_CONFIG_VALUE_{n}"] for n in range(int(count))]
+        if any(v != "*" and not v.startswith("/") or "\n" in v or "@" in v or "://" in v for v in values):
+            why = "a value is not a plain absolute path or *"
+    names = [*numbered, *others]
+    if why:
+        return [], said | {"ok": False, "names": names, "why": why}
+    proven = [f"GIT_CONFIG_KEY_{n}" for n in range(int(count))]
+    return proven, said | {"ok": True, "names": names, "all_safe_directory": True}
 
 
 def write(path, said):
@@ -175,14 +240,17 @@ class Machine:
         self.card = self.scripts / "discover/card"
         self.registered = None
         if registered := (self.job.get("sample") or {}).get("registered"):
-            self.registered = self.trusted / "registered.json"
-            shutil.copyfile(self.path(registered), self.registered)
+            # the recipes the file names are beside it
+            beside = self.trusted / "registered"
+            shutil.copytree(self.path(registered).parent, beside, symlinks=True)
+            self.registered = beside / self.path(registered).name
         self.hub = Path(os.environ["HF_HUB_CACHE"]).resolve()
         # where credentials are looked for on the disk, and the shared disk; a rehearsal says its own
         said = programs or {}
         self.homes = [Path(h) for h in said.get("homes", [Path.home(), "/root"])]
         self.shared = said.get("shared", "/shared_nfs")
         self.env = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
+        self.cover = True
 
     def path(self, name):
         return (self.at / name).resolve()
@@ -191,8 +259,10 @@ class Machine:
         return [str(w) for w in (self.programs or {}).get(name, default)]
 
     def run(self, step, argv, seconds, cwd=None, env=None):
-        """``argv`` to its end, its output in OUT/logs/<step>.log; the log's text. Broke where it does not end well."""
-        log = self.out / "logs" / f"{step}.log"
+        """``argv`` to its end, its output in OUT/logs/<step>.log; the log's text. Broke where it does not end well.
+        The output is written on this machine's disk and copied to OUT afterwards: what is shut in holds no open file
+        of a shared disk."""
+        log = self.base / "logs" / f"{step}.log"
         log.parent.mkdir(exist_ok=True)
         print(f"== {step}", flush=True)
         began = time.monotonic()
@@ -201,6 +271,7 @@ class Machine:
                 [str(w) for w in argv],
                 cwd=cwd,
                 env=env or self.env,
+                stdin=subprocess.DEVNULL,
                 stdout=held,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -216,6 +287,8 @@ class Machine:
                     pass
                 process.wait()
         print(f"== {step}: exit {code} after {time.monotonic() - began:.0f} s", flush=True)
+        (self.out / "logs").mkdir(exist_ok=True)
+        shutil.copyfile(log, self.out / "logs" / log.name)
         said = log.read_text(errors="replace")
         if code:
             raise Broke(f"{step} ended {code}: {said[-600:]}")
@@ -254,7 +327,14 @@ class Machine:
         readable = [*SYSTEM, str(self.hub), str(self.trusted), sys.prefix, sys.base_prefix]
         words = [sys.executable, "-I", "-B", self.scripts / "discover/userns.py"]
         words += [sys.executable, "-I", "-B", self.card / "shut.py"]
-        words += ["--read", ":".join(readable), "--write", write, "--cover-network", "--"]
+        words += [
+            "--read",
+            ":".join(readable),
+            "--write",
+            write,
+            *(["--cover-network"] if self.cover else []),
+            "--",
+        ]
         return [str(w) for w in [*words, *argv]]
 
     def shut_env(self):
@@ -266,6 +346,59 @@ class Machine:
             "HF_HUB_OFFLINE": "1",
         }
 
+    def fresh(self):
+        """The work directory as it was before anything was shut in."""
+        if self.work.is_symlink() or self.work.is_file():
+            self.work.unlink()
+        elif self.work.exists():
+            shutil.rmtree(self.work)
+        shutil.copytree(self.trusted / "pristine", self.work, symlinks=True)
+
+    def take(self, made, label):
+        """The records a shut-in run left below ``made``, a directory of the work directory, copied to one it cannot
+        write: regular files reached by no link, each by sandbox.publish."""
+        made = Path(made)
+        if made.parent != self.work or not stat.S_ISDIR(os.lstat(made).st_mode):
+            raise Broke(f"{made.name}: what was to hold the records is no directory")
+        target = self.base / "taken" / label
+        target.mkdir(parents=True)
+        count, size = 0, 0
+        for folder, _directories, files in os.walk(made):  # a link to a directory is not gone into
+            for name in files:
+                source = Path(folder) / name
+                held = os.lstat(source)
+                if source.suffix not in RECORD_SUFFIXES or not stat.S_ISREG(held.st_mode):
+                    continue
+                count, size = count + 1, size + held.st_size
+                if count > sandbox.MADE_FILES or size > sandbox.MADE_BYTES:
+                    raise Broke(f"{label}: more records were made than a program of the job's hands back")
+                destination = target / source.relative_to(made)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                sandbox.publish(source, destination)
+        return target
+
+    def on_the_shared_disk(self):
+        """What a shut-in process is to read or write that is on the shared disk or another network file system, the
+        weights apart, which have to be on a file system of their own."""
+        table = shut.mounts()
+
+        def mount_of(path):
+            return max(
+                (m for m in table if shut.within(path, m[0])), key=lambda m: len(m[0]), default=("/", "")
+            )
+
+        shared = os.path.realpath(self.shared) if os.path.isdir(self.shared) else None
+        found = []
+        needed = {"the job's local directory": self.base, "the interpreter": sys.prefix}
+        for what, path in (needed | {"the interpreter's base": sys.base_prefix}).items():
+            real = os.path.realpath(path)
+            if shut.NETWORK_FILE_SYSTEMS.fullmatch(mount_of(real)[1]) or shared and shut.within(real, shared):
+                found.append(what)
+        hub = os.path.realpath(self.hub)
+        if shared and (shut.within(hub, shared) or mount_of(hub)[0] == mount_of(shared)[0] != "/"):
+            found.append("the weights")
+        return found
+
     # 1. isolation
 
     def isolation(self, weights):
@@ -274,12 +407,16 @@ class Machine:
         def check(name, ok, evidence):
             checks[name] = {"ok": bool(ok), "evidence": evidence}
 
-        named = sorted(k for k in os.environ if shut.CREDENTIAL.search(k))
-        check("credentials_environment", not named, {"names": named})
+        proven, git = git_settings(os.environ)
+        named = sorted(k for k in os.environ if shut.CREDENTIAL.search(k) and k not in proven)
+        git_holds = git.pop("ok")
+        check("credentials_environment", not named and git_holds, {"names": named, "git_settings": git})
         held = sorted(
             {str(home / name) for home in self.homes for name in CREDENTIAL_FILES if (home / name).exists()}
         )
         check("credentials_disk", not held, {"present": held})
+        shared_needed = self.on_the_shared_disk()
+        check("nothing_needed_on_the_shared_disk", not shared_needed, {"on_it": shared_needed})
         canary = self.base / "canary"
         canary.write_text("outside what is shut in\n")
         host, port = (
@@ -299,7 +436,7 @@ class Machine:
             TOKEN,
         ]
         try:
-            said = self.run("isolation", self.shut(look, self.work), SHORT_S, self.work, self.shut_env())
+            said = self.look(look)
             found = json.loads(next(l for l in said.splitlines() if l.startswith("LOOK "))[5:])
         except (Broke, StopIteration, ValueError) as error:
             check("shut_in", False, str(error)[:600])
@@ -308,10 +445,23 @@ class Machine:
             for name, (ok, why) in found.items():
                 check(name, ok, why)
         passed = all(one["ok"] for one in checks.values())
-        write(
-            self.out / "isolation_check.json", {"passed": passed, "checks": checks, "stand_in": self.stand_in}
-        )
+        said = {"passed": passed, "checks": checks, "residual": [] if self.cover else [UNCOVERED]}
+        write(self.out / "isolation_check.json", said | {"stand_in": self.stand_in})
         return passed
+
+    def look(self, argv):
+        """What the look from inside said. Where the container's policy denies mount, shut.py starts nothing that was
+        to cover: then, and only then, without the cover, for this and every later run."""
+        try:
+            return self.run("isolation", self.shut(argv, self.work), SHORT_S, self.work, self.shut_env())
+        except Broke:
+            log = (self.base / "logs/isolation.log").read_text(errors="replace")
+            if not re.search(r"^shut\.py: PermissionError: \[Errno \d+\] mount of ", log, re.MULTILINE):
+                raise
+        self.cover = False
+        return self.run(
+            "isolation-uncovered", self.shut(argv, self.work), SHORT_S, self.work, self.shut_env()
+        )
 
     # 2. install
 
@@ -342,6 +492,29 @@ class Machine:
             for module in packaged.glob("*.so") if packaged else []:
                 shutil.copy2(module, built / module.name)
             self.env["AITER_JIT_DIR"] = str(built)
+
+    def warm(self):
+        """One run of the workload on the unchanged checkout, out here: what it compiles without a candidate is then
+        not compiled again in each shut-in run. Nothing of a patch is imported."""
+        version = self.trusted / "version-warm.json"
+        write(
+            version,
+            {"checkout": str(self.tree), "new_kernels": [], "overrides": self.job.get("overrides", {})},
+        )
+        words = self.words("warm", sys.executable, "-B", "-m", "workload", "measure")
+        words += self.measured_words([version], 1, self.work / "warm")
+        env = self.env | {"PYTHONPATH": str(self.tree / "benchmarks")}
+        try:
+            self.run("warm", words, MEASURE_S, self.tree / "benchmarks", env)
+        except Broke as broke:
+            print(f"nothing was compiled beforehand: {broke}", flush=True)
+
+    def measured_words(self, versions, repeats, out):
+        """The arguments of `workload measure`."""
+        words = ["--workload", self.job["workload"], "--concurrency", str(self.job["concurrency"])]
+        words += [word for version in versions for word in ("--version", str(version))]
+        words += ["--repeats", str(repeats), "--out", str(out), "--work", str(self.work / "version")]
+        return words + (["--registered", str(self.registered)] if self.registered else [])
 
     # 3. one candidate
 
@@ -393,6 +566,7 @@ class Machine:
         if len(carded) != 1:
             raise Broke(f"the plan cards {len(carded)} questions of this patch")
         name, contract = carded[0], questions[carded[0]].get("contract")
+        self.fresh()
         runs = self.work / f"card-{item}"
         job = self.words("job", sys.executable, "-B", self.card / "job.py")
         job += ["--plan", str(plan), "--tree", str(self.tree), "--weights", str(weights), "--out", str(runs)]
@@ -402,6 +576,7 @@ class Machine:
         except Broke as broke:
             print(broke, flush=True)  # job.py ends 1 where a question did not pass: the verdicts say which
         # made again out here, from what the servers left, so that the verdict is not the word of a file they could write
+        runs = self.take(runs, f"card-{item}")
         verdicts = runs / "judge.json"
         verdicts.unlink(missing_ok=True)
         judge = self.words("judge", sys.executable, "-I", "-B", self.card / "judge.py")
@@ -420,18 +595,9 @@ class Machine:
                 versions[name],
                 {"checkout": str(tree), "new_kernels": [], "overrides": self.job.get("overrides", {})},
             )
+        self.fresh()
         words = self.words("measure", sys.executable, "-B", "-m", "workload", "measure")
-        words += ["--workload", self.job["workload"], "--concurrency", str(self.job["concurrency"])]
-        words += ["--version", str(versions["A"]), "--version", str(versions["B"])]
-        words += [
-            "--repeats",
-            str(self.job["goal"]["repeats"]),
-            "--out",
-            str(out),
-            "--work",
-            str(self.work / "version"),
-        ]
-        words += ["--registered", str(self.registered)] if self.registered else []
+        words += self.measured_words(versions.values(), self.job["goal"]["repeats"], out)
         samples = self.base / f"memory-{label}.jsonl"
         watch = self.words("watch", sys.executable, "-I", "-B", HERE / "memory.py", "watch")
         watcher = subprocess.Popen(
@@ -447,13 +613,14 @@ class Machine:
         finally:
             os.killpg(watcher.pid, signal.SIGKILL)
             watcher.wait()
+        out = self.take(out, f"compare-{label}")
         results = read(out / "results.json")
         if results is None:
             raise Broke("the measurement left no results")
         logs = {}
         for number, repetition in enumerate(results.get("repetitions") or [], 1):
             log = out / "repetitions" / f"{number}-{repetition.get('version')}" / "server.log"
-            if log.is_file() and not log.is_symlink():
+            if log.is_file():
                 logs.setdefault(repetition.get("version"), []).append(log.read_text(errors="replace"))
         looked = memory.looks(samples) if samples.is_file() else []
         return results, memory.record(looked, results, logs, load_tokens(out))
@@ -503,13 +670,26 @@ class Machine:
             results | {"candidate": {"patches": [digest for digest, _ in gained]}, "vram": record},
         )
 
+    def as_sampled(self, plan):
+        """Broke where the workload resolved here is not the one the sample was taken of."""
+        if not (name := (self.job.get("sample") or {}).get("plan")):
+            return
+        if (sampled := read(self.path(name))) is None:
+            raise Broke("the sample's plan cannot be read")
+        if other := [key for key in AS_SAMPLED if key in sampled and sampled[key] != plan.get(key)]:
+            raise Broke(f"the workload here is not the one that was sampled: {', '.join(other)}")
+
     def main(self):
         plan = self.resolve()
+        self.as_sampled(plan)
         weights = self.snapshot(plan["weights"])
         if not self.isolation(weights):
             print("the isolation check did not pass: no server is started", flush=True)
             return 0
         self.install(plan)
+        self.warm()
+        shutil.rmtree(self.work / "warm", ignore_errors=True)
+        shutil.copytree(self.work, self.trusted / "pristine", symlinks=True)
         done = {}
         for item, files in sorted(self.job["candidates"].items()):
             try:
