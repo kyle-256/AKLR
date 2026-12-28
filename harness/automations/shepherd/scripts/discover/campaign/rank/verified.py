@@ -20,10 +20,16 @@ one.
 A record applies to a part of a question only while all of it still holds: its contract; the file and function of its
 call_site; the digest of every source file the conclusion was read from, of both sides; every sampled stack through the
 function, of each item the part covers, passes every function of "through" and none of "not_through"; the params; and
-the program read no constant that the record does not name. Where one of these fails, the part is compared as before."""
+the program read no constant that the record does not name. Where one of these fails, the part is compared as before.
+
+A file of "aiter" that did not come with the sample, such as the C++ of a kernel, is read from the commit that
+--aiter-repo and --aiter-commit name. The commit counts only where it holds every Python file of AITER that did come
+with the sample. Without the two, such a file cannot be read."""
 
 import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 
 SCHEMA = "aklr-verified-constants/1"
@@ -73,6 +79,56 @@ def fault_of(record):
     return None
 
 
+def git(repository, *arguments):
+    """git's answer about a repository that is only read, in bytes, or None. Neither its settings nor this process's
+    environment decide what is seen, and nothing is fetched for it."""
+    command = ["git", "--no-replace-objects", "--no-optional-locks"]
+    command += [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-C",
+        str(repository),
+        *arguments,
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_NO_LAZY_FETCH": "1"}
+    done = subprocess.run(command, capture_output=True, timeout=120, check=False, env=env)
+    return done.stdout if done.returncode == 0 else None
+
+
+class Commit:
+    """The files of the commit of AITER that the runner names, taken from git's objects for what did not come with the
+    sample. ``held`` is the directory of the AITER that did."""
+
+    def __init__(self, repository, commit, held):
+        self.repository, self.blobs, self.why = repository, {}, None
+        listing = git(repository, "ls-tree", "-r", "-z", "--full-tree", commit)
+        if not listing:
+            self.why = f"commit {commit} of the given AITER repository cannot be read"
+            return
+        for entry in filter(None, listing.split(b"\0")):
+            described, _, path = entry.partition(b"\t")
+            self.blobs[os.fsdecode(path)] = described.split()[2].decode()
+        sampled = sorted(held.rglob("*.py")) if held else []
+        sampled = [path for path in sampled if path.name != "_version.py"]
+        if not sampled:
+            self.why = "no AITER source came with the sample to compare the commit with"
+        for path in sampled:
+            name = path.relative_to(held).as_posix()
+            if not (path.is_file() and path.resolve().is_relative_to(held.resolve())):
+                self.why = f"{name} of the sampled AITER cannot be read"
+                return
+            data = path.read_bytes()
+            if self.blobs.get(name) != hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest():
+                self.why = f"the sampled AITER is not commit {commit}: {name} differs"
+                return
+
+    def read(self, file):
+        blob = None if self.why else self.blobs.get(file)
+        return None if blob is None else git(self.repository, "cat-file", "blob", blob)
+
+
 def passes(stack, place):
     return any(
         f.get("package") == place["package"]
@@ -83,9 +139,10 @@ def passes(stack, place):
 
 
 class Records:
-    def __init__(self, path, pack, tree):
-        """``pack`` is the evidence pack's directory and ``tree`` the AKLR tree the runner trusts. A file that cannot be
-        read as records stops the ranking: a record that is silently left out would look like one that does not apply."""
+    def __init__(self, path, pack, tree, aiter=None):
+        """``pack`` is the evidence pack's directory, ``tree`` the AKLR tree the runner trusts and ``aiter`` the
+        (repository, commit) of the AITER that was sampled, where the runner has one. A file that cannot be read as
+        records stops the ranking: a record that is silently left out would look like one that does not apply."""
         said = json.loads(Path(path).read_text())
         if (
             not isinstance(said, dict)
@@ -100,6 +157,15 @@ class Records:
         index = json.loads((self.pack / "index.json").read_text())
         self.roots = {name: Path(source["root"]) for name, source in index["inputs"]["sources"].items()}
         self.roots["aklr"] = Path(tree)
+        self.commit = Commit(*aiter, self.roots.get("aiter")) if aiter else None
+
+    def source(self, package, file):
+        """The bytes of a source file that a record names, or None."""
+        root = self.roots.get(package)
+        path = root and root / file
+        if path and path.is_file():
+            return path.read_bytes() if path.resolve().is_relative_to(root.resolve()) else None
+        return self.commit.read(file) if package == "aiter" and self.commit else None
 
     def item(self, one):
         if one not in self.items:
@@ -124,12 +190,12 @@ class Records:
     def unfit(self, record, part):
         """Why a record about this function and contract does not apply to the part, or None."""
         for package, files in record["sources"].items():
-            root = self.roots.get(package)
             for file, digest in files.items():
-                path = root and root / file
-                if not (path and path.is_file() and path.resolve().is_relative_to(root.resolve())):
-                    return f"{file} cannot be read in the sources of {package}"
-                if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                data = self.source(package, file)
+                if data is None:
+                    why = package == "aiter" and self.commit and self.commit.why
+                    return f"{file} cannot be read in the sources of {package}" + (f" ({why})" if why else "")
+                if hashlib.sha256(data).hexdigest() != digest:
                     return f"{file} is not the file that was read"
         covers = part.get("covers") or []
         for item in covers:

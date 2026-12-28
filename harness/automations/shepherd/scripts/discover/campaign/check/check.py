@@ -31,6 +31,8 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import constants  # noqa: E402
+import constants_cpp  # noqa: E402
+import constants_triton  # noqa: E402
 import packages  # noqa: E402
 
 VERDICTS = {
@@ -216,6 +218,12 @@ def add_tree_argument(parser):
         help="a checkout of the AITER that the tree's stack.json names: read, never run. It tells what only the sampled "
         "AITER keeps closed from what AITER keeps closed",
     )
+    parser.add_argument(
+        "--aiter-repo",
+        help="a git repository of the AITER that was sampled, with --aiter-commit: its objects are read, nothing is "
+        "checked out. It gives the constants of the sampled compiled kernels",
+    )
+    parser.add_argument("--aiter-commit", help="the commit of --aiter-repo that was sampled")
 
 
 # what a build leaves among a package's sources, which is no change of them
@@ -306,7 +314,7 @@ def stack_aiter_of(tree, directory):
         return None, f"--stack-aiter: {error}"
 
 
-def open_pack(parser, directory, tree, stack_aiter=None):
+def open_pack(parser, directory, tree, stack_aiter=None, sampled_aiter=(None, None)):
     if not tree:
         parser.error(
             "--tree is required: AKLR is imported only from a tree you name, never from the evidence pack"
@@ -316,6 +324,10 @@ def open_pack(parser, directory, tree, stack_aiter=None):
     pack = Pack(directory, tree)
     if warning := commit_warning(pack):
         print(warning, file=sys.stderr)
+    if all(sampled_aiter):
+        pack.sampled_aiter = sampled_aiter
+    elif any(sampled_aiter):
+        parser.error("--aiter-repo and --aiter-commit go together")
     if stack_aiter:
         pack.stack_aiter, pack.stack_unread = stack_aiter_of(pack.tree, stack_aiter)
         if pack.stack_unread:
@@ -365,6 +377,8 @@ class Pack:
         self.roots = {name: Path(source["root"]) for name, source in inputs["sources"].items()}
         self.roots["aklr"] = self.tree
         self.stack_aiter, self.stack_unread = None, None  # what open_pack was given, or why it is not read
+        self.sampled_aiter = None  # (repository, commit) of the AITER that was sampled
+        self.triton = None  # the sample's Triton kernels, read once (constants_triton.index)
         self.parsed = {}
         self.parsed_names = {}
         self.libraries = {}
@@ -2082,6 +2096,85 @@ def called_from(pack, answer):
     return names
 
 
+def recorded_of(pack, module, function, owner):
+    """{expression: values} of the attributes of ``function``'s first argument that the routes on it read in the sample,
+    under the name ``function`` gives that argument. Only what was a plain value wherever it was read."""
+    first = [a.arg for a in [*function.args.posonlyargs, *function.args.args]][:1]
+    target = ".".join([module, *([owner.name] if owner else []), function.name])
+    values, unfit = {}, set()
+    for route in pack.recorded.get("routes", []):
+        if route.get("kind") != "route" or target not in route.get("target", []) or not first:
+            continue
+        source = pack.tree / route["file"]
+        if any(route.get("truncated", {}).values()) or not source.is_file():
+            continue
+        theirs = constants.function_holding(ast.parse(source.read_text()), route["line"])[0]
+        own = [a.arg for a in [*theirs.args.posonlyargs, *theirs.args.args]][:1] if theirs else []
+        for read in [r for group in route.get("groups", []) for r in group.get("reads", [])] if own else []:
+            # the record writes what it read in the route's parameters, wherever the read stood
+            expression = str(read.get("expr"))
+            if read.get("kind") != "attribute" or not expression.startswith(f"{own[0]}."):
+                continue
+            key = first[0] + expression[len(own[0]) :]
+            said = [value.get("value") for value in read.get("values", [])]
+            if read.get("missing") or not all(
+                v is None or isinstance(v, (bool, int, float, str)) for v in said
+            ):
+                unfit.add(key)
+            values.setdefault(key, []).extend(said)
+    return {key: said for key, said in values.items() if key not in unfit and said}
+
+
+def step_of(pack, site, stack, engine):
+    """Which step of the function at ``site`` a sampled stack is in: the engine's own frames below the function, or what
+    it called where there are none. None where the stack does not go through the function."""
+    at = through(pack, site, stack)
+    if not at:
+        return None
+    below = stack["frames"][:at]
+    own = tuple((f.get("rel"), f.get("function")) for f in below if f.get("package") == engine)
+    return own or ((below[-1].get("rel"), below[-1].get("function")),)
+
+
+def compiled_of(pack, answer, engine):
+    """(the constants of the sampled compiled kernels of an answer, {"read": where each was read, "unread": why each
+    other was not}), or ([], None) where no kernel was sampled. Triton's are read from the sources that came with the
+    sample, AITER's C++ from the commit that was sampled where its repository is given. Read are the kernels of the
+    covered entries, and those that other entries launch in the same steps of the function: a step's quantization is
+    shared with other callers, so no answer covers it. What AKLR launched is not native code and is not among them."""
+    site = answer["call_site"]
+
+    def steps(item):
+        return {step_of(pack, site, stack, engine) for stack in pack.items[item].get("stacks", [])} - {None}
+
+    taken = set().union(*[steps(i) for i in answer["covers"]])
+    launched = [item for i, item in pack.items.items() if i in answer["covers"] or steps(i) & taken]
+    native = [item for item in launched if not str(item.get("origin", {}).get("kind")).startswith("aklr")]
+    kernels = sorted({str(k["name"]).removesuffix(".kd") for item in native for k in item.get("kernels", [])})
+    if not kernels:
+        return [], None
+    if pack.triton is None:
+        pack.triton = constants_triton.index([root for name, root in pack.roots.items() if name != "aklr"])
+    occurrences, triton = constants_triton.read(kernels, pack.triton)
+    said, rest = {"read": triton["read"], "unread": triton["unread"]}, triton["rest"]
+    git = commit = None
+    if rest and pack.sampled_aiter:
+        repository, commit = pack.sampled_aiter
+
+        def asked(*arguments):
+            return git_in(repository, *arguments)
+
+        compiled, cpp = constants_cpp.read(rest, pack.roots.get("aiter"), asked, commit)
+        occurrences += compiled
+        said |= {k: cpp[k] for k in ("commit", "why") if k in cpp}
+        said["read"] |= cpp.get("read", {})
+        git = asked if "read" in cpp else None
+    for symbol in rest:
+        if (constants_cpp.function_of(symbol) or symbol) not in said["read"]:
+            said["unread"][symbol] = constants_cpp.why_unread(symbol, git, commit)
+    return occurrences, said
+
+
 def constants_of(pack, answer):
     """The small constants of the function at ``call_site`` and of the contract's reference (constants.py). A sample
     shows neither, so where they differ, or one side cannot be read, the two kernels have to be compared."""
@@ -2097,7 +2190,16 @@ def constants_of(pack, answer):
         package, path = pack.resolve(site["file"])
         module = module_of(path.resolve().relative_to(pack.roots[package].resolve()))
         roots = [pack.tree, *(root for name, root in pack.roots.items() if name != "aklr")]
-        return constants.compare(roots, module, site["line"], references, called_from(pack, answer))
+        sources = constants.Sources(roots)
+        loaded = sources.module(module)
+        function, owner = constants.function_holding(loaded[2], site["line"]) if loaded else (None, None)
+        recorded = recorded_of(pack, module, function, owner) if function else {}
+        compiled, read = compiled_of(pack, answer, package)
+        unread = read.pop("unread") if read else None
+        said = constants.compare(
+            roots, module, site["line"], references, called_from(pack, answer), recorded, compiled, unread
+        )
+        return said | ({"compiled": read} if read else {})
     except Exception as error:  # whatever cannot be read leaves the two to be compared
         return {"status": "unchecked", "why": f"{type(error).__name__}: {error}"[:300]}
 
@@ -3824,7 +3926,7 @@ def main(argv=None):
     parser.add_argument("--out", required=True)
     add_tree_argument(parser)
     args = parser.parse_args(argv)
-    pack = open_pack(parser, args.pack, args.tree, args.stack_aiter)
+    pack = open_pack(parser, args.pack, args.tree, args.stack_aiter, (args.aiter_repo, args.aiter_commit))
     raw = Path(args.answers).read_bytes()
     result = check(pack, json.loads(raw))
     result["answers_sha256"] = hashlib.sha256(raw).hexdigest()

@@ -276,7 +276,26 @@ def arrange(pack, items):
 def join(pack, entries):
     """Check the entries of all groups together and make the questions."""
     checked = check.check(pack, {"items": entries})
+    read_together(pack, checked["items"])
     return {"checked": checked, "aklr_direct": direct_items(pack)} | arrange(pack, checked["items"])
+
+
+def read_together(pack, entries):
+    """The constants of the entries that hand one function to one contract are read over all they cover: what the
+    contract replaces there is what any of them covers, and each alone would leave the others' steps unread."""
+    together = {}
+    for entry in entries:
+        if "constants" in entry:
+            site, takeover = entry["call_site"], entry.get("takeover") or {}
+            key = (site["file"], site["line"], takeover.get("contract"))
+            together.setdefault(key, []).append(entry)
+    for held in together.values():
+        covers = sorted({i for entry in held for i in entry["covers"]})
+        if all(sorted(entry["covers"]) == covers for entry in held):
+            continue
+        said = check.constants_of(pack, held[0] | {"covers": covers})
+        for entry in held:
+            entry.update(check.dispatched_as(entry | {"constants": said}))
 
 
 def direct_items(pack):
@@ -305,17 +324,39 @@ def constants_line(one):
     )
     if said.get("status") == "unchecked":
         return f"- ⚠ Constants not compared: {said.get('why')}"
-    if said.get("status") in check.constants.NOTHING_OPEN:
+    bodies = check.constants.unread_said(said)
+    if said.get("status") == "none_seen":
         return (
-            "- Constants: none differ in what was read; compiled code is not read, so this does not show that the two "
-            f"sides agree{skipped}"
+            "- ⚠ Constants: none seen on either side, and not every sampled kernel was read "
+            f"({bodies}), so this does not show that the two sides agree{skipped}"
         )
-    if said.get("status") != "differ":
+    if said.get("status") in check.constants.NOTHING_OPEN:
+        compiled = (
+            "of compiled code only the sampled kernels' own bodies were read"
+            if (said.get("compiled") or {}).get("read")
+            else "compiled code was not read"
+        )
+        return (
+            f"- Constants: none differ in what was read; {compiled}, so this does not show that the two sides "
+            f"agree{skipped}"
+        )
+    status = said.get("status")
+    if status not in ("differ", "unread"):
         return None
-    sides = []
-    for title, key, held in (("native", "native_only", "native"), ("contract", "contract_only", "reference")):
-        sides += [f"{title} only {value} (`{said[held][value][0]}`)" for value in said[key]]
-    return f"- ⚠ Constants differ: {'; '.join(sides)}{skipped}"
+    head = "differ" if status == "differ" else "not read on both sides"
+    keys = ("native", "contract") if status == "differ" else ("native_only", "contract_only")
+    titles = ("native", "contract") if status == "differ" else ("native only", "contract only")
+    rows = []
+    for entry in said[status]:
+        sides = [
+            f"{title} {value} (`{said[held][value][0]}`)"
+            for title, key, held in zip(titles, keys, ("native", "reference"))
+            for value in entry[key]
+        ]
+        rows.append(f"{entry['purpose']}: {', '.join(sides)}")
+    if bodies:
+        rows.append(f"kernel bodies not read ({bodies})")
+    return f"- ⚠ Constants {head}: {'; '.join(rows)}{skipped}"
 
 
 def lines_of(question):
@@ -477,7 +518,9 @@ def main(argv=None):
     out = Path(args.out)
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty: a frozen package is written once")
-    pack = check.open_pack(parser, args.pack, args.tree, args.stack_aiter)
+    pack = check.open_pack(
+        parser, args.pack, args.tree, args.stack_aiter, (args.aiter_repo, args.aiter_commit)
+    )
     raw, groups = read_groups(args.answers)
     faults = coverage_faults(pack, groups)
     if faults:

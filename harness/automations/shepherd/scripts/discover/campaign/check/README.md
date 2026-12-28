@@ -33,10 +33,42 @@ kernel because of a contract's error bounds.
 
 For every question it lists, `check.py` records in `constants` the floors and epsilons (float literals below 1e-3 in
 magnitude, finfo's `tiny` and `eps`) that the function at the call site and the contract's reference reach through their
-calls (`constants.py`). Where they differ, or one side cannot be read, the question is held: a sample's shapes show
-neither, and random inputs seldom reach them. Branches of the function that the sampled calls did not take are not
-counted and are named in `not_run`: the sampled stacks say what the function called, and a branch that returned before
-that call was not entered. `same` and `none` do not show that the two agree, since compiled code is not read.
+calls (`constants.py`), each with its line, its purpose and whether the sampled calls use it. A sample's shapes show
+neither a floor nor an epsilon, and random inputs seldom reach them.
+
+A constant is not counted where the sampled calls cannot have used it (`not_used`): a default that every call which
+reaches it replaces, or a statement they did not run, named in `not_run`. What they did not run is known from the sampled
+stacks, which say what the function called, and from the attributes that a route on the function read in the sample.
+A constant in a branch that nothing decides is one the calls may use (`maybe`).
+
+Only constants of one purpose are compared, a floor with a floor. The question is held in three cases: `differ`, where
+both sides use one and their values part; `unread`, where a value of one side was not read on the other; `unchecked`,
+where a side could not be read at all. `same` and `none` do not show that the two agree.
+
+The bodies of the sampled kernels are read too: those of the entries an answer covers and those that other entries
+launch in the same steps of the function, such as a quantization that many callers share, but not what AKLR launched.
+`merge.py` reads the entries that hand one function to one contract together.
+
+- A Triton kernel is read from the sources that came with the sample (`constants_triton.py`), with what it calls. It
+  counts as read only where every call in it leads into a source that is read, or is the compiler's or Python's own.
+  Where a kernel is given a `repr`, the names that it was built with and that a launch gives it are the kernel's too,
+  and what stands under a flag that the symbol writes as false was not built.
+- AITER's C++ is read only where the AITER that was sampled is given, as `--aiter-repo` with `--aiter-commit`
+  (`constants_cpp.py`): the commit has to hold every Python file of AITER that came with the sample, and of each sampled
+  kernel found in its `csrc` only the kernel's own body is read, not what the body calls. A constant under an
+  `if constexpr` that a bool parameter of the template decides is counted as the arguments in the sampled symbol say.
+
+Every other kernel is listed in `unread_kernels` with why: `binary only`, where it is shown to have no source (a kernel
+of a generated ROCm library or runtime, or one that a code object under `hsa/` of the sampled commit holds); `sources
+not given`, where no AITER repository that fits the sample was given; `source not read` otherwise. A body that was not
+read may hold anything, so:
+
+- `same` becomes `unread`: the two sides are not said to agree. A person's record of both sources lifts it, or a
+  comparison on inputs that reach every value either side was read to have.
+- `none` becomes `none_seen`: no constant was seen on either side. It holds nothing, since no kernel replaces a native
+  one before the errors of both were measured on the same inputs. Where one of those kernels has a source to read (any
+  reason but `binary only`), that comparison has to include rows near zero and all zero, with their errors reported
+  apart: `rank.py` says so in the condition of the question and `handoff.py` in `card_inputs` of the case.
 
 ## Tests
 

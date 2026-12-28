@@ -2,21 +2,47 @@
 
 A floor or an epsilon changes results only at the edges, which the shapes of a sample do not show and which random
 inputs seldom reach. Read statically: the float literals below 1e-3 in magnitude, and finfo's tiny and eps, that each
-side reaches through the calls and module constants it uses, however deep.
+side reaches through the calls and module constants it uses, however deep. Each is kept with its line, what it is for,
+and whether the sampled calls use it:
 
-Of the framework's function, the statements that cannot have run in the sampled calls are left out. They are known only
-where the sampled stacks name what the function called: see off_path. A route has to hand the other calls back.
+- used: on the path the sampled calls take.
+- maybe: on a side of a branch that nothing says was taken, a default that a caller may or may not replace, or in one
+  of several definitions of a name.
+- unused: a default that every call which reaches it replaces, or a statement the sampled calls cannot have run. What
+  they cannot have run is known where the sampled stacks name what the function called (off_path), and where a route on
+  the function recorded the attributes that a condition reads (decided_by).
 
-``differ``: each side has one the other does not. ``unchecked``: one side could not be read. ``same`` and ``none`` do
-not show that the two agree: what runs in compiled code is not read. Nothing is imported or run here.
+A constant is compared with those of its own purpose, a floor with a floor; where the source does not say the purpose,
+with any of the same value. ``differ``: both sides use a constant of one purpose, and one side uses a value that the
+other cannot be using. ``unread``: a value that one side uses, or may use, was not read on the other. ``unchecked``: a
+side could not be read at all. ``same`` and ``none`` do not show that the two agree: compiled code is read only where
+the source of the sampled kernels is given (constants_cpp.py), and then only the kernels' own bodies. Nothing is
+imported or run here.
 """
 
 import ast
+import operator
 
 SMALL = 1e-3
 FINFO = ("tiny", "eps", "smallest_normal")
+CLAMPS = ("clamp", "clamp_min", "clip")
+MAXIMA = ("max", "maximum", "fmax")
+USED, MAYBE, UNUSED = "used", "maybe", "unused"
+STRENGTH = {UNUSED: 0, MAYBE: 1, USED: 2}
+# the purpose of a constant whose use does not say one
+ANY = "other"
+COMPARISONS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+}
 # what needs no comparison of the two kernels before the work is handed out
-NOTHING_OPEN = ("same", "none")
+NOTHING_OPEN = ("same", "none", "none_seen")
 
 
 class Sources:
@@ -81,23 +107,29 @@ def imports(tree, package):
     return found
 
 
-def walk(node, skipped):
-    """``node`` and everything below it, but for the nodes whose id is in ``skipped``."""
-    todo = [node]
-    while todo:
-        one = todo.pop()
-        if id(one) not in skipped:
-            yield one
-            todo += ast.iter_child_nodes(one)
+def resolved(sources, module, name, attribute):
+    """([(module, definition)] that ``name``, or ``name.attribute``, names, whether the name has more than one
+    meaning)."""
+    defined, imported, _ = sources.module(module)
+    at, wanted = module, name
+    if name not in defined and name in imported:
+        at, wanted = imported[name]
+        if wanted is None or (attribute and sources.file_of(f"{at}.{wanted}")):
+            at, wanted = (at if wanted is None else f"{at}.{wanted}"), attribute
+    if not wanted or not (other := sources.module(at)):
+        return [], False
+    found = other[0].get(wanted, [])
+    return [(at, one) for one in found], len(found) > 1 or (name in defined and name in imported)
 
 
-def constants_in(node, skipped=frozenset()):
-    for n in walk(node, skipped):
-        if isinstance(n, ast.Constant) and isinstance(n.value, float) and 0 < abs(n.value) < SMALL:
-            yield repr(n.value), n.lineno
-        elif isinstance(n, ast.Attribute) and n.attr in FINFO and isinstance(n.value, ast.Call):
-            if ast.unparse(n.value.func).endswith("finfo"):
-                yield f"finfo.{n.attr}", n.lineno
+def small(node):
+    """The small constant that a node is, or None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, float) and 0 < abs(node.value) < SMALL:
+        return repr(node.value)
+    if isinstance(node, ast.Attribute) and node.attr in FINFO and isinstance(node.value, ast.Call):
+        if ast.unparse(node.value.func).endswith("finfo"):
+            return f"finfo.{node.attr}"
+    return None
 
 
 def called_by(call):
@@ -105,51 +137,204 @@ def called_by(call):
     return call.func.value if isinstance(call.func, ast.Subscript) else call.func
 
 
-def names_in(node, skipped=frozenset()):
-    """(name, attribute or None, whether it is called) of the names and dotted names a definition uses."""
-    nodes = list(walk(node, skipped))
-    called = {id(called_by(n)) for n in nodes if isinstance(n, ast.Call)}
-    for n in nodes:
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
-            yield n.id, None, id(n) in called
-        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
-            yield n.value.id, n.attr, id(n) in called
+def last_name(expression):
+    if isinstance(expression, ast.Attribute):
+        return expression.attr
+    return expression.id if isinstance(expression, ast.Name) else ""
 
 
-def reached(sources, starts, skipped=frozenset()):
-    """{constant: ["file:line", ...]} of the ``(module, node, owning class or None)`` in ``starts`` and of what they
-    call. ``skipped`` holds the ids of nodes that are not read."""
-    found, seen = {}, set()
-    todo = list(starts)
-    while todo:
-        module, node, owner = todo.pop()
-        # each definition once: what is read does not depend on the way it was reached
-        if (module, node.lineno, node.col_offset) in seen:
+def hint(name):
+    """What a constant of this name is for, or None."""
+    low = str(name or "").lower()
+    if "floor" in low or low.startswith("min_") or low.endswith("_min"):
+        return "floor"
+    return "epsilon" if "eps" in low else None
+
+
+def parents_of(top):
+    return {id(child): parent for parent in ast.walk(top) for child in ast.iter_child_nodes(parent)}
+
+
+def context(node, parents):
+    """What the value at ``node`` is for, as the expression around it says, or None."""
+    parent = parents.get(id(node))
+    # these hand the value on as it is
+    while (
+        isinstance(parent, (ast.UnaryOp, ast.BoolOp))
+        or isinstance(parent, ast.IfExp)
+        and node is not parent.test
+    ):
+        node, parent = parent, parents.get(id(parent))
+    if isinstance(parent, ast.keyword):
+        called = last_name(getattr(parents.get(id(parent)), "func", None))
+        return "floor" if parent.arg == "min" and called in CLAMPS else hint(parent.arg)
+    if isinstance(parent, ast.Call) and node is not parent.func:
+        return "floor" if last_name(parent.func) in CLAMPS + MAXIMA else None
+    if isinstance(parent, (ast.BinOp, ast.AugAssign)) and isinstance(parent.op, ast.Add):
+        return "epsilon"
+    return "threshold" if isinstance(parent, ast.Compare) else None
+
+
+def read_as(sources, module, scope, name, depth=0):
+    """What a value held in ``name`` is for, as ``scope`` uses it, or as a function it hands it to does; or None."""
+    parents = parents_of(scope)
+    for node in ast.walk(scope):
+        if not (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)):
             continue
-        seen.add((module, node.lineno, node.col_offset))
-        defined, imported, _ = sources.module(module)
-        for value, line in constants_in(node, skipped):
-            found.setdefault(value, set()).add(f"{module.replace('.', '/')}.py:{line}")
-        for name, attribute, called in names_in(node, skipped):
-            if name == "self" and owner is not None and attribute:
-                todo += [
-                    (module, method, owner)
-                    for method in owner.body
-                    if isinstance(method, ast.FunctionDef) and method.name == attribute
-                ]
+        if said := context(node, parents):
+            return said
+        holder = parents.get(id(node))
+        keyword = holder.arg if isinstance(holder, ast.keyword) else None
+        call = parents.get(id(holder)) if keyword else holder
+        if depth == 3 or not isinstance(call, ast.Call):
+            continue
+        callee = called_by(call)
+        if isinstance(callee, ast.Name):
+            targets = resolved(sources, module, callee.id, None)[0]
+        elif isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            targets = resolved(sources, module, callee.value.id, callee.attr)[0]
+        else:
+            continue
+        for at, function in targets:
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            at, wanted = module, name
-            if name not in defined and name in imported:
-                at, wanted = imported[name]
-                if wanted is None or (attribute and sources.file_of(f"{at}.{wanted}")):
-                    at, wanted = (at if wanted is None else f"{at}.{wanted}"), attribute
-            if wanted and (other := sources.module(at)):
-                for definition in other[0].get(wanted, []):
-                    # a function or a class is followed where it is called, a module's constant wherever it is used
-                    if called or isinstance(definition, (ast.Assign, ast.AnnAssign)):
-                        owning = definition if isinstance(definition, ast.ClassDef) else None
-                        todo.append((at, definition, owning))
-    return {value: sorted(where) for value, where in found.items()}
+            names = [a.arg for a in [*function.args.posonlyargs, *function.args.args]]
+            place = next((i for i, a in enumerate(call.args) if a is node), None)
+            passed = keyword or (names[place] if place is not None and place < len(names) else None)
+            if passed and (said := read_as(sources, at, function, passed, depth + 1)):
+                return said
+    return None
+
+
+def walk(top, use, skipped, decided):
+    """(node, how the sampled calls use it) of ``top`` and of what stands below it, but for the nodes whose id is in
+    ``skipped``. The defaults of ``top`` itself are read apart."""
+    todo = [(top, use)]
+    while todo:
+        node, how = todo.pop()
+        if id(node) in skipped:
+            continue
+        yield node, how
+        for field, value in ast.iter_fields(node):
+            for at, child in enumerate(value if isinstance(value, list) else [value]):
+                if not isinstance(child, ast.AST) or node is top and isinstance(child, ast.arguments):
+                    continue
+                open_ = (
+                    isinstance(node, (ast.If, ast.IfExp))
+                    and field in ("body", "orelse")
+                    and id(node) not in decided
+                    or isinstance(node, (ast.ExceptHandler, ast.match_case))
+                    and field == "body"
+                    or isinstance(node, ast.BoolOp)
+                    and at > 0
+                    # the defaults of a function inside: its callers are not followed
+                    or isinstance(child, ast.arguments)
+                )
+                todo.append((child, MAYBE if open_ else how))
+
+
+def bound_by(call, function):
+    """(the parameters of ``function`` that ``call`` certainly passes, whether * or ** may pass more)."""
+    names = [a.arg for a in [*function.args.posonlyargs, *function.args.args]]
+    if names[:1] in (["self"], ["cls"]) and isinstance(called_by(call), ast.Attribute):
+        names = names[1:]
+    bound, open_ = set(), any(k.arg is None for k in call.keywords)
+    for at, argument in enumerate(call.args):
+        if isinstance(argument, ast.Starred):
+            open_ = True
+            break
+        bound.update(names[at : at + 1])
+    return bound | {k.arg for k in call.keywords if k.arg}, open_
+
+
+def default_use(parameter, calls, use):
+    """(how the default of ``parameter`` is used by the calls that reach its function, why where it is not)."""
+    if not calls:
+        return MAYBE, "no call of the function is read"
+    left = [how for bound, open_, how in calls if parameter not in bound and not open_]
+    if left:
+        return min(use, max(left, key=STRENGTH.get), key=STRENGTH.get), None
+    if all(parameter in bound for bound, _, _ in calls):
+        return UNUSED, "every call that reaches it passes the parameter"
+    return MAYBE, "a call with * or ** may pass the parameter"
+
+
+def occurrence(value, module, line, purpose, use, why=None):
+    where = f"{module.replace('.', '/')}.py:{line}"
+    return {"value": value, "where": where, "purpose": purpose, "use": use, "why": why}
+
+
+def reached(sources, starts, skipped=frozenset(), decided=frozenset()):
+    """The constants of the ``(module, node, owning class or None)`` in ``starts`` and of what they call, as
+    occurrences. ``skipped`` holds the ids of nodes that did not run, ``decided`` of branches whose way is known."""
+    found, seen, calls, functions = [], {}, {}, {}
+    todo = [(module, node, owner, USED, None) for module, node, owner in starts]
+    while todo:
+        module, node, owner, use, asked = todo.pop()
+        key = (module, node.lineno, node.col_offset)
+        # each definition once at each strength: what is read does not depend on the way it was reached
+        if STRENGTH[use] <= STRENGTH[seen.get((key, asked), UNUSED)]:
+            continue
+        seen[key, asked] = use
+        tree, parents = sources.module(module)[2], parents_of(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            held = functions.get(key, (module, node, UNUSED))[2]
+            functions[key] = (module, node, max(use, held, key=STRENGTH.get))
+        nodes = list(walk(node, use, skipped, decided))
+        calling = {id(called_by(n)): n for n, _ in nodes if isinstance(n, ast.Call)}
+        for n, how in nodes:
+            if value := small(n):
+                purpose = context(n, parents)
+                holder = parents.get(id(n))
+                if not purpose and isinstance(holder, (ast.Assign, ast.AnnAssign)):
+                    targets = holder.targets if isinstance(holder, ast.Assign) else [holder.target]
+                    scope = tree if holder is node else node
+                    for name in [t.id for t in targets if isinstance(t, ast.Name)]:
+                        purpose = purpose or read_as(sources, module, scope, name) or asked or hint(name)
+                found.append(occurrence(value, module, n.lineno, purpose or ANY, how))
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                name, attribute = n.id, None
+            elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+                name, attribute = n.value.id, n.attr
+            else:
+                continue
+            call, method = calling.get(id(n)), name == "self" and owner is not None and attribute
+            if method:
+                targets = [
+                    (module, one)
+                    for one in owner.body
+                    if isinstance(one, ast.FunctionDef) and one.name == attribute
+                ]
+                unsure = False
+            else:
+                targets, unsure = resolved(sources, module, name, attribute)
+            for at, definition in targets:
+                assigned = isinstance(definition, (ast.Assign, ast.AnnAssign))
+                # a function or a class is followed where it is called, a module's constant wherever it is used
+                if not (call or assigned or method):
+                    continue
+                there = MAYBE if unsure else how
+                if call and isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    reached_by = (at, definition.lineno, definition.col_offset)
+                    calls.setdefault(reached_by, []).append((*bound_by(call, definition), there))
+                wanted = (context(n, parents) or hint(attribute or name)) if assigned else None
+                owning = definition if isinstance(definition, ast.ClassDef) else owner if method else None
+                todo.append((at, definition, owning, there, wanted))
+    for key, (module, function, use) in functions.items():
+        arguments = function.args
+        positional = [*arguments.posonlyargs, *arguments.args]
+        with_default = positional[len(positional) - len(arguments.defaults) :]
+        pairs = [*zip(with_default, arguments.defaults), *zip(arguments.kwonlyargs, arguments.kw_defaults)]
+        for parameter, default in pairs:
+            for n in ast.walk(default) if default else ():
+                if value := small(n):
+                    how, why = default_use(parameter.arg, calls.get(key), use)
+                    purpose = context(n, parents_of(default)) or read_as(
+                        sources, module, function, parameter.arg
+                    )
+                    purpose = purpose or hint(parameter.arg) or ANY
+                    found.append(occurrence(value, module, n.lineno, purpose, how, why))
+    return found
 
 
 def blocks_of(statement):
@@ -242,6 +427,45 @@ def not_run(function, called):
     return [s for s in paths[0] if id(s) in held]
 
 
+def truth(test, recorded):
+    """True or False where the recorded values decide a condition, else None."""
+    if said := recorded.get(ast.unparse(test)):
+        ways = {bool(value) for value in said}
+        return ways.pop() if len(ways) == 1 else None
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = truth(test.operand, recorded)
+        return None if inner is None else not inner
+    if isinstance(test, ast.BoolOp):
+        parts = [truth(value, recorded) for value in test.values]
+        settles = isinstance(test.op, ast.Or)  # one part that is this settles the whole
+        if settles in parts:
+            return settles
+        return None if None in parts else not settles
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.comparators[0], ast.Constant):
+        said, compare_ = recorded.get(ast.unparse(test.left)), COMPARISONS.get(type(test.ops[0]))
+        if said and compare_:
+            try:
+                ways = {bool(compare_(value, test.comparators[0].value)) for value in said}
+            except TypeError:
+                return None
+            return ways.pop() if len(ways) == 1 else None
+    return None
+
+
+def decided_by(function, recorded):
+    """(what the recorded values keep every sampled call of ``function`` from, the ids of the branches they decide).
+    ``recorded`` is {expression: values}; what the function itself assigns is not taken from it."""
+    stored = [ast.unparse(n) for n in ast.walk(function) if isinstance(getattr(n, "ctx", None), ast.Store)]
+    recorded = {k: v for k, v in recorded.items() if not any(k == s or k.startswith(f"{s}.") for s in stored)}
+    gone, decided = [], set()
+    for node in ast.walk(function):
+        if isinstance(node, (ast.If, ast.IfExp)) and (way := truth(node.test, recorded)) is not None:
+            decided.add(id(node))
+            dead = node.orelse if way else node.body
+            gone += dead if isinstance(node, ast.If) else [dead]
+    return gone, decided
+
+
 def function_holding(tree, line):
     """(the innermost function that holds ``line``, the innermost class around it or None), or (None, None)."""
     found, waiting = (None, None), [(tree, None)]
@@ -257,10 +481,74 @@ def function_holding(tree, line):
     return found
 
 
-def compare(roots, module, line, references, called=()):
+def paired(native, reference):
+    """(where the two sides differ, what one side has and the other has not, the values of each side that the other
+    was not read to have)."""
+    sides = {"native": native, "contract": reference}
+
+    def held(side, purpose, uses):
+        """The values that a side has for a purpose. A constant whose use does not say its purpose may be for any."""
+        return {
+            o["value"]
+            for o in sides[side]
+            if o["use"] in uses and (ANY in (purpose, o["purpose"]) or o["purpose"] == purpose)
+        }
+
+    differ, unread, only = [], [], {"native": set(), "contract": set()}
+    for purpose in sorted({o["purpose"] for o in [*native, *reference] if o["use"] != UNUSED}):
+        of_it = {side: [o for o in said if o["purpose"] == purpose] for side, said in sides.items()}
+        own = {side: {o["value"] for o in said if o["use"] == USED} for side, said in of_it.items()}
+        may = {side: {o["value"] for o in said if o["use"] != UNUSED} for side, said in of_it.items()}
+        native_only = may["native"] - held("contract", purpose, (USED,))
+        contract_only = may["contract"] - held("native", purpose, (USED,))
+        only["native"] |= native_only
+        only["contract"] |= contract_only
+        apart = (own["native"] - held("contract", purpose, (USED, MAYBE))) | (
+            own["contract"] - held("native", purpose, (USED, MAYBE))
+        )
+        if purpose != ANY and own["native"] and own["contract"] and apart:
+            differ.append(
+                {"purpose": purpose, "native": sorted(own["native"]), "contract": sorted(own["contract"])}
+            )
+        elif native_only or contract_only:
+            unread.append(
+                {
+                    "purpose": purpose,
+                    "native_only": sorted(native_only),
+                    "contract_only": sorted(contract_only),
+                }
+            )
+    return differ, unread, only
+
+
+def listed(occurrences, uses, note=False):
+    """{value: ["file:line", ...]} of the occurrences used in one of ``uses``, with why where ``note``."""
+    found = {}
+    for o in occurrences:
+        if o["use"] in uses:
+            where = f"{o['where']}: {o['why']}" if note else o["where"]
+            found.setdefault(o["value"], set()).add(where)
+    return {value: sorted(where) for value, where in sorted(found.items())}
+
+
+def unread_said(said):
+    """ "source not read: a, b; binary only: c" of the sampled kernels whose bodies ``said`` records as not read."""
+    by = {}
+    for symbol, why in sorted((said.get("unread_kernels") or {}).items()):
+        name = symbol if len(symbol) <= 60 else f"{symbol[:60]}..."
+        by.setdefault(why, []).append(name)
+    return "; ".join(
+        f"{why}: {', '.join(names[:4])}" + (f" and {len(names) - 4} more" if names[4:] else "")
+        for why, names in sorted(by.items())
+    )
+
+
+def compare(roots, module, line, references, called=(), recorded=None, compiled=(), unread_kernels=None):
     """What the function at ``line`` of ``module`` and the reference classes ``[(module, name), ...]`` work with.
     ``roots`` are the directories the modules are read from, ``called`` the names of what the sampled stacks show the
-    function calling: none where one of them is not known."""
+    function calling (none where one of them is not known), ``recorded`` {expression: values} of the function's
+    attributes as a route on it read them, ``compiled`` the occurrences read from the sampled kernels' source,
+    ``unread_kernels`` {symbol: why} of the sampled kernels whose bodies were not read."""
     sources = Sources(roots)
     loaded = sources.module(module)
     function, owner = function_holding(loaded[2], line) if loaded else (None, None)
@@ -276,15 +564,42 @@ def compare(roots, module, line, references, called=()):
     if not theirs:
         return {"status": "unchecked", "why": "the contract has no reference of its own to read"}
     skipped = not_run(function, set(called))
-    native = reached(sources, [(module, function, owner)], {id(s) for s in skipped})
+    gone, decided = decided_by(function, recorded or {})
+    skipped += [s for s in gone if s not in skipped]
+    left_out = {id(s) for s in skipped}
+    for node in ast.walk(function):
+        if isinstance(node, ast.If):
+            if any(side and all(id(s) in left_out for s in side) for side in (node.body, node.orelse)):
+                decided.add(id(node))
+    start = [(module, function, owner)]
+    native = reached(sources, start, left_out, decided)
+    taken = {(o["value"], o["where"]) for o in native}
+    why = "only in statements that the sampled calls did not run"
+    native += [
+        o | {"use": UNUSED, "why": why}
+        for o in reached(sources, start)
+        if (o["value"], o["where"]) not in taken
+    ]
+    native += list(compiled)
     reference = reached(sources, theirs)
-    native_only, contract_only = sorted(set(native) - set(reference)), sorted(set(reference) - set(native))
-    status = "differ" if native_only or contract_only else "same" if native else "none"
-    return {
+    differ, unread, only = paired(native, reference)
+    both = {"native": native, "reference": reference}
+    used = {side: listed(said, (USED, MAYBE)) for side, said in both.items()}
+    status = "differ" if differ else "unread" if unread else "same" if used["native"] else "none"
+    # a body that was not read may hold anything: the sides are not said to agree, and none is only none seen
+    if unread_kernels:
+        status = {"same": "unread", "none": "none_seen"}.get(status, status)
+    return ({"unread_kernels": dict(unread_kernels)} if unread_kernels else {}) | {
         "status": status,
-        "native": native,
-        "reference": reference,
-        "native_only": native_only,
-        "contract_only": contract_only,
+        **used,
+        "maybe": {
+            side: sorted(set(listed(said, (MAYBE,))) - set(listed(said, (USED,))))
+            for side, said in both.items()
+        },
+        "not_used": {side: listed(said, (UNUSED,), note=True) for side, said in both.items()},
+        "native_only": sorted(only["native"]),
+        "contract_only": sorted(only["contract"]),
+        "differ": differ,
+        "unread": unread,
         "not_run": [f"{module.replace('.', '/')}.py:{s.lineno}-{s.end_lineno}" for s in skipped],
     }

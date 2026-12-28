@@ -205,7 +205,7 @@ def test_a_question_answered_by_anothers_change_keeps_its_own_verdict(tmp_path, 
     asked(tmp_path, "prefill-q1")
     said = {"applied": True} | CHECKED["not_taken"]
     monkeypatch.setattr(write.verify, "check", lambda *a, **k: said)
-    args = argparse.Namespace(targets=tmp_path, repo="repo", base="base", image="image")
+    args = argparse.Namespace(targets=tmp_path, repo="repo", base="base", image="image", aiter_repo=None)
     out = tmp_path / "out"
     out.mkdir()
     change = {"agent": {"output_tokens": 7}, "patch": b"patch", "stat": {"files": 1}, "tests": {"exit": 0}}

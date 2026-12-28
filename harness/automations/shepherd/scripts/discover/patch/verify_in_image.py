@@ -17,6 +17,7 @@ import faulthandler
 import importlib
 import importlib.abc
 import importlib.machinery
+import importlib.metadata
 import importlib.util
 import inspect
 import json
@@ -41,6 +42,13 @@ ROUTE_DIR = os.path.join(TREE, "aklr", "plugins") + os.sep
 
 
 def say(facts):
+    # which AITER the facts are of: where it was imported from and what AKLR reads as its version
+    if aiter := sys.modules.get("aiter"):
+        try:
+            installed = importlib.metadata.version("amd-aiter")
+        except importlib.metadata.PackageNotFoundError:
+            installed = None
+        facts = facts | {"aiter_file": getattr(aiter, "__file__", None), "aiter_version": installed}
     print("FACTS " + json.dumps(facts, ensure_ascii=False), flush=True)
     sys.exit(0)
 

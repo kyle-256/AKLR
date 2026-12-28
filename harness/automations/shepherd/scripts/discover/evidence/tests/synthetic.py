@@ -376,6 +376,8 @@ class Events:
 
     def document(self, **meta):
         return {
+            # torch's profiler heads a trace with the cards it saw
+            "deviceProperties": [{"id": 0, "name": "AMD Instinct MI355X", "numSms": 256}],
             "traceEvents": sorted(self.events, key=lambda e: (e["ts"], -e["dur"])),
             "baseTimeNanoseconds": 0,
             **meta,

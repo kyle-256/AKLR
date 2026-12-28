@@ -122,6 +122,32 @@ def test_a_declined_question_is_handed_over_with_the_condition_and_what_explains
     case = json.loads((tmp_path / "out/decode-q1/case.json").read_text())
     assert case["declined"]["values"] == {"attn.copies": 4} and "held" not in case
     assert calls.asked(case)["values_at_this_call"] == {"attn.copies": 4}
+    assert "aiter" not in case and "constants" not in case  # neither was recorded
+
+
+def test_a_case_carries_the_aiter_of_the_sample_and_the_constants_read(tmp_path):
+    read = entry("differ", {"1e-06": ["b.py:3"]}, {"1e-10": ["r.py:2"]})
+    version = {"aiter/_version.py": "__version__ = '0.1.dev1+g0123456789'\n"}
+    handed(tmp_path, [question("Q1", "declined", ["h1"], answer() | read)], ["h1"], aiter=version)
+    case = json.loads((tmp_path / "out/decode-q1/case.json").read_text())
+    assert case["aiter"]["commit"] == "0123456789" and case["aiter"]["from"] == "version_file"
+    assert case["constants"] == {
+        "status": "differ",
+        "native": {"1e-06": ["b.py:3"]},
+        "reference": {"1e-10": ["r.py:2"]},
+    }
+
+
+@pytest.mark.parametrize(
+    "why, asked", [("source not read", True), ("sources not given", True), ("binary only", False)]
+)
+def test_a_case_asks_for_zero_rows_where_a_kernel_with_a_source_was_not_read(tmp_path, why, asked):
+    read = entry("none_seen")
+    read["constants"]["unread_kernels"] = {"a_kernel": why}
+    handed(tmp_path, [question("Q1", "declined", ["h1"], answer() | read)], ["h1"])
+    case = json.loads((tmp_path / "out/decode-q1/case.json").read_text())
+    assert case["constants"]["unread_kernels"] == {"a_kernel": why}
+    assert ("rows near zero and all zero" in case.get("card_inputs", "")) is asked
 
 
 @pytest.mark.parametrize(
@@ -211,7 +237,9 @@ def written(tmp_path, report, change_patch, repo="repo", base="base"):
     (tmp_path / "targets/q/case.json").write_text(json.dumps({"declined": declined}))
     (tmp_path / "out/q").mkdir(parents=True)
     (tmp_path / "out/q/report.json").write_text(json.dumps(report))
-    args = argparse.Namespace(targets=tmp_path / "targets", repo=str(repo), base=base, image="image")
+    args = argparse.Namespace(
+        targets=tmp_path / "targets", repo=str(repo), base=base, image="image", aiter_repo=None
+    )
     change = {"agent": {}, "patch": change_patch, "stat": {}, "tests": {"exit": 0}, "report": report}
     return write.checked_row(args, tmp_path / "out", change, "q", "q")
 
@@ -700,7 +728,9 @@ def test_a_row_the_builder_could_not_serve_says_why(tmp_path, monkeypatch, asks)
     monkeypatch.setattr(chain.calls, "main", builder)
     why = "the check without the patch did not run" if asks else f"{chain.NEEDS_BUILDER} 'self' of L.f"
     rows = [{"id": "q", "verdict": "undecided", "why": why} | asks]
-    args = argparse.Namespace(tree="t", engine_source="e", image="i", parallel=1, sandbox_uid=None)
+    args = argparse.Namespace(
+        tree="t", engine_source="e", image="i", parallel=1, sandbox_uid=None, aiter_repo=None
+    )
     assert chain.with_built_arguments(args, "base", tmp_path, rows) == {}
     assert rows[0]["why"].endswith("2 tries, the last: the run does not reproduce the record")
 
@@ -817,3 +847,73 @@ def test_a_call_aiter_already_asks_about_is_not_a_precedent(tmp_path):
 def test_whether_the_sampled_aiter_marks_a_function(tmp_path, source, marked):
     put(tmp_path, {"aiter/ops/gemm.py": source})
     assert handoff.marked_for_routing(tmp_path, "aiter/ops/gemm.py", "gemm_a16w16") is marked
+
+
+def entry(status, native=(), reference=()):
+    sides = {"native": dict(native), "reference": dict(reference)}
+    return {"constants": {"status": status, "not_run": []} | sides}
+
+
+@pytest.mark.parametrize(
+    "originals, told",
+    [
+        ([], None),
+        ([{"why": "w"}], None),
+        ([entry("none")], {"status": "none", "native": {}, "reference": {}}),
+        (
+            [
+                entry("same", {"1e-10": ["a.py:1"]}, {"1e-10": ["r.py:2"]}),
+                entry("differ", {"1e-06": ["b.py:3"], "1e-10": ["a.py:9"]}),
+                entry("unchecked"),
+            ],
+            {
+                "status": "differ",
+                "native": {"1e-06": ["b.py:3"], "1e-10": ["a.py:1", "a.py:9"]},
+                "reference": {"1e-10": ["r.py:2"]},
+            },
+        ),
+        ([entry("same"), entry("a status of a later checker")], {"status": "a status of a later checker"}),
+        ([entry("none"), entry("none_seen")], {"status": "none_seen"}),
+        ([entry("none_seen"), entry("same")], {"status": "same"}),
+    ],
+    ids=[
+        "no entry",
+        "not read",
+        "none found",
+        "all of them, the most open status",
+        "a status not known here",
+        "not every kernel read",
+        "constants found beside kernels not read",
+    ],
+)
+def test_the_constants_of_a_question_go_with_its_case(originals, told):
+    said = handoff.constants_of({"originals": originals})
+    assert said == told if told is None or "native" in told else said["status"] == told["status"]
+
+
+@pytest.mark.parametrize(
+    "manifest, version, told",
+    [
+        (
+            {"aiter": {"commit": "a" * 40, "version": "1.2"}},
+            "__version__ = '0.9+g123456789'",
+            {"commit": "a" * 40, "version": "1.2", "from": "manifest"},
+        ),
+        (
+            {},
+            "__version__ = version = '0.1.dev156+g581579ab5.d20260101'",
+            {"commit": "581579ab5", "version": "0.1.dev156+g581579ab5.d20260101", "from": "version_file"},
+        ),
+        (
+            {"aiter": "stack"},
+            "__version__ = '0.1.30'",
+            {"commit": None, "version": "0.1.30", "from": "version_file"},
+        ),
+        ({}, None, None),
+    ],
+    ids=["the record names it", "only the version file does", "a release names no commit", "neither"],
+)
+def test_the_aiter_a_sample_ran_goes_with_its_case(tmp_path, manifest, version, told):
+    if version:
+        put(tmp_path, {"aiter/_version.py": version + "\n"})
+    assert handoff.aiter_of(manifest, str(tmp_path)) == told

@@ -244,9 +244,14 @@ def run_apart(command, reads, target, seconds, env=()):
         raise Stopped("what one of the job's programs made was not taken", str(error)) from error
 
 
+def checkout_places(path):
+    return [str(path), *sandbox.git_places(path)]
+
+
 def other_aiter(stage):
-    """What the checker reads of the other AITER it is told of."""
-    return [part for path in stage.stack_aiter[1:] for part in (path, *sandbox.git_places(path))]
+    """What the checker reads of the AITERs it is told of: another one, and the repository of the sampled one."""
+    told = [*stage.stack_aiter[1:], *stage.sampled_aiter[1:2]]
+    return [part for path in told for part in checkout_places(path)]
 
 
 def quiet_environment():
@@ -365,7 +370,7 @@ def merge(stage, out, groups):
     answers = [str(out / "answers" / g / ANSWERS) for g in groups]
     command = [sys.executable, "-B", str(stage.inputs / "check" / "merge.py")]
     command += ["--pack", str(stage.inputs / "evidence"), "--tree", str(stage.inputs / "aklr_tree")]
-    command += stage.stack_aiter
+    command += [*stage.stack_aiter, *stage.sampled_aiter]
     reads = [stage.inputs, *answers, *other_aiter(stage)]
     done = run_apart(lambda made: [*command, "--out", str(made), *answers], reads, out / "merged", 3600)
     (out / "merge.log").write_text(done.stdout + done.stderr)
@@ -512,7 +517,7 @@ def confirm(stage, merged, directory, reviews, target):
         files[-1].write_text(json.dumps(review.review_file(by, entries), ensure_ascii=False, indent=1))
     command = [sys.executable, "-B", str(stage.inputs / "check" / "confirm.py")]
     command += ["--pack", str(stage.inputs / "evidence"), "--tree", str(stage.inputs / "aklr_tree")]
-    command += [*stage.stack_aiter, "--merged", str(merged)]
+    command += [*stage.stack_aiter, *stage.sampled_aiter, "--merged", str(merged)]
     said = [str(file) for file in files]
     reads = [stage.inputs, merged, *files, *other_aiter(stage)]
     done = run_apart(lambda made: [*command, "--out", str(made), *said], reads, target, 3600)
@@ -676,6 +681,15 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
         raise Stopped("the stage of the run being resumed cannot be made again", str(error)) from error
     if args.stack_aiter:
         stage.stack_aiter = ["--stack-aiter", str(args.stack_aiter.resolve())]
+    # the repository of the AITER that was sampled: the checker and the ranking read it, the agents do not
+    stage.sampled_aiter = []
+    if args.aiter_repo:
+        stage.sampled_aiter = [
+            "--aiter-repo",
+            str(args.aiter_repo.resolve()),
+            "--aiter-commit",
+            args.aiter_commit,
+        ]
     server = None
     try:
         if client[0] == "claude" and not args.replay:
@@ -766,8 +780,10 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
             command += ["--compared", *compared] if compared else []
             verified = [str(args.verified.resolve())] if args.verified else []
             command += ["--verified", *verified] if verified else []
+            command += stage.sampled_aiter
             reads = [stage.inputs, args.rank.resolve().parent, out / "reviewed.json", out / "about.json"]
             reads += [args.tree, *sandbox.git_places(args.tree), *compared, *verified]
+            reads += [part for path in stage.sampled_aiter[1:2] for part in checkout_places(path)]
             done = run_apart(lambda made: [*command, "--out", str(made)], reads, out / "rank", 1800)
             step("rank", exit=done.returncode, said=(done.stdout + done.stderr)[-600:])
             if done.returncode:
@@ -798,6 +814,13 @@ def arguments(argv):
         help="a checkout of the AITER that the tree's stack.json names, for a sample taken on another one: the checker "
         "reads it, the agents do not",
     )
+    parser.add_argument(
+        "--aiter-repo",
+        type=Path,
+        help="a git repository that holds the AITER that was sampled: the checker and the ranking read its compiled "
+        "code, the agents do not",
+    )
+    parser.add_argument("--aiter-commit", help="the commit of --aiter-repo that was sampled")
     parser.add_argument("--task", help="TASK.md, where it is not the pack's")
     parser.add_argument("--check", help="the checker's directory, where it is not this repository's")
     parser.add_argument("--prompts", help="the prompts' directory, where it is not the pack's")
@@ -825,7 +848,10 @@ def arguments(argv):
     parser.add_argument(
         "--sandbox-uid", type=int, help="another unprivileged user than nobody for the agents"
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if bool(args.aiter_repo) != bool(args.aiter_commit):
+        parser.error("--aiter-repo and --aiter-commit go together")
+    return args
 
 
 def main(argv=None, client=agents.CLIENT):
@@ -853,7 +879,8 @@ def main(argv=None, client=agents.CLIENT):
             "pack_sums": digest(sums) if sums.is_file() else None,
             "phases": {name or "all": pack.fingerprint() for name, pack in phases},
             "tree": commit_of(args.tree),
-        },
+        }
+        | ({"aiter_commit": args.aiter_commit} if args.aiter_commit else {}),
         "manual_actions": people_did(args.manual, args.nature),
         "stages": {},
         "outcome": "started",

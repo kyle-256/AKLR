@@ -293,19 +293,25 @@ def probes_of(values):
     return out or None
 
 
-def checked_change(repo, base, case, patch, image):
+def taking(aiter_repo):
+    """What verify.check is given to take the sample's AITER from, where the run was given a repository."""
+    return {"aiter_repo": aiter_repo} if aiter_repo else {}
+
+
+def checked_change(repo, base, case, patch, image, aiter_repo=None):
     """verify.check of ``patch``. Where a route declined the sampled call, a wiring counts only if the call is handed
     back without the patch and the patched route is then tried at values the sample does not show: still handed back
     at all of them, the change stands; taken at some, "widened" lists them for a person to decide; taken at some
     with no hand-back left that reads the value, the condition is gone and "removed" lists them."""
-    checked = verify.check(repo, base, case, patch, image)
+    more = taking(aiter_repo)
+    checked = verify.check(repo, base, case, patch, image, **more)
     if not case.get("declined") or checked.get("wiring") != "taken":
         return checked
 
     def not_shown(why, **more):
         return checked | {"verdict": "undecided", "wiring": None, "why": why} | more
 
-    before = verify.check(repo, base, case, None, image)
+    before = verify.check(repo, base, case, None, image, **more)
     if before.get("verdict") == "taken":
         return not_shown(
             "the call the check makes does not meet the condition: it is taken without the patch"
@@ -318,12 +324,12 @@ def checked_change(repo, base, case, patch, image):
     widened, untried = [], []
     for probe in probes:
         asked = case | {"probe": probe}
-        said = verify.check(repo, base, asked, patch, image)
+        said = verify.check(repo, base, asked, patch, image, **more)
         if said.get("handed_back"):
             continue
         if not said.get("probe_served"):
             untried.append(str(said.get("why")))
-        elif not verify.check(repo, base, asked, None, image).get("probe_served"):
+        elif not verify.check(repo, base, asked, None, image, **more).get("probe_served"):
             widened.append(probe)  # the route did not take this value before the patch
     if not widened:
         if not untried:
@@ -485,7 +491,9 @@ def checked_row(args, out, change, first, i):
         if patch:
             row["tests"] = change["tests"]
             case = json.loads(Path(args.targets, i, "case.json").read_text())
-            checked = checked_change(args.repo, args.base, case, here / "plugin.patch", args.image)
+            checked = checked_change(
+                args.repo, args.base, case, here / "plugin.patch", args.image, args.aiter_repo
+            )
         else:
             checked = {"verdict": "not_taken", "why": "the agent changed nothing", "applied": False}
         (here / "verify.json").write_text(json.dumps(checked, indent=1) + "\n")
@@ -509,6 +517,7 @@ def arguments(argv):
     for name in ("repo", "base", "engine-source", "targets", "image", "out"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--only", nargs="*", help="ids of the handoff's index; all handed over without it")
+    parser.add_argument("--aiter-repo", help="a git repository of AITER, for the check (verify.py)")
     parser.add_argument("--minutes", type=int, default=40, help="of one agent")
     parser.add_argument(
         "--sandbox-uid", type=int, help="another unprivileged user than nobody for the agents"

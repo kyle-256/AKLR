@@ -58,7 +58,9 @@ diff $OUT/decode/report.md example/expected/decode.md && diff $OUT/overview.md e
   a product whose operands the cache does not serve, it is not a bound, and nothing is ordered by it.
 - **One call can stand for several launches.** `removes` names the items, covered by other questions, whose launches the
   takeover makes unnecessary; they count toward its bound, and once in the sum over all questions. `removes_open` names
-  those of which nothing shows that they go; they are not counted, and the report says so.
+  those of which nothing shows that they go; they are not counted, and the report says so. No read floor is taken off a
+  removed launch: it may be a copy or a repeat of another, or read an operand that the one call reads once anyway, and a
+  bound that takes off too much is no bound.
 - **The sum over all questions counts a launch once.** `launches` says of each question which sampled stacks of an item
   it counts, by their place in the item's list. Where that is missing, or a contract takes only some calls of a stack,
   the report gives the largest sum possible and the least, and the note says `may overlap`.
@@ -93,6 +95,11 @@ nobody reads the same pair twice ([format](verified.py)). Each record names the 
 digest of every source file read on both sides, the functions the sampled calls pass and do not pass, and the constants
 it settles. It applies only while all of that holds. A source that changes, a call that goes another way or a constant
 the record does not name leaves the question to be compared, and the report says why the record did not apply.
+
+What a reading rests on is often compiled: the C++ of a kernel does not come with a sample. `--aiter-repo` with
+`--aiter-commit` names the AITER that was sampled, and a file of `aiter` that the pack does not hold is read from that
+commit. The commit counts only where it holds every Python file of AITER that did come with the sample. Without the two,
+such a record does not apply.
 
 - `agree`: the constants are settled. Rounding and the order of sums are not part of a record, so a kernel that exists
   still waits for the comparison of errors.

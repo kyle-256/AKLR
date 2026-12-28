@@ -83,6 +83,11 @@ def arguments(argv):
     )
     parser.add_argument("--pack", help="one built before from this sample, to start from")
     parser.add_argument(
+        "--aiter-repo",
+        help="a git repository of AITER: where the image holds another than the sample was served on, the check takes "
+        "the sample's from it",
+    )
+    parser.add_argument(
         "--aiter-stack",
         choices=("stack", "image"),
         default="stack",
@@ -214,6 +219,8 @@ def agents_options(args):
     options = ["--engine-source", args.engine_source, "--image", args.image, "--parallel", str(args.parallel)]
     if args.sandbox_uid:
         options += ["--sandbox-uid", str(args.sandbox_uid)]
+    if args.aiter_repo:
+        options += ["--aiter-repo", args.aiter_repo]
     return options
 
 
@@ -251,7 +258,7 @@ def with_built_arguments(args, base, out, rows):
         case = json.loads((out / "targets" / row["id"] / "case.json").read_text())
         patch = out / "write" / row["id"] / "plugin.patch"
         asked = case | {"builder": built[row["id"]]}
-        checked = write.checked_change(args.tree, base, asked, patch, args.image)
+        checked = write.checked_change(args.tree, base, asked, patch, args.image, args.aiter_repo)
         (out / "write" / row["id"] / "verify_built.json").write_text(json.dumps(checked, indent=1) + "\n")
         kept = ("applied", "verdict", "wiring", "numbers", "why", "kernel_state", "needs_builder")
         row |= {k: checked.get(k) for k in kept}
@@ -281,7 +288,9 @@ def kernel_target(args, base, out, row, builder):
     if builder:
         case |= {"builder": builder}
     patch = out / "write" / row["id"] / "plugin.patch"
-    checked = verify.check(args.tree, base, case, patch, args.image, calls=here / "calls")
+    checked = verify.check(
+        args.tree, base, case, patch, args.image, calls=here / "calls", **write.taking(args.aiter_repo)
+    )
     if checked.get("wiring") != "taken" or (checked.get("numbers") or {}).get("status") == "differ":
         return {"ready": False, "why": f"the check that records the calls ended {checked.get('verdict')}"}
     command = [args.target_python, "-B", str(HERE / "target.py"), "--repo", args.tree, "--base", base]

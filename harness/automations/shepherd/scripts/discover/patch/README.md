@@ -105,6 +105,13 @@ in the way (`no_reference`, `host`, `held`, `other`), and the report says how ea
 A verdict is `taken`, `not_taken` or `undecided`. The process that imports the patched tree only reports facts;
 `verdict.py` judges them outside its sandbox.
 
+**Which AITER.** A verdict is of the AITER the sample was served on. Where the image's `AITER_COMMIT` names another,
+pass `--aiter-repo`, a git repository of AITER that holds the sample's commit: the check takes that commit's sources
+from it, compares each file with the commit's own name for it, and imports them instead. Nothing is checked out or
+fetched, and the job cannot write them. The prebuilt code of the image is not used with them, so what needs it decides
+nothing. Without the repository, or where the sample names no commit or no version, the verdict is `undecided` before
+anything runs. `aiter` in the result says which AITER it was and where it was imported from.
+
 ## How the check is shut in
 
 The check imports a patch an agent wrote and runs an agent's `build.py`, so its sandbox is held to what the job's own

@@ -468,7 +468,7 @@ def test_a_sample_that_says_it_borrows_git_objects_gets_no_other_file_read(place
 
 def test_a_checker_of_a_run_is_given_no_other_file(places):
     """``run.merge`` as a run calls it, with a checker that goes looking: it finds the answers and not the rest."""
-    stage = SimpleNamespace(inputs=places.given / "in", stack_aiter=[])
+    stage = SimpleNamespace(inputs=places.given / "in", stack_aiter=[], sampled_aiter=[])
     (stage.inputs / "check").mkdir(parents=True)
     (stage.inputs / "check/merge.py").write_text(
         "import pathlib, sys\n"

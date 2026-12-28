@@ -3,6 +3,8 @@
 import hashlib
 import itertools
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -944,6 +946,39 @@ def test_a_missing_kernel_is_not_handed_out_while_the_constants_differ(world):
     assert ids(got, "check") == ["Q1"] and not ids(got, "kernel")
 
 
+# the two sides were read to have the same floor, and a sampled kernel was not read
+UNSEEN = {
+    "status": "unread",
+    "native": {"1e-10": ["a.py:1"]},
+    "reference": {"1e-10": ["r.py:2"]},
+    "native_only": [],
+    "contract_only": [],
+    "unread": [],
+    "unread_kernels": {"a_kernel": "source not read"},
+}
+
+
+@pytest.mark.parametrize("reaches, listed", [(None, "check"), (["1e-30"], "check"), (["1e-10"], "reuse")])
+def test_over_a_kernel_that_was_not_read_a_comparison_reaches_what_was_read(world, reaches, listed):
+    said = comparison() | ({"reaches": reaches} if reaches else {})
+    got, text = world(held_for_constants(UNSEEN), compared={"g1:Q1": said})[:2]
+    assert ids(got, listed) == ["Q1"]
+    assert "Kernel bodies not read" in text and "source not read: a_kernel" in text
+    (row,) = got[listed]
+    assert "inputs that reach 1e-10" in row["accuracy_condition"]
+    assert "rows near zero and all zero" in row["accuracy_condition"]
+
+
+@pytest.mark.parametrize("why, asked", [("source not read", True), ("binary only", False)])
+def test_no_constant_seen_over_a_kernel_that_was_not_read_holds_nothing(world, why, asked):
+    seen = {"status": "none_seen", "unread_kernels": {"a_kernel": why}}
+    got, text = world(question("Q1", ["h2"], one={"constants": seen}))[:2]
+    assert ids(got, "reuse") == ["Q1"]
+    assert "none seen on either side" in text and f"{why}: a_kernel" in text
+    (row,) = got["reuse"]
+    assert ("rows near zero and all zero" in row["accuracy_condition"]) is asked
+
+
 def test_a_worse_kernel_is_held_whatever_it_reaches(world):
     said = comparison(native=0.01, aklr=0.02, reaches=["1e-10", "1e-30"])
     got = world(held_for_constants(), compared={"g1:Q1": said})[0]
@@ -1132,6 +1167,35 @@ def test_a_matrix_product_takes_no_shorter_than_it_reads_what_the_cache_cannot_h
     assert one["gain_bound_if_read_whole_of_step"] == pytest.approx(0.04 * (1 - 4 / 40))
 
 
+@pytest.mark.parametrize("smaller_first", [True, False])
+def test_of_the_calls_a_question_holds_the_smallest_read_is_the_floor(world, smaller_first):
+    on_card(world.pack)
+    less = [{"name": "w", "shape": [32000, 6400], "dtype": "bfloat16"}]
+    asked = dense("Q2", ["h2"], weight=less if smaller_first else BIG)
+    other = dense("Q2", ["h2"], weight=BIG if smaller_first else less)["originals"][0]
+    asked["originals"].append(other | {"id": "g2:Q2"})
+    got, _ = world(asked, compared=SHOWN | {"g2:Q2": comparison()})
+    one = only(got)
+    least = (240 * 5120 * 2 + 32000 * 6400 * 2 - (256 << 20)) / 8e6
+    assert one["read_floor"]["us_per_launch"] == pytest.approx(least, abs=1e-3)
+    assert one["gain_bound_of_step"] == pytest.approx(0.04 * (1 - least / 40), abs=1e-5)
+
+
+@pytest.mark.parametrize("smaller_first", [True, False])
+def test_of_the_questions_that_count_an_item_the_smallest_read_is_the_floor(world, smaller_first):
+    on_card(world.pack)
+    less = [{"name": "w", "shape": [32000, 6400], "dtype": "bfloat16"}]
+    weights = (less, BIG) if smaller_first else (BIG, less)
+    asked = [dense(f"Q{n}", ["h2"], weight=weight) for n, weight in enumerate(weights, 1)]
+    # the sum is over what is handed out, so each comparison has to be the one of its own call
+    params = {"a": "x", "b": "w"}
+    compared = {f"g1:Q{n}": comparison(params=params, args=ARGS + w) for n, w in enumerate(weights, 1)}
+    got, text = world(*asked, compared=compared)
+    least = (240 * 5120 * 2 + 32000 * 6400 * 2 - (256 << 20)) / 8e6
+    assert len(got["reuse"]) == 2
+    assert f"together at most {0.04 * (1 - least / 40):.2%} of the step" in text
+
+
 def test_a_launch_shorter_than_the_read_keeps_the_launch_floor(world):
     on_card(world.pack)
     got, _ = world(dense("Q1", ["h1"]))
@@ -1170,8 +1234,10 @@ def test_a_call_that_is_not_a_matrix_product_has_no_read_floor(world):
 def test_the_sum_over_the_questions_takes_the_read_floor_too(world):
     on_card(world.pack)
     _, plain = world(question("Q2", ["h2"]))
-    _, read = world(dense("Q2", ["h2"]))
-    assert "3.60%" in plain and f"{0.04 * (1 - READ_US / 40):.2%}" in read
+    own = comparison(params={"a": "x", "b": "w"}, args=ARGS + BIG)
+    _, read = world(dense("Q2", ["h2"]), compared={"g1:Q2": own})
+    assert "together at most 3.60% of the step" in plain
+    assert f"together at most {0.04 * (1 - READ_US / 40):.2%} of the step" in read
 
 
 def test_the_figure_of_operands_read_whole_stands_beside_the_bound_and_orders_nothing(world):
@@ -1192,3 +1258,141 @@ def test_no_column_where_no_question_has_a_second_figure(world):
     got, text = world(question("Q2", ["h2"]))
     assert only(got)["gain_bound_if_read_whole_of_step"] is None
     assert "If read whole" not in text and "| At most of the step | Note |" in text
+
+
+def committed(tmp_path, files):
+    """A repository that holds ``files``, and the commit they are in."""
+    repository = tmp_path / "repository"
+    for file, text in files.items():
+        (repository / file).parent.mkdir(parents=True, exist_ok=True)
+        (repository / file).write_text(text)
+    who = {f"GIT_{role}_{key}": "t" for role in ("AUTHOR", "COMMITTER") for key in ("NAME", "EMAIL")}
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "sampled"]):
+        subprocess.run(["git", "-C", str(repository), *command], check=True, env=os.environ | who)
+    head = subprocess.run(
+        ["git", "-C", str(repository), "rev-parse", "HEAD"], check=True, capture_output=True
+    )
+    return repository, head.stdout.decode().strip()
+
+
+AITER = {
+    "aiter/ops/quant.py": "def quant(x):\n    return x\n",
+    "csrc/quant.cu": "float n = max(m, 1e-10f);\n",
+}
+
+
+def of_the_kernel(**more):
+    """A record that rests on a file of compiled code, which does not come with a sample."""
+    said = record(**more)
+    said["sources"]["aiter"] = {"csrc/quant.cu": hashlib.sha256(AITER["csrc/quant.cu"].encode()).hexdigest()}
+    return said
+
+
+def sampled(read, text=AITER["aiter/ops/quant.py"]):
+    held = read.roots["aiter"] / "aiter/ops/quant.py"
+    held.parent.mkdir(parents=True, exist_ok=True)
+    held.write_text(text)
+
+
+def test_compiled_code_that_a_record_rests_on_is_read_from_the_sampled_commit(world, read, tmp_path):
+    repository, commit = committed(tmp_path, AITER)
+    sampled(read)
+    named = ["--aiter-repo", str(repository), "--aiter-commit", commit]
+    got, report = world(held_for_constants(), extra=read(of_the_kernel()) + named)
+    assert ids(got, "reuse") == ["Q1"] and "**Read by hand**" in report
+    # nothing that lies in the repository's working directory is read for the commit
+    (repository / "csrc/quant.cu").write_text("changed\n")
+    assert ids(world(held_for_constants(), extra=read(of_the_kernel()) + named)[0], "reuse") == ["Q1"]
+
+
+def test_without_the_repository_a_file_of_compiled_code_cannot_be_read(world, read):
+    sampled(read)
+    got, report = world(held_for_constants(), extra=read(of_the_kernel()))
+    assert ids(got, "check") == ["Q1"] and "csrc/quant.cu cannot be read in the sources of aiter" in report
+
+
+@pytest.mark.parametrize(
+    "text, commit, why",
+    [
+        ("def quant(x):\n    return -x\n", None, "the sampled AITER is not commit"),
+        (None, None, "no AITER source came with the sample"),
+        (AITER["aiter/ops/quant.py"], "0" * 40, "cannot be read"),
+    ],
+)
+def test_a_commit_that_is_not_the_sampled_aiter_is_not_read(world, read, tmp_path, text, commit, why):
+    repository, head = committed(tmp_path, AITER)
+    if text:
+        sampled(read, text)
+    named = ["--aiter-repo", str(repository), "--aiter-commit", commit or head]
+    got, report = world(held_for_constants(), extra=read(of_the_kernel()) + named)
+    assert ids(got, "check") == ["Q1"] and why in report, report
+
+
+def test_a_file_that_the_commit_holds_otherwise_voids_the_record(world, read, tmp_path):
+    repository, commit = committed(tmp_path, AITER | {"csrc/quant.cu": "float n = max(m, 1e-8f);\n"})
+    sampled(read)
+    named = ["--aiter-repo", str(repository), "--aiter-commit", commit]
+    got, report = world(held_for_constants(), extra=read(of_the_kernel()) + named)
+    assert ids(got, "check") == ["Q1"] and "csrc/quant.cu is not the file that was read" in report
+
+
+@pytest.mark.parametrize("named", [["--aiter-repo", "."], ["--aiter-commit", "0" * 40]])
+def test_the_repository_and_the_commit_go_together(world, read, named):
+    with pytest.raises(SystemExit, match="go together"):
+        world(held_for_constants(), extra=read(record()) + named)
+
+
+ROWS = {
+    "status": "differ",
+    "native_only": ["1e-05", "1e-30"],
+    "contract_only": ["1e-10"],
+    "differ": [{"purpose": "floor", "native": ["1e-30"], "contract": ["1e-10"]}],
+    "unread": [{"purpose": "epsilon", "native_only": ["1e-05"], "contract_only": []}],
+}
+
+
+@pytest.mark.parametrize(
+    "constants, line, asked",
+    [
+        (
+            ROWS,
+            "**Constants differ**: floor: native has 1e-30, the contract has 1e-10",
+            "the two sides differ in",
+        ),
+        (
+            ROWS | {"status": "unread"},
+            "**Constants not read on both sides**: epsilon: only native has 1e-05",
+            "one side was not read to have",
+        ),
+        (
+            APART,
+            "**Constants differ**: only native has 1e-30, only the contract has 1e-10",
+            "the two sides differ in",
+        ),
+    ],
+)
+def test_the_report_says_which_values_the_checker_sets_apart(world, constants, line, asked):
+    got, report = world(held_for_constants(constants), compared={})
+    assert ids(got, "check") == ["Q1"] and line in report, report
+    assert asked in got["check"][0]["not_compared"]
+    short = comparison(reaches=["1e-30", "1e-10"])
+    more = constants != APART  # the value that only the other purpose has is to be reached as well
+    assert ids(world(held_for_constants(constants), compared={"g1:Q1": short})[0], "check") == (
+        ["Q1"] if more else []
+    )
+
+
+@pytest.mark.parametrize(
+    "compiled, says",
+    [
+        ({}, "Compiled code was not read"),
+        ({"compiled": {"why": "no source"}}, "Compiled code was not read"),
+        (
+            {"compiled": {"commit": "0", "read": {"f": ["k.cu:1"]}}},
+            "the sampled kernels' own bodies were read",
+        ),
+    ],
+)
+def test_the_report_says_whether_compiled_code_was_read(world, compiled, says):
+    report = world(held_for_constants({"status": "same"} | compiled), compared={})[1]
+    assert says in report, report

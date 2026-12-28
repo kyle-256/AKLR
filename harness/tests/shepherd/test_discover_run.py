@@ -214,6 +214,8 @@ parser.add_argument("--pack")
 parser.add_argument("--out")
 parser.add_argument("--tree", required=True)
 parser.add_argument("answers", nargs="+")
+parser.add_argument("--aiter-repo")
+parser.add_argument("--aiter-commit")
 args = parser.parse_args()
 # the staged copy of the tree the operator named, never one the pack names
 assert pathlib.Path(args.tree).name == "aklr_tree" and (pathlib.Path(args.tree) / "aklr").is_dir()
@@ -239,6 +241,8 @@ parser.add_argument("--merged")
 parser.add_argument("--out")
 parser.add_argument("--tree", required=True)
 parser.add_argument("reviews", nargs="*")
+parser.add_argument("--aiter-repo")
+parser.add_argument("--aiter-commit")
 args = parser.parse_args()
 merged = json.loads(pathlib.Path(args.merged).read_text())
 files = [json.loads(pathlib.Path(p).read_text()) for p in args.reviews]
@@ -256,8 +260,14 @@ parser.add_argument("--merged")
 parser.add_argument("--out")
 parser.add_argument("--about")
 parser.add_argument("--tree")
+parser.add_argument("--aiter-repo")
+parser.add_argument("--aiter-commit")
 args = parser.parse_args()
 pathlib.Path(args.out).mkdir(parents=True)
+if args.aiter_repo:
+    # the repository is one of what the program may read
+    said = [pathlib.Path(args.aiter_repo, "HEAD").read_text(), args.aiter_commit]
+    (pathlib.Path(args.out) / "aiter.txt").write_text("".join(said))
 (pathlib.Path(args.out) / "report.md").write_text(pathlib.Path(args.merged).read_text())
 """
 
@@ -332,11 +342,17 @@ def test_the_checker_is_told_of_the_other_aiter_and_the_agents_are_not(tmp_path,
 
 @pytest.mark.parametrize("program", ["merge", "confirm"])
 @pytest.mark.parametrize("told", [[], ["--stack-aiter", "/b"]])
-def test_both_programs_of_the_checker_get_it(tmp_path, monkeypatch, program, told):
-    ran = []
-    apart = lambda command, reads, target, *_: ran.append(command(target)) or NOTHING  # noqa: E731
+@pytest.mark.parametrize("sampled", [[], ["--aiter-repo", "/r", "--aiter-commit", "c1"]])
+def test_both_programs_of_the_checker_get_it(tmp_path, monkeypatch, program, told, sampled):
+    ran, read = [], []
+
+    def apart(command, reads, target, *_):
+        read.extend(map(str, reads))
+        ran.append(command(target))
+        return NOTHING
+
     monkeypatch.setattr(run.sandbox, "apart", apart)
-    stage = SimpleNamespace(inputs=tmp_path / "in", stack_aiter=told)
+    stage = SimpleNamespace(inputs=tmp_path / "in", stack_aiter=told, sampled_aiter=sampled)
     (tmp_path / "answers").mkdir()
     if program == "merge":
         run.merge(stage, tmp_path, ["g1"])
@@ -345,6 +361,15 @@ def test_both_programs_of_the_checker_get_it(tmp_path, monkeypatch, program, tol
         run.confirm(stage, tmp_path / "m.json", tmp_path / "said", {}, tmp_path / "reviewed.json")
     (command,) = ran
     assert command[2].endswith(f"{program}.py") and [w for w in command if w in told] == told
+    assert [w for w in command if w in sampled] == sampled
+    assert ("/r" in read) is bool(sampled) and "c1" not in read
+
+
+@pytest.mark.parametrize("given_", [["--aiter-repo", "/r"], ["--aiter-commit", "c1"]])
+def test_the_sampled_aiter_is_named_by_repository_and_commit_together(tmp_path, capsys, given_):
+    with pytest.raises(SystemExit):
+        run.arguments(["--pack", "p", "--out", str(tmp_path / "o"), "--tree", "t", *given_])
+    assert "go together" in capsys.readouterr().err
 
 
 def test_a_sample_on_another_aiter_names_the_stack_s(tmp_path, monkeypatch):
@@ -400,6 +425,18 @@ def test_every_phase_goes_from_answers_to_a_reviewed_and_ranked_list(tmp_path, c
         # what the agents read names their own copies, never a place of this machine
         assert str(tmp_path) not in saw["index"] + saw["task"]
         assert saw["tree"] == ["TASK.md", "aklr_tree", "capture", "check", "evidence", "sglang"]
+
+
+def test_the_ranking_reads_the_repository_of_the_sampled_aiter(tmp_path, client):
+    pack = make_pack(tmp_path, {"decode": {"g1": ""}})
+    rank = write(tmp_path / "rank.py", RANK)
+    write(tmp_path / "aiter.git/HEAD", "ref: refs/heads/main\n")
+    out = tmp_path / "out"
+    args = [*given(pack), "--out", str(out), "--rank", str(rank)]
+    args += ["--aiter-repo", str(tmp_path / "aiter.git"), "--aiter-commit", "c1"]
+    assert run.main(args, client=client) == 0
+    assert (out / "decode/rank/aiter.txt").read_text() == "ref: refs/heads/main\nc1"
+    assert json.loads((out / "run_record.json").read_text())["inputs"]["aiter_commit"] == "c1"
 
 
 def test_a_client_that_does_not_start_in_its_sandbox_stops_the_run_before_the_model_is_asked(

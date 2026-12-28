@@ -197,6 +197,44 @@ def native_of(records):
     return found
 
 
+def aiter_of(manifest, sources):
+    """The AITER the sample was served on: the commit and version its record names, else what the version file of
+    the sources it carries says (an abbreviated commit); None where neither does."""
+    said = manifest.get("aiter") if isinstance(manifest.get("aiter"), dict) else {}
+    if said.get("commit"):
+        return {"commit": str(said["commit"]), "version": said.get("version"), "from": "manifest"}
+    path = Path(sources, "aiter", "_version.py") if sources else None
+    if not (path and path.is_file()):
+        return None
+    text = path.read_text(errors="replace")
+    if not (version := re.search(r"^__version__\s*=\s*(?:version\s*=\s*)?['\"]([^'\"]+)['\"]", text, re.M)):
+        return None
+    commit = re.search(r"\+g([0-9a-f]{7,40})", version[1])
+    return {"commit": commit[1] if commit else None, "version": version[1], "from": "version_file"}
+
+
+# how open a status of the checker's constants is; one it does not have here counts as not read
+OPENNESS = {"none": 0, "none_seen": 1, "same": 2, "unchecked": 3, "differ": 4}
+
+
+def constants_of(question):
+    """The small constants the checker read for the question's entries, the values of all of them on each side with
+    where they stand, under the most open status; None where it read them for none."""
+    said = [o["constants"] for o in question.get("originals") or [] if isinstance(o.get("constants"), dict)]
+    if not said:
+        return None
+    worst = max((c.get("status") for c in said), key=lambda status: OPENNESS.get(status, 3))
+    sides = {}
+    for side in ("native", "reference"):
+        found = {}
+        for entry in said:
+            for value, at_ in (entry.get(side) or {}).items():
+                found.setdefault(value, set()).update(at_)
+        sides[side] = {value: sorted(at_) for value, at_ in sorted(found.items())}
+    unread = {symbol: why for entry in said for symbol, why in (entry.get("unread_kernels") or {}).items()}
+    return {"status": worst} | sides | ({"unread_kernels": unread} if unread else {})
+
+
 def sides_of(pack, covers, site):
     """({AITER function the engine called: the covered items that run it}, the items that also run what is not
     AITER's, whether AITER's interface is seen on an AITER call, the (file, function) of every AITER frame there that
@@ -653,6 +691,15 @@ def main(argv=None):
             case["declined"] = {k: declined[k] for k in ("route", "file", "line", "source", "values")}
         if held := precision_held(question):
             case["held"] = held
+        if aiter_said := aiter_of(manifest, sources):
+            case["aiter"] = aiter_said
+        if read := constants_of(question):
+            case["constants"] = read
+            # a kernel that has a source to read was not read: the comparison on a card goes where a constant acts
+            if any(why != "binary only" for why in read.get("unread_kernels", {}).values()):
+                case["card_inputs"] = (
+                    "rows near zero and all zero among the inputs, their errors reported apart"
+                )
         for name, data in (("target.json", target), ("case.json", case)):
             (folder / name).write_text(json.dumps(data, indent=1) + "\n")
         index.append(

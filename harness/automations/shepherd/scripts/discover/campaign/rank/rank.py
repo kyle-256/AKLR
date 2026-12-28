@@ -75,7 +75,7 @@ BYTES = {
     **dict.fromkeys(("float8_e4m3fn", "float8_e5m2", "int8", "uint8", "bool"), 1),
 }
 # the checker's record of the two sides' small constants that asks for no comparison
-NOTHING_OPEN = ("same", "none")
+NOTHING_OPEN = ("same", "none", "none_seen")
 LISTS = ("reuse", "kernel", "check", "hold", "low")
 KINDS = {"reuse": "interface reuse", "kernel": "kernel needed", "check": "compare first"}
 # What the tables call a question to hand out that is not ready, by what is left to do.
@@ -277,20 +277,64 @@ def stack_of(pack, question):
     return []
 
 
+def apart_in(held):
+    """Which values the checker's record sets apart: by purpose where it says the purposes."""
+    sides = (
+        ("native", "native has"),
+        ("contract", "the contract has"),
+        ("native_only", "only native has"),
+        ("contract_only", "only the contract has"),
+    )
+
+    def of(row):
+        return ", ".join(f"{say} {value}" for key, say in sides for value in row.get(key) or [])
+
+    rows = [f"{row.get('purpose')}: {of(row)}" for row in held.get(held["status"]) or []]
+    return "; ".join(rows) if rows else of(held)
+
+
+def unread_in(held):
+    """The sampled kernels whose bodies the checker's record says it did not read, told by why."""
+    by = {}
+    for symbol, why in sorted((held.get("unread_kernels") or {}).items()):
+        name = symbol if len(symbol) <= 60 else f"{symbol[:60]}..."
+        by.setdefault(why, []).append(name)
+    return "; ".join(
+        f"{why}: {', '.join(names[:4])}" + (f" and {len(names) - 4} more" if names[4:] else "")
+        for why, names in sorted(by.items())
+    )
+
+
+def wants_zero_rows(one):
+    """A sampled kernel that has a source to read was not read: a comparison has to go where a constant would act."""
+    held = one.get("constants") or {}
+    return any(why != "binary only" for why in (held.get("unread_kernels") or {}).values())
+
+
 def constants_lines(one):
     """What the report says of the floors and epsilons of an entry's two sides."""
     held, reading, out = one.get("constants") or {}, one.get("source_reading") or {}, []
-    if held.get("status") == "differ":
-        sides = [f"only native has {value}" for value in held.get("native_only") or []]
-        sides += [f"only the contract has {value}" for value in held.get("contract_only") or []]
-        out.append(f"- **Constants differ**: {plain('; '.join(sides))}")
+    if held.get("status") in ("differ", "unread"):
+        head = "differ" if held["status"] == "differ" else "not read on both sides"
+        out.append(f"- **Constants {head}**: {plain(apart_in(held))}")
     elif held.get("status") == "unchecked":
         out.append(f"- **Constants not compared**: {plain(held.get('why'))}")
-    elif held.get("status") in NOTHING_OPEN:
+    elif held.get("status") == "none_seen":
         out.append(
-            "- **Constants**: none differ in what was read. Compiled code is not read, so this does not show that the "
-            "two sides agree"
+            "- **Constants**: none seen on either side. Not every sampled kernel was read, so this does not show "
+            "that the two sides agree"
         )
+    elif held.get("status") in NOTHING_OPEN:
+        compiled = (
+            "Of compiled code only the sampled kernels' own bodies were read"
+            if (held.get("compiled") or {}).get("read")
+            else "Compiled code was not read"
+        )
+        out.append(
+            f"- **Constants**: none differ in what was read. {compiled}, so this does not show that the two sides agree"
+        )
+    if unread := unread_in(held):
+        out.append(f"- **Kernel bodies not read**: {plain(unread)}")
     if held.get("not_run"):
         out.append(
             "- **Branches not counted**: the sampled calls did not take "
@@ -384,9 +428,13 @@ def is_error_of(side, names):
 
 
 def constants_of(one):
-    """The values of the small constants that one side of an entry has and the other has not."""
+    """The values of the small constants that a comparison has to reach: those that one side of an entry has and the
+    other has not, and, where a sampled kernel was not read, all that either side was read to have."""
     said = one.get("constants") or {}
-    return sorted({*(said.get("native_only") or []), *(said.get("contract_only") or [])})
+    apart = {*(said.get("native_only") or []), *(said.get("contract_only") or [])}
+    if said.get("status") == "unread" and said.get("unread_kernels"):
+        apart |= {*(said.get("native") or {}), *(said.get("reference") or {})}
+    return sorted(apart)
 
 
 def read_by_hand(one):
@@ -407,10 +455,12 @@ def constants_open(question, facts, compared):
         if compared_with_native(one, facts, compared)[0]:
             if set(values) <= set(compared[one["id"]].get("reaches") or []):
                 continue
-        if status == "differ":
-            out.append(
-                f"the two sides differ in {', '.join(values)}: no comparison on inputs that reach them"
-            )
+        if status in ("differ", "unread"):
+            said = one["constants"]
+            how = "the two sides differ in" if status == "differ" else "one side was not read to have"
+            if status == "unread" and not (said.get("native_only") or said.get("contract_only")):
+                how = "not every sampled kernel was read, so it is open whether both sides have"
+            out.append(f"{how} {', '.join(values)}: no comparison on inputs that reach them")
         else:
             out.append("the floors and epsilons of the two sides were not compared")
     return "; ".join(dict.fromkeys(out)) or None
@@ -433,6 +483,11 @@ def condition_of(question, facts):
         asked.append(f"{contract}: {which}{bounds}")
     reach = sorted({value for one in question["originals"] for value in constants_of(one)})
     also = f", with inputs that reach {', '.join(reach)}" if reach else ""
+    if any(wants_zero_rows(one) for one in question["originals"]):
+        also += (
+            ", and with rows near zero and all zero among the inputs, their errors reported apart "
+            "(not every sampled kernel was read)"
+        )
     return (
         "On the same inputs and against one reference, the kernel's measured error is not above the native kernel's, "
         f"for each of these ({'; '.join(asked)}){also}"
@@ -1091,7 +1146,16 @@ def main(argv=None):
         "--verified reads its files",
     )
     parser.add_argument("--contracts", type=Path, help="what contract_facts.py wrote of such a tree")
+    parser.add_argument(
+        "--aiter-repo",
+        type=Path,
+        help="a git repository of the AITER that was sampled, with --aiter-commit: its objects are read for the files "
+        "that a record names and that did not come with the sample",
+    )
+    parser.add_argument("--aiter-commit", help="the commit of --aiter-repo that was sampled")
     args = parser.parse_args(argv)
+    if bool(args.aiter_repo) != bool(args.aiter_commit):
+        raise SystemExit("--aiter-repo and --aiter-commit go together")
     if args.out.exists() and any(args.out.iterdir()):
         raise SystemExit(f"{args.out} is not empty: a ranked list is written once")
     merged = json.loads(args.merged.read_text())
@@ -1105,7 +1169,8 @@ def main(argv=None):
     if args.verified:
         if not args.tree:
             raise SystemExit("--verified needs --tree: a record names files of the AKLR tree")
-        records = verified.Records(args.verified, args.pack, args.tree)
+        aiter = (args.aiter_repo, args.aiter_commit) if args.aiter_repo else None
+        records = verified.Records(args.verified, args.pack, args.tree, aiter)
     lists = ranked(args.pack, merged, times, facts, compared, records)
     full = report(lists, merged, times, about)
     args.out.mkdir(parents=True, exist_ok=True)

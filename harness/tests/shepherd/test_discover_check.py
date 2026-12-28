@@ -19,6 +19,8 @@ sys.path.insert(
 
 import check  # noqa: E402
 import constants  # noqa: E402
+import constants_cpp  # noqa: E402
+import constants_triton  # noqa: E402
 import merge  # noqa: E402
 from discover_check_world import (  # noqa: E402
     AITER_SOURCE,
@@ -2726,10 +2728,10 @@ def line_in(text, part):
     [
         ("1e-10", "differ", ["1e-30"], ["1e-10"]),
         ("1e-30", "same", [], []),
-        ("0.5", "differ", ["1e-30"], []),
+        ("0.5", "unread", ["1e-30"], []),
     ],
 )
-def test_a_floor_that_only_one_side_has_is_found(tmp_path, value, status, native_only, contract_only):
+def test_a_floor_that_the_other_side_has_not_is_found(tmp_path, value, status, native_only, contract_only):
     root = sides(tmp_path, reference_with(value))
     got = constants.compare(
         [root], "pack.kernels", line_in(KERNELS, "return helper(x)"), [("pack.reference", "Reference")]
@@ -2795,6 +2797,7 @@ def test_a_tree_without_a_registry_leaves_the_constants_unchecked(tmp_path, monk
         ({"constants": {"status": "none"}}, False),
         ({"constants": {"status": "same"}}, False),
         ({"constants": {"status": "differ"}}, True),
+        ({"constants": {"status": "unread"}}, True),
         ({"constants": {"status": "unchecked"}}, True),
         ({"constants": None}, True),
     ],
@@ -2805,18 +2808,20 @@ def test_constants_that_differ_or_were_not_read_hold_a_question(said, held):
     assert got["verdict"] == "route_missing"
 
 
-def test_a_floor_of_the_contract_alone_differs_too(tmp_path):
+def test_a_floor_of_the_contract_alone_was_not_read_on_the_other_side(tmp_path):
     root = sides(tmp_path, reference_with("1e-10"))
     got = constants.compare(
         [root], "pack.kernels", line_in(KERNELS, "return floor(x)"), [("pack.reference", "Reference")]
     )
-    assert (got["status"], got["native_only"], got["contract_only"]) == ("differ", [], ["1e-10"])
+    assert (got["status"], got["native_only"], got["contract_only"]) == ("unread", [], ["1e-10"])
 
 
 def test_every_listed_entry_of_a_run_carries_its_constants(tmp_path):
     told = {k: v for k, v in TOLD.items() if k != "constants"}
     got = World(tmp_path).one(DECLINED | told)
-    assert got["verdict"] == "declined" and got["constants"]["status"] == "none"
+    # the sampled kernel has no source that is read, so none is only none seen; what AKLR launched is not native code
+    assert got["verdict"] == "declined" and got["constants"]["status"] == "none_seen"
+    assert got["constants"]["unread_kernels"] == {"handed_back_mm": "sources not given"}
     assert "constants" not in got["dispatch"]["holds"]
 
 
@@ -2961,3 +2966,493 @@ def test_what_the_function_called_is_read_off_the_stacks_through_it(monkeypatch,
 )
 def test_that_no_constant_differs_is_not_said_as_agreement(said, says):
     assert says in merge.constants_line({"constants": said})
+
+
+def one_side(tmp_path, native, value="1e-10", **more):
+    """The comparison of ``native``'s first function with a reference that floors at ``value``."""
+    root = sides(tmp_path, reference_with(value))
+    (root / "pack/native.py").write_text(native)
+    line = line_in(native, "def native(")
+    return constants.compare([root], "pack.native", line, [("pack.reference", "Reference")], **more)
+
+
+@pytest.mark.parametrize(
+    "call, parameters, used, unused",
+    [
+        ("norm(x, floor=e)", "x, floor=1e-6", False, True),
+        ("norm(x, e)", "x, floor=1e-6", False, True),
+        ("norm(x)", "x, floor=1e-6", True, False),
+        ("norm(x, **e)", "x, floor=1e-6", True, False),
+        ("norm(x, e)", "x, *, floor=1e-6", True, False),
+        ("norm(x, floor=e) + norm(x)", "x, floor=1e-6", True, False),
+    ],
+)
+def test_a_default_that_every_call_replaces_is_not_compared(tmp_path, call, parameters, used, unused):
+    native = (
+        f"def native(x, e):\n    return {call}\n\n\ndef norm({parameters}):\n    return x.clamp(min=floor)\n"
+    )
+    got = one_side(tmp_path, native)
+    assert (("1e-06" in got["native"]), ("1e-06" in got["not_used"]["native"])) == (used, unused)
+    # one side's floor that the other cannot be using differs; a floor that may not be used does not say so
+    assert got["status"] == ("unread" if unused or "**" in call else "differ")
+
+
+def test_a_default_of_the_function_at_the_call_site_may_be_replaced_by_its_caller(tmp_path):
+    got = one_side(tmp_path, "def native(x, floor=1e-6):\n    return x.clamp(min=floor)\n")
+    assert got["status"] == "unread" and got["maybe"]["native"] == ["1e-06"]
+
+
+@pytest.mark.parametrize(
+    "body, value, status",
+    [
+        ("x.clamp(min=1e-6)", "1e-10", "differ"),
+        ("torch.clamp(x, 1e-6)", "1e-10", "differ"),
+        ("torch.maximum(x, 1e-6)", "1e-10", "differ"),
+        # an epsilon added under a root is no floor: each is compared with its own kind
+        ("x * (x + 1e-6).rsqrt()", "1e-10", "unread"),
+        ("x * (x + 1e-10).rsqrt()", "1e-10", "unread"),
+        # where the source does not say what a constant is for, the same value on the other side is it
+        ("keep(x, 1e-10)", "1e-10", "same"),
+        ("keep(x, 1e-6)", "1e-10", "unread"),
+    ],
+)
+def test_only_constants_of_one_purpose_differ(tmp_path, body, value, status):
+    got = one_side(tmp_path, f"import torch\n\n\ndef native(x, keep):\n    return {body}\n", value)
+    assert got["status"] == status
+
+
+GATED = """def native(self, x):
+    if self.wide:
+        return helper(x)
+    if not self.layer.kind > 1:
+        x = x.clamp(min=1e-7)
+    return x.clamp(min=1e-10)
+
+
+def helper(x, floor=1e-12):
+    return x.clamp(min=floor)
+
+
+def renews(self, x):
+    self.wide = x.any()
+    if self.wide:
+        return helper(x)
+    return x.clamp(min=1e-10)
+"""
+
+
+@pytest.mark.parametrize(
+    "recorded, status, read",
+    [
+        ({}, "unread", ["1e-07", "1e-10", "1e-12"]),
+        ({"self.wide": [False]}, "unread", ["1e-07", "1e-10"]),
+        ({"self.wide": [False, True]}, "unread", ["1e-07", "1e-10", "1e-12"]),
+        ({"self.wide": [True]}, "differ", ["1e-07", "1e-10", "1e-12"]),
+        ({"self.wide": [False], "self.layer.kind": [4, 2]}, "same", ["1e-10"]),
+        ({"self.wide": [False], "self.layer.kind": [0]}, "differ", ["1e-07", "1e-10"]),
+    ],
+)
+def test_a_branch_that_the_recorded_attributes_close_is_not_read(tmp_path, recorded, status, read):
+    got = one_side(tmp_path, GATED, recorded=recorded)
+    assert (got["status"], sorted(got["native"])) == (status, read)
+    assert set(got["not_used"]["native"]) == {"1e-07", "1e-10", "1e-12"} - set(read)
+
+
+def test_what_the_function_assigns_itself_is_not_taken_from_the_record(tmp_path):
+    root = sides(tmp_path, reference_with("1e-10"))
+    (root / "pack/native.py").write_text(GATED)
+    line = line_in(GATED, "def renews(")
+    references = [("pack.reference", "Reference")]
+    got = constants.compare([root], "pack.native", line, references, recorded={"self.wide": [False]})
+    assert sorted(got["native"]) == ["1e-10", "1e-12"] and not got["not_run"]
+
+
+def test_the_values_read_by_a_route_stand_for_the_attributes_of_the_function(tmp_path):
+    w = World(tmp_path)
+    route = (
+        "def route(attn, x):\n    return attn.wide or attn.kind or x.wide\n\n\ndef other(attn):\n    pass\n"
+    )
+    (w.tree / "aklr/plugins/sglang/routes.py").write_text(route)
+    pack = w.opened()
+
+    def read(expression, *values, **more):
+        said = [{"value": v} for v in values]
+        return {"kind": "attribute", "expr": expression, "values": said, "missing": None} | more
+
+    reads = [
+        read("attn.wide", False),
+        read("attn.kind", 4),
+        read("x.wide", True),
+        read("attn.dtype", {"dtype": "bfloat16"}),
+        read("attn.gone", False, missing={"all": 1}),
+    ]
+    held = {"kind": "route", "file": "aklr/plugins/sglang/routes.py", "line": 1, "truncated": {"all": 0}}
+    held |= {"target": ["sgl.model.Layer.forward"], "groups": [{"reads": reads}]}
+    pack.recorded = {"routes": [held]}
+    code = ast.parse("class Layer:\n    def forward(self, x):\n        return x\n")
+    function, owner = constants.function_holding(code, 3)
+    assert check.recorded_of(pack, "sgl.model", function, owner) == {"self.wide": [False], "self.kind": [4]}
+    assert check.recorded_of(pack, "sgl.other", function, owner) == {}
+
+
+def aiter_repository(tmp_path, kernel, more=()):
+    """A repository of an AITER with one compiled kernel, its commit, and the Python files that came with a sample."""
+    repository = tmp_path / "aiter_repo"
+    (repository / "aiter").mkdir(parents=True)
+    (repository / "csrc").mkdir()
+    (repository / "aiter/ops.py").write_text("def ops():\n    return 1\n")
+    (repository / "csrc/floor.h").write_text(
+        "namespace a {\ninline constexpr float kAmaxFloor = 1e-10f;\n}\n"
+    )
+    (repository / "csrc/quant.cu").write_text(kernel)
+    for name, data in dict(more).items():
+        (repository / name).parent.mkdir(parents=True, exist_ok=True)
+        (repository / name).write_bytes(data)
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    for name in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        env[name] = "a"
+    for name in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        env[name] = "a@b"
+
+    def git(*arguments):
+        return subprocess.run(
+            ["git", "-C", str(repository), *arguments], env=env, check=True, capture_output=True
+        )
+
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-q", "-m", "one")
+    commit = git("rev-parse", "HEAD").stdout.decode().strip()
+    held = tmp_path / "sampled"
+    (held / "aiter").mkdir(parents=True)
+    (held / "aiter/ops.py").write_text("def ops():\n    return 1\n")
+    (held / "aiter/_version.py").write_text("version = 'generated'\n")
+    return repository, commit, held
+
+
+KERNEL = """// the floor of 1e-30f in a comment is none
+template <typename T>
+__global__ void quant(T* out, const float* in, float eps)
+{
+    float amax = a::kAmaxFloor;
+    for(int i = 0; i < 4; ++i)
+        amax = max(amax, in[i]);
+    if constexpr(sizeof(T) == 1)
+    {
+        amax = max(amax, 1e-7f);
+    }
+    out[0] = rsqrtf(amax + eps);
+}
+
+void launch(float* out, const float* in)
+{
+    quant<float>(out, in, 1e-5f);
+}
+"""
+SYMBOL = "_ZN1a5quantIfEEvPT_PKff"
+
+
+def test_the_constants_of_a_sampled_kernel_are_read_from_the_sampled_commit(tmp_path):
+    repository, commit, held = aiter_repository(tmp_path, KERNEL)
+
+    def git(*arguments):
+        return check.git_in(repository, *arguments)
+
+    got, read = constants_cpp.read([SYMBOL, "_ZN2ck9elsewhereEv"], held, git, commit)
+    assert [(o["value"], o["purpose"], o["use"]) for o in got] == [
+        ("1e-07", "floor", "maybe"),
+        ("1e-10", "floor", "used"),
+    ]
+    assert read["read"] == {"quant": ["csrc/quant.cu:4"]} and read["not_found"] == ["elsewhere"]
+    # the floor that only the contract has in Python is the sampled kernel's
+    floorless = "def native(x, quant):\n    return quant(x)\n"
+    assert one_side(tmp_path, floorless)["status"] == "unread"
+    assert one_side(tmp_path / "with", floorless, compiled=got)["status"] == "unread"
+    assert one_side(tmp_path / "only", floorless, compiled=got[1:])["status"] == "same"
+    # a working copy that was changed is not what is read
+    (repository / "csrc/quant.cu").write_text(KERNEL.replace("kAmaxFloor", "1e-4f"))
+    assert constants_cpp.read([SYMBOL], held, git, commit)[0] == got
+
+
+# a fused step that the template's arguments build in or leave out
+TEMPLATED = """template <typename T, bool FUSE=true, bool PLAIN=false, int ROWS=1>
+__global__ void fused(T* out, const float* in)
+{
+    if constexpr(FUSE)
+    {
+        out[0] = max(in[0], 1e-10f);
+    }
+    else
+    {
+        out[0] = max(in[0], 1e-8f);
+    }
+    if constexpr(!PLAIN)
+    {
+        out[1] = max(in[1], 1e-7f);
+        if(in[2] > 0)
+            out[2] = max(in[2], 1e-6f);
+    }
+}
+"""
+
+
+@pytest.mark.parametrize(
+    "symbols, uses",
+    [
+        (
+            ["void a::fused<float, false, false, 1>(float*, float const*)"],
+            ["unused", "used", "used", "maybe"],
+        ),
+        (
+            ["void a::fused<float, true, true, 1>(float*, float const*)"],
+            ["used", "unused", "unused", "unused"],
+        ),
+        # sampled with either argument: what it decides may be either
+        (
+            [
+                "void a::fused<float, true, false, 1>(float*, float const*)",
+                "void a::fused<float, false, false, 1>(float*, float const*)",
+            ],
+            ["maybe", "maybe", "used", "maybe"],
+        ),
+        (["_Z5fusedIfEvPfPKf"], ["maybe", "maybe", "maybe", "maybe"]),  # the symbol shows no arguments
+    ],
+)
+def test_what_the_template_arguments_leave_out_is_not_counted(tmp_path, symbols, uses):
+    repository, commit, held = aiter_repository(tmp_path, TEMPLATED)
+    got = constants_cpp.read(symbols, held, lambda *a: check.git_in(repository, *a), commit)[0]
+    by_value = {o["value"]: o["use"] for o in got}
+    assert [by_value[v] for v in ("1e-10", "1e-08", "1e-07", "1e-06")] == uses
+
+
+def test_compiled_code_is_read_only_at_the_commit_that_was_sampled(tmp_path):
+    repository, commit, held = aiter_repository(tmp_path, KERNEL)
+
+    def git(*arguments):
+        return check.git_in(repository, *arguments)
+
+    assert "cannot be read" in constants_cpp.read([SYMBOL], held, git, "0" * 40)[1]["why"]
+    assert "no AITER source came" in constants_cpp.read([SYMBOL], tmp_path / "none", git, commit)[1]["why"]
+    assert "no AITER source came" in constants_cpp.read([SYMBOL], None, git, commit)[1]["why"]
+    (held / "aiter/ops.py").write_text("def ops():\n    return 2\n")
+    got, read = constants_cpp.read([SYMBOL], held, git, commit)
+    assert not got and "is not commit" in read["why"] and "aiter/ops.py" in read["why"]
+
+
+@pytest.mark.parametrize(
+    "symbol, name",
+    [
+        (SYMBOL, "quant"),
+        ("_Z6quantsPf", "quants"),
+        ("void a::quant<float, 16>(float*, float const*)", "quant"),
+        ("_up", "_up"),
+        ("aten::copy_", "copy_"),
+    ],
+)
+def test_the_function_of_a_kernel_is_read_off_its_symbol(symbol, name):
+    assert constants_cpp.function_of(symbol) == name
+
+
+def test_the_entries_of_one_takeover_have_their_constants_read_over_all_they_cover(monkeypatch):
+    asked = []
+
+    def constants_of(pack, answer):
+        asked.append(answer["covers"])
+        return {"status": "same"}
+
+    monkeypatch.setattr(merge.check, "constants_of", constants_of)
+
+    def entry(name, covers, contract="c@1.0"):
+        said = {"id": name, "covers": covers, "call_site": SITE, "takeover": {"contract": contract}}
+        told = TOLD | {"constants": {"status": "unread"}, "verdict": "route_missing", "plugin_rule": "ok"}
+        return check.dispatched_as(told | said)
+
+    entries = [entry("a", ["h2"]), entry("b", ["h1"]), entry("c", ["h3"], "d@1.0")]
+    merge.read_together(None, entries)
+    assert asked == [["h1", "h2"]]
+    assert [e["constants"]["status"] for e in entries] == ["same", "same", "unread"]
+    assert ["constants" in e["dispatch"]["holds"] for e in entries] == [False, False, True]
+
+
+# a kernel with a floor in what it calls, an epsilon by default and a constant of its module; one that calls what it is
+# handed; and the function that launches
+TRITON = """import triton
+import triton.language as tl
+
+EPS = 1e-12
+
+
+@triton.jit
+def _floor(x):
+    return tl.maximum(x, 1e-10)
+
+
+@triton.jit(launch_metadata=None)
+def _scale_kernel(X, FUSE: tl.constexpr, eps: tl.constexpr = 1e-6):
+    x = _floor(tl.load(X)) + EPS
+    tl.store(X, x.to(tl.float32) / tl.sqrt(x + eps))
+
+
+@triton.jit
+def _fused_kernel(X, activation):
+    tl.store(X, activation(tl.load(X)))
+
+
+def host(x):
+    return _scale_kernel[(1,)](x, True)
+"""
+
+
+def test_a_triton_kernel_is_read_from_the_sampled_sources(tmp_path):
+    (tmp_path / "eng").mkdir()
+    (tmp_path / "eng/kernels.py").write_text(TRITON)
+    sampled = ["_scale_kernel_FUSE_1_cache_modifier_CG", "_fused_kernel", "host", "Cijk_Ailk"]
+    got, said = constants_triton.read(sampled, constants_triton.index([tmp_path]))
+    assert sorted((o["value"], o["purpose"]) for o in got) == [
+        ("1e-06", "epsilon"),
+        ("1e-10", "floor"),
+        ("1e-12", "epsilon"),
+    ]
+    assert list(said["read"]) == ["_scale_kernel"] and said["rest"] == ["host", "Cijk_Ailk"]
+    # what it is handed to call is not read, so neither is the kernel
+    assert said["unread"] == {"_fused_kernel": "source not read"}
+
+
+# kernels that Triton names by what their ``repr`` was built with, or by an argument of the launch
+NAMED = """import triton
+from eng.naming import make_repr
+
+_reduce_repr = make_repr("_reduce_base", ["SIZE"], name_key="NAME")
+
+
+@triton.jit(repr=_reduce_repr)
+def _reduce(x, SIZE: tl.constexpr, NAME: tl.constexpr = "_reduce_base"):
+    return x / (x + 1e-10)
+
+
+@triton.jit
+def _taken(x):
+    return x + 1e-7
+
+
+def launch(x):
+    _reduce[(1,)](x, SIZE=8, NAME="_other_reduce")
+"""
+ELSEWHERE = """from eng.kernels import _reduce
+
+
+def launch(x):
+    _reduce[(1,)](x, SIZE=8, NAME="_taken")
+"""
+
+
+def test_a_triton_kernel_is_found_by_the_names_it_is_compiled_under(tmp_path):
+    (tmp_path / "eng").mkdir()
+    (tmp_path / "eng/naming.py").write_text("def make_repr(base, keys, name_key=None):\n    return base\n")
+    (tmp_path / "eng/kernels.py").write_text(NAMED)
+    indexed = constants_triton.index([tmp_path])
+    for symbol in ("_reduce_base_SIZE_8", "_other_reduce_SIZE_8", "_reduce"):
+        got, said = constants_triton.read([symbol], indexed)
+        assert [o["value"] for o in got] == ["1e-10"] and not said["unread"] and not said["rest"]
+    assert constants_triton.read(["_launched_by_nothing_SIZE_8"], indexed)[1]["rest"]
+    # a name that a launch gives away from another module, and that is a kernel's own as well: both are read
+    (tmp_path / "eng/launches.py").write_text(ELSEWHERE)
+    got, said = constants_triton.read(["_taken"], constants_triton.index([tmp_path]))
+    assert sorted((o["value"], o["use"]) for o in got) == [("1e-07", "maybe"), ("1e-10", "maybe")]
+    assert len(said["read"]["_taken"]) == 2
+
+
+# a kernel whose ``repr`` writes its constants into the symbol, one of which switches off a call of what it is handed
+SWITCHED = """import triton
+from eng.naming import make_repr
+
+_gated_repr = make_repr("_gated", ["SIZE", "use_act"])
+
+
+@triton.jit(repr=_gated_repr)
+def _gate(x, act, SIZE: tl.constexpr, use_act: tl.constexpr):
+    if use_act:
+        x = act(x)
+    return x
+
+
+@triton.jit(repr=_gated_repr)
+def _rebound(x, act, SIZE: tl.constexpr, use_act: tl.constexpr):
+    use_act = SIZE > 4
+    if use_act:
+        x = act(x)
+    return x
+"""
+
+
+@pytest.mark.parametrize(
+    "symbol, read",
+    [
+        ("_gated_SIZE_8_use_act_0", False),  # two kernels are compiled under it, and one rebinds the flag
+        ("_gated_SIZE_8_use_act_1", False),
+        ("_gated", False),  # the symbol does not say
+        ("_gated_use_act_0_SIZE_8", False),  # not in the order that the ``repr`` writes
+    ],
+)
+def test_a_flag_in_the_symbol_is_taken_only_where_the_symbol_says_it(tmp_path, symbol, read):
+    (tmp_path / "eng").mkdir()
+    (tmp_path / "eng/kernels.py").write_text(SWITCHED)
+    _, said = constants_triton.read([symbol], constants_triton.index([tmp_path]))
+    assert (symbol not in said["unread"]) is read and not said["rest"]
+
+
+def test_what_a_false_flag_switches_off_is_not_a_call_that_has_to_be_followed(tmp_path):
+    (tmp_path / "eng").mkdir()
+    (tmp_path / "eng/kernels.py").write_text(
+        SWITCHED.partition("\n\n@triton.jit(repr=_gated_repr)\ndef _rebound")[0]
+    )
+    indexed = constants_triton.index([tmp_path])
+    for symbol, read in (
+        ("_gated_SIZE_8_use_act_0", True),
+        ("_gated_SIZE_8_use_act_1", False),
+        ("_gated", False),
+    ):
+        _, said = constants_triton.read([symbol], indexed)
+        assert (symbol not in said["unread"]) is read and not said["rest"]
+
+
+def test_only_a_kernel_that_is_shown_to_have_no_source_is_binary_only(tmp_path):
+    more = {"hsa/gemm/packed.co": b"\x7fELF\x00packed_gemm_4x4\x00"}
+    repository, commit, _ = aiter_repository(tmp_path, KERNEL, more)
+
+    def git(*arguments):
+        return check.git_in(repository, *arguments)
+
+    assert constants_cpp.why_unread("Cijk_Ailk_Bljk") == "binary only"
+    assert constants_cpp.why_unread("packed_gemm_4x4") == "sources not given"
+    assert constants_cpp.why_unread("packed_gemm_4x4", git, commit) == "binary only"
+    assert constants_cpp.why_unread("quant", git, commit) == "source not read"
+    assert constants_cpp.why_unread("void a::other<float>()", git, commit) == "source not read"
+
+
+@pytest.mark.parametrize(
+    "floor, value, read, unread",
+    [
+        ("1e-10", "1e-10", "same", "unread"),
+        (None, "0.5", "none", "none_seen"),
+        ("1e-12", "1e-10", "differ", "differ"),
+        (None, "1e-10", "unread", "unread"),
+    ],
+)
+def test_sides_are_not_said_to_agree_over_a_kernel_that_was_not_read(tmp_path, floor, value, read, unread):
+    body = f"x.clamp(min={floor})" if floor else "x"
+    native = f"def native(x):\n    return {body}\n"
+    assert one_side(tmp_path / "read", native, value)["status"] == read
+    kernels = {"k": "source not read"}
+    got = one_side(tmp_path / "unread", native, value, unread_kernels=kernels)
+    assert got["status"] == unread and got["unread_kernels"] == kernels
+
+
+def test_the_kernels_that_were_not_read_are_said_with_why():
+    kernels = {"b_kernel": "source not read", "a_kernel": "source not read", "Cijk_x": "binary only"}
+    none = merge.constants_line({"constants": {"status": "none_seen", "unread_kernels": kernels}})
+    assert "none seen on either side" in none
+    assert "binary only: Cijk_x; source not read: a_kernel, b_kernel" in none
+    row = {"purpose": "floor", "native_only": [], "contract_only": []}
+    said = {"status": "unread", "unread": [row], "unread_kernels": kernels}
+    assert "kernel bodies not read (binary only: Cijk_x" in merge.constants_line({"constants": said})

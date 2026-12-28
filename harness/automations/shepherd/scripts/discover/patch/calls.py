@@ -99,7 +99,7 @@ def judged(args, stage, records, cases, out, attempt, item):
         return i, tried | {"why": record.get("not_started") or "no build.py was left"}, None, None
     (here / f"build.try{attempt}.py").write_bytes(source)
     case = cases[i] | {"builder": source.decode(errors="replace"), "build_only": True}
-    checked = verify.check(args.repo, args.base, case, None, args.image)
+    checked = verify.check(args.repo, args.base, case, None, args.image, **write.taking(args.aiter_repo))
     tried |= {"why": checked.get("why"), "problem": checked.get("build"), "log": checked.get("log")}
     return i, tried, source, bool(checked.get("built"))
 
@@ -111,6 +111,7 @@ def arguments(argv):
     for name in ("repo", "base", "engine-source", "targets", "image", "out"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--only", nargs="+", required=True)
+    parser.add_argument("--aiter-repo", help="a git repository of AITER, for the check (verify.py)")
     parser.add_argument("--tries", type=int, default=3)
     parser.add_argument("--minutes", type=int, default=20, help="of one agent")
     parser.add_argument(

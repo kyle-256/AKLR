@@ -3,6 +3,7 @@ sandbox, on the way to it either, nothing special is opened and there is a limit
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -88,11 +89,15 @@ def test_a_target_that_holds_something_is_not_written_over(tmp_path):
         verify.check("repo", "rev", {}, None, tmp_path / "image", calls=tmp_path / "taken")
 
 
+HELD = "0123456789abcdef0123456789abcdef01234567"  # the AITER that the stand-in image says it holds
+
+
 def run_of_a_check(tmp_path, monkeypatch, left, printed):
     """verify.check with the sandbox stood in for: ``left(directory)`` is what the patched code leaves, ``printed``
     the lines it prints."""
     (tmp_path / "image/rootfs/tmp").mkdir(parents=True)
-    (tmp_path / "image/config.json").write_text(json.dumps({"config": {"Env": ["PATH=/usr/bin"]}}))
+    held = {"config": {"Env": ["PATH=/usr/bin", f"AITER_COMMIT={HELD}"]}}
+    (tmp_path / "image/config.json").write_text(json.dumps(held))
 
     def tree_at(repo, base, patch, into):
         into.mkdir()
@@ -107,7 +112,7 @@ def run_of_a_check(tmp_path, monkeypatch, left, printed):
     monkeypatch.setattr(verify, "tree_at", tree_at)
     monkeypatch.setattr(verify, "held", ran)
     monkeypatch.setattr(os, "chown", lambda *args: None)
-    case = {"device": {"arch": "a1", "hardware": "H1"}}
+    case = {"device": {"arch": "a1", "hardware": "H1"}, "aiter": {"commit": HELD, "version": "1.0"}}
     return verify.check("repo", "rev", case, None, tmp_path / "image", calls=tmp_path / "calls")
 
 
@@ -160,3 +165,11 @@ def test_a_special_file_in_an_agents_tree_is_refused(tmp_path):
     os.mkfifo(tree / "aklr/plugins/pipe")
     with pytest.raises(ValueError, match="no file and no directory"):
         write.taken_from(tree, tmp_path / "taken")
+
+
+def test_the_card_says_itself_as_a_gpu_agent_with_its_compute_units():
+    said = verify.rocminfo({"device": {"arch": "gfx950"}, "compute_units": 304})
+    # how AITER finds the agents and, in a GPU's block, the count
+    (_, gpu) = re.split(r"Agent\s*\d+", said)
+    assert "Device Type:             GPU" in gpu and re.search(r"Compute Unit\s*:\s*(\d+)", gpu)[1] == "304"
+    assert re.search(r"^  Name:\s+gfx950$", gpu, re.M)

@@ -819,15 +819,21 @@ def test_the_kind_of_a_reservation_comes_through_the_checker_and_the_merge(tmp_p
 def test_the_values_that_differ_are_shown_to_a_person(tmp_path):
     held = {
         "status": "differ",
-        "native_only": ["1e-30"],
-        "contract_only": ["1e-10"],
-        "native": {"1e-30": ["sgl/model.py:3"]},
+        "native": {"1e-30": ["sgl/model.py:3"], "1e-05": ["sgl/model.py:4"]},
         "reference": {"1e-10": ["aklr/plugins/sglang/reference.py:3"]},
+        "differ": [{"purpose": "floor", "native": ["1e-30"], "contract": ["1e-10"]}],
+        "unread": [{"purpose": "epsilon", "native_only": ["1e-05"], "contract_only": []}],
     }
     line = merge.constants_line({"constants": held})
-    assert "native only 1e-30 (`sgl/model.py:3`)" in line and "contract only 1e-10" in line
+    assert "differ: floor: native 1e-30 (`sgl/model.py:3`), contract 1e-10" in line and "1e-05" not in line
+    other = merge.constants_line({"constants": held | {"status": "unread"}})
+    assert "not read on both sides: epsilon: native only 1e-05 (`sgl/model.py:4`)" in other, other
     assert "not compared" in merge.constants_line({"constants": {"status": "unchecked", "why": "no file"}})
     assert "does not show that the two sides agree" in merge.constants_line({"constants": {"status": "same"}})
+    compiled = {"status": "same", "compiled": {"commit": "0", "read": {"f(x)": ["k.cu:1"]}, "not_found": []}}
+    assert "only the sampled kernels' own bodies were read" in merge.constants_line({"constants": compiled})
+    unread = {"status": "same", "compiled": {"why": "no AITER source came with the sample"}}
+    assert "compiled code was not read" in merge.constants_line({"constants": unread})
     assert merge.constants_line({}) is None
     joined, shown, heads = shown_for_people(tmp_path, {}, {"constants": held})
     assert heads["on hold"] == "1 questions, 30.0%" and line in shown
