@@ -1067,3 +1067,113 @@ def test_an_accepted_file_that_is_not_the_named_one_is_not_taken(world, result, 
     assert code == 0, printed
     assert said in printed and not (out / "card/c1.json").exists(), printed
     assert not (out / "measured/c1/accepted").exists() and not (out / "compare").exists()
+
+
+# in place of the run that compiles beforehand: says whether a kernel was there at its start, "builds" it as the engine
+# would (the library, its mark and the lock of who asked), and then measures as the stand-in does
+BUILDS = """
+import os, sys
+from pathlib import Path
+words = sys.argv[1:]
+cache = Path(words[words.index("--work") + 1]).parent / "cache/install"
+kernel = cache / "aklr-kernels/hip/k/d"
+print("HAD", (kernel / "built").is_file(), flush=True)
+kernel.mkdir(parents=True, exist_ok=True)
+for name in (kernel / "built", kernel / "lib.so", kernel.parent / "d.lock"):
+    if not name.is_file():
+        name.write_text("x")
+measure = str(Path(__file__).with_name("stand_measure.py"))
+os.execv(sys.executable, [sys.executable, "-B", measure, *words])
+"""
+THIS_MACHINE = {
+    "image": "sha256:" + "a" * 64,
+    "aiter_commit": "b" * 40,
+    "aiter_source": "image",
+    "torch": "2.0",
+    "python": "3.12",
+    "hipcc": "HIP version: 7.0; AMD clang version 23.0.0git (https://example.invalid abc)",
+    "rocm": "7.0",
+    "flydsl": "1.0",
+    "triton": "3.0",
+}
+
+
+def with_a_store(world, identity=THIS_MACHINE):
+    """(a way to run the job once more, the store): the stand-ins build a kernel beforehand, and say what machine this
+    is, or fail at saying it where ``identity`` is None."""
+    programs, hub = stand_ins(world)
+    (world / "stand_builds.py").write_text(BUILDS)
+    (world / "aiter_here").mkdir()
+    said = {"identity": identity, "aiter_file": str(world / "aiter_here/__init__.py")}
+    told = f"print('IDENTITY ' + {json.dumps(json.dumps(said))})" if identity else "raise SystemExit(3)"
+    program = json.loads(programs.read_text())
+    program["warm"] = [sys.executable, "-B", str(world / "stand_builds.py"), "warm"]
+    program["identity"] = [sys.executable, "-c", told]
+    programs.write_text(json.dumps(program))
+    env = {name: value for name, value in os.environ.items() if not machine.shut.CREDENTIAL.search(name)}
+    env |= {"HF_HUB_CACHE": str(hub), "PYTHONPATH": os.pathsep.join([str(world / "image"), str(REPO)])}
+    env |= git_of("safe.directory", "*")
+    store = world / "store"
+
+    def run(job, out):
+        words = [*command_of(world, job, world / out, programs), "--warm-cache", str(store)]
+        done = subprocess.run(words, capture_output=True, text=True, timeout=900, env=env)
+        assert done.returncode == 0, done.stdout + done.stderr
+        return world / out
+
+    return run, store
+
+
+def entries(store):
+    return sorted(entry.name for entry in store.iterdir()) if store.is_dir() else []
+
+
+def warm_cache_of(out):
+    return json.loads((out / "warm_cache.json").read_text())
+
+
+def test_what_the_unchanged_checkout_built_is_kept_and_put_in_place_the_next_time(world):
+    job, _ = job_of(world, cards.route(), function="mlp", repeats=1)
+    run, store = with_a_store(world)
+
+    first = run(job, "first")
+    said = warm_cache_of(first)
+    assert said["used"] is None and said["why"] == "the store has no entry this run may use", said
+    assert "HAD False" in (first / "logs/warm.log").read_text()
+    assert said["saved"]["entries"]["aklr-kernels/hip"] == 1 and entries(store) == [said["saved"]["entry"]], (
+        said
+    )
+
+    second = run(job, "second")
+    again = warm_cache_of(second)
+    assert again["used"] == said["saved"]["entry"], again
+    assert "HAD True" in (second / "logs/warm.log").read_text(), "it was not in place before the server"
+    assert again["hit"]["aklr-kernels/hip"] == 1 and again["built"]["aklr-kernels/hip"] == 0, again
+    assert again["saved"] is None and entries(store) == [said["saved"]["entry"]], again
+
+
+def test_the_shut_in_run_takes_from_the_store_and_adds_nothing_to_it(world):
+    job, _ = job_of(world, cards.route(), function="mlp", repeats=1)
+    run, store = with_a_store(world)
+    run(job, "first")
+    kept = entries(store)
+    goal = {"metric": "total_token_throughput", "repeats": 1, "points": [4]}
+    job.write_text(json.dumps(json.loads(job.read_text()) | {"candidates": {}, "goal": goal}))
+
+    out = run(job, "baseline")
+    said = warm_cache_of(out)
+    assert said["used"] == kept[0] and "saved" not in said, said
+    assert said["hit"]["aklr-kernels/hip"] == 1 and said["built"]["flydsl-runtime"] == 1, said
+    compiled = json.loads((out / "card/baseline.json").read_text())["compiled"]["caches"]
+    assert compiled["aklr-kernels/hip"] == 0 and compiled["flydsl-runtime"] == 1, compiled
+    assert entries(store) == kept
+
+
+@pytest.mark.parametrize("identity", [None, THIS_MACHINE | {"image": None}], ids=["not said", "no image"])
+def test_a_machine_that_cannot_say_what_it_is_uses_no_entry_and_keeps_none(world, identity):
+    job, _ = job_of(world, cards.route(), function="mlp", repeats=1)
+    run, store = with_a_store(world, identity)
+    out = run(job, "first")
+    said = warm_cache_of(out)
+    assert said["used"] is None and said["why"] and entries(store) == [], said
+    assert json.loads((out / "card/c1.json").read_text())["server_stopped"] is True

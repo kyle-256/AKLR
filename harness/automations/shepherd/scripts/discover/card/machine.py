@@ -1,6 +1,6 @@
 """The card stage's program on the card machine (flow/stages/card.py; the runner's programs.card names it).
 
-    python3 -I -B machine.py JOB OUT --tree AKLR [--programs FILE] [--shared DIR]...
+    python3 -I -B machine.py JOB OUT --tree AKLR [--programs FILE] [--shared DIR]... [--warm-cache DIR]
 
 JOB is job.json of the stage's job directory: {"candidates": {name: {"patch", "record"?, "chain"} or
 {"measure_plan"}}, "goal", "workload", "concurrency", "sample": {"manifest", "plan"?, "registered"?},
@@ -39,6 +39,13 @@ The order, each step only after the one before:
    says why.
 4. combined.json, where two or more candidates gained on their own.
 
+--warm-cache (also the runner's programs.card) names a store of warm_cache.py, on a disk that samplings and this program
+reach, and trusted as the tree is: what it holds is loaded. Its newest entry of this image, AITER and toolchain is put
+in place after the install, so step 2 and the runs after it build only the rest; FlyDSL's and Triton's own caches are
+taken only where the kernels they were built from are unchanged. What step 2's run built is added to the store: nothing
+of a patch is in it and it is not shut in. Nothing that a shut-in run wrote is ever added. OUT/warm_cache.json says which
+entry was used, what was built anyway and what was saved; nothing of the job depends on the store.
+
 With no candidate, step 2 has no run that compiles beforehand, and the workload on the unchanged checkout is run once,
 shut in: whether this machine can do what a candidate's measurement needs. compare/baseline.json holds that run and
 card/baseline.json whether it served, its memory, the engine's tree core and what was compiled inside.
@@ -48,9 +55,9 @@ leaves the next nothing: compiled kernels, the load client, a home. What is take
 sandbox.publish's rules before it is read. It is still the word of a machine that ran the patch, and the runner reads it
 as that.
 
---programs: {"install", "fetch", "resolve", "warm", "shut", "job", "judge", "measure", "kernels", "watch":
-[words]} in place of the tree's own, {"homes": [...]} for where credentials are looked for, {"shared": [...]}
-as --shared, and {"mounts": [[mount point, file system type], ...]} read as part of the mount table, for a
+--programs: {"install", "fetch", "resolve", "identity", "warm", "shut", "job", "judge", "measure", "kernels",
+"watch": [words]} in place of the tree's own, {"homes": [...]} for where credentials are looked for, {"shared":
+[...]} as --shared, and {"mounts": [[mount point, file system type], ...]} read as part of the mount table, for a
 rehearsal. Every record then says "stand_in": true, and a real run takes none of them."""
 
 import argparse
@@ -73,7 +80,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent))
 
-from discover import sandbox, warm_cache  # noqa: E402
+from discover import capture, sandbox, warm_cache  # noqa: E402
 from discover.card import crosscheck, memory, server_logs, shut  # noqa: E402
 from discover.card.crosscheck import read  # noqa: E402
 from discover.flow.stages.compare import judge as gain_of  # noqa: E402
@@ -374,7 +381,9 @@ def write(path, said):
 
 
 class Machine:
-    def __init__(self, job_file, tree, out, programs, shared=()):
+    def __init__(self, job_file, tree, out, programs, shared=(), warm_cache_store=None):
+        # the store of warm_cache.py, and its use by this run
+        self.store, self.built, self.ended_well = warm_cache_store, None, False
         self.job = json.loads(job_file.read_text())
         self.at, self.out = job_file.parent, out
         self.programs, self.stand_in = programs, programs is not None
@@ -701,6 +710,54 @@ class Machine:
             (self.work / "home/.rustup").symlink_to(home / ".rustup")
             self.toolchain_read = [str(home / ".rustup"), str(home / ".cargo/bin")]
 
+    def image(self):
+        """The image this machine runs, by digest: what the job names, else the sample's, which the runner starts."""
+        sample = self.job.get("sample") or {}
+        sampled = read(self.path(sample["plan"])) if sample.get("plan") else None
+        return self.job.get("image_ref") or (sampled or {}).get("image")
+
+    def identity(self, plan):
+        """(this machine in the words of a warm cache manifest, the file AITER is imported from)."""
+        if self.programs and "identity" in self.programs:
+            said = self.run("identity", self.words("identity"), SHORT_S)
+            found = json.loads(next(l for l in said.splitlines() if l.startswith("IDENTITY "))[9:])
+            return found["identity"], found["aiter_file"]
+        installed = capture.image_identity(self.tree, plan["framework"]["id"], self.env, self.base)
+        aiter, source = installed[capture.AITER], plan["recipe"].get("aiter", "image")
+        said = warm_cache.identify(self.tree, self.image(), aiter["commit"], source, installed["versions"])
+        return said, aiter["file"]
+
+    def restore_built(self, plan):
+        """The store's entry for this machine, put in place before anything serves."""
+        if not self.store:
+            return
+        try:
+            identity, aiter_file = self.identity(plan)
+            env = self.env | plan["recipe"].get("launch", {}).get("env", {})
+            jit = warm_cache.modules_directories(env, aiter_file)
+            cache = self.work / "cache/install"
+            cache.mkdir(parents=True, exist_ok=True)
+            self.built = warm_cache.Warm(self.store, self.tree, cache, jit, identity)
+        except (Broke, StopIteration, subprocess.SubprocessError, *warm_cache.ERRORS) as error:
+            why = f"{type(error).__name__}: {error}"
+            print(f"no warm cache: {why}", flush=True)
+            write(self.out / "warm_cache.json", {"used": None, "why": why})
+            return
+        record = self.built.restore()
+        print(f"warm cache: {record['used'] or record['why']}", flush=True)
+        write(self.out / "warm_cache.json", record)
+
+    def keep_built(self):
+        """What the run on the unchanged checkout built, added to the store: the one run here that nothing of a patch is
+        in and that was not shut in. AITER's modules only where it ended well, else one may be half written."""
+        if not self.built:
+            return
+        made_by = {"by": "the card job", "workload": self.job["workload"]}
+        made_by["concurrency"] = self.job["concurrency"]
+        record = self.built.save(with_modules=self.ended_well, made_by=made_by)
+        print(f"warm cache: saved {record['saved'] or record.get('not_saved')}", flush=True)
+        write(self.out / "warm_cache.json", record)
+
     def watched(self, step, words, env, made):
         """A measurement run with the cards' memory watched from outside: (the looks, what a card holds, when the run
         began and ended)."""
@@ -712,9 +769,10 @@ class Machine:
         ran = threading.Event()
         follower = threading.Thread(target=self.follow, args=(step, made, ran), daemon=True)
         follower.start()
-        began = time.time()
+        began, self.ended_well = time.time(), False
         try:
             self.run(step, words, MEASURE_S, self.tree / "benchmarks", env)
+            self.ended_well = True
         except Broke as broke:
             print(broke, flush=True)  # results.json says what came of it
         finally:
@@ -1143,8 +1201,10 @@ class Machine:
         """Steps 2 to 4."""
         self.install(plan)
         self.toolchain()
+        self.restore_built(plan)
         if self.job["candidates"]:
             self.warm()
+            self.keep_built()
             shutil.rmtree(self.work / "warm", ignore_errors=True)
             # the client's checkout has to be as fetched for the runs after this one to take it without the network
             for made in list((self.work / "version/inferencex").rglob("__pycache__")):
@@ -1155,6 +1215,10 @@ class Machine:
                 self.baseline(plan)
             except (Broke, OSError, ValueError, KeyError) as error:
                 print(f"no baseline record: {type(error).__name__}: {error}", flush=True)
+            if (
+                self.built
+            ):  # what of the entry the run hit and what it built anyway; it was shut in: nothing is saved
+                write(self.out / "warm_cache.json", self.built.count())
             return
         done = {}
         for item, files in sorted(self.job["candidates"].items()):
@@ -1207,10 +1271,16 @@ def main(argv=None):
         metavar="DIR",
         help="a directory shared with others, beside the network file systems of the mount table; may be repeated",
     )
+    parser.add_argument(
+        "--warm-cache", type=Path, metavar="DIR", help="a store of warm_cache.py, trusted as the tree is"
+    )
     args = parser.parse_args(argv)
     subreaper()
     programs = json.loads(args.programs.read_text()) if args.programs else None
-    machine = Machine(args.job.resolve(), args.tree.resolve(), args.out.resolve(), programs, args.shared)
+    store = args.warm_cache.resolve() if args.warm_cache else None
+    machine = Machine(
+        args.job.resolve(), args.tree.resolve(), args.out.resolve(), programs, args.shared, store
+    )
     try:
         return machine.main()
     finally:
