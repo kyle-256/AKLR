@@ -10,7 +10,9 @@ sample ──> evidence pack ──> agents' answers ──> checker ──> ind
 ```
 
 The programs refuse instead of guessing. A sample that misses something is turned away with what would supply it, and a
-conclusion the checker or the review does not take is reported as not decided.
+conclusion the checker or the review does not take is reported as not decided. An answer the checker rejects goes back
+to its agent once, with the reasons; `run_record.json` records under `returned` what was rejected, what still is, and
+what the asking cost.
 
 ## Try it without a GPU or a model
 
