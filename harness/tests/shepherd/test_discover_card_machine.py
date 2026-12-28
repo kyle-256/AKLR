@@ -673,8 +673,8 @@ def test_candidates_run_as_ranked_and_only_while_the_jobs_time_lasts(tmp_path, m
     made = a_machine(tmp_path, monkeypatch, job)
     for name in ("install", "toolchain", "restore_built", "warm", "keep_built", "combined"):
         monkeypatch.setattr(made, name, lambda *_: None)
-    # three card servers and four runs without and with it at 600 s each, and the measurement of its entries
-    assert made.needs({"measure_plan": "x"}) == 4800 and made.needs({"patch": "p"}) == 4200
+    # three card servers at 150 s, four runs without and with it at 600 s, and the measurement of its entries
+    assert made.needs({"measure_plan": "x"}) == 3450 and made.needs({"patch": "p"}) == 2850
     ran = []
 
     def candidate(item, files, weights, plan):
@@ -685,19 +685,43 @@ def test_candidates_run_as_ranked_and_only_while_the_jobs_time_lasts(tmp_path, m
     made.run_workload({}, None)
     assert ran == ["c2", "c3"]
     said = json.loads((made.out / "card/c1.json").read_text())
-    assert set(said) == {"not_run", "stand_in"} and "it may take 4800 s" in said["not_run"], said
+    assert set(said) == {"not_run", "stand_in"} and "it may take 3450 s" in said["not_run"], said
     assert sorted(path.name for path in (made.out / "card").iterdir()) == ["c1.json"]
     # what this job's own server runs took is what the next one is reckoned by
     made.server_runs_s = [300, 450]
-    assert made.needs({"patch": "p"}) == 7 * 450
+    assert made.needs({"patch": "p"}) == 450 + 4 * 450
+    # a card check that took longer than reckoned stands for the next; a shorter one takes nothing off
+    made.check_runs_s = [20]
+    assert made.needs({"patch": "p"}) == 450 + 4 * 450
+    made.check_runs_s = [20, 800]
+    assert made.needs({"patch": "p"}) == 800 + 4 * 450
+    shutil.rmtree(made.base)
+
+
+def test_how_long_a_card_check_took_is_kept_where_a_question_did_not_pass_too(tmp_path, monkeypatch):
+    made = a_machine(tmp_path, monkeypatch, {"goal": {"repeats": 2}, "candidates": {}})
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    def run(step, *_):
+        if step.startswith("card-"):
+            time.sleep(0.05)
+            raise machine.Broke("a question did not pass")
+        (runs / "judge.json").write_text(json.dumps({"q": {}}))
+
+    monkeypatch.setattr(made, "fresh", lambda: None)
+    monkeypatch.setattr(made, "run", run)
+    monkeypatch.setattr(made, "take", lambda *_: runs)
+    assert made.run_plan("c1", tmp_path / "plan", tmp_path, ["q"]) == {"q": {}}
+    assert len(made.check_runs_s) == 1 and made.check_runs_s[0] >= 0.05
     shutil.rmtree(made.base)
 
 
 def test_before_a_server_of_this_job_ran_the_sample_s_stands_for_one(tmp_path, monkeypatch):
     made = a_machine(tmp_path, monkeypatch, {"goal": {"repeats": 2}, "candidates": {}, "server_s": 1005})
-    assert made.needs({"patch": "p"}) == 7 * 1005
+    assert made.needs({"patch": "p"}) == 450 + 4 * 1005
     made.server_runs_s = [700]
-    assert made.needs({"patch": "p"}) == 7 * 700
+    assert made.needs({"patch": "p"}) == 450 + 4 * 700
     shutil.rmtree(made.base)
 
 

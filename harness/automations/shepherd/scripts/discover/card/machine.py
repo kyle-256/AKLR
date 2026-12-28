@@ -38,9 +38,9 @@ The order, each step only after the one before:
    plan.py cards them as a schema change and B holds them. Where there is none, no server is started and the card record
    says why.
    Candidates are run as "order" ranks them. "limit_s" is what this program may take from its start: a candidate, and the
-   measurement of the ones together, is started only where what it may take is left, reckoned by the server runs this
-   job has timed, and a step still running then ends by this clock, so that the records are written. Of a candidate not
-   started, card/<name>.json is {"not_run": why} and nothing else.
+   measurement of the ones together, is started only where what it may take is left, reckoned by the server runs and
+   card checks this job has timed, and a step still running then ends by this clock, so that the records are written. Of
+   a candidate not started, card/<name>.json is {"not_run": why} and nothing else.
 4. combined.json, where two or more candidates gained on their own.
 
 --warm-cache (also the runner's programs.card) names a store of warm_cache.py, on a disk that samplings and this program
@@ -122,7 +122,7 @@ TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 INSTALL_S, FETCH_S, CARD_S, MEASURE_S, SHORT_S = 1800, 900, 3600, 7200, 300
 # what a run of one server is reckoned at until one of the job's has been timed, what measuring the entries of a
 # candidate may take, the servers of a card check, and what is left at the end to write the records
-SERVER_S, ENTRIES_S, CHECK_SERVERS, WRITE_S = 600, 600, 3, 60
+SERVER_S, ENTRIES_S, CHECK_SERVERS, CHECK_SERVER_S, WRITE_S = 600, 600, 3, 150, 60
 COLLECT_S = 1  # how often what has ended below this program is collected while a step runs
 LIVE_S = 30  # how often the end of the server log being written is put where whoever looks may read it
 SERVED, UNCHECKED = "wired_served", "wired_numbers_unchecked"
@@ -394,7 +394,7 @@ def write(path, said):
 class Machine:
     def __init__(self, job_file, tree, out, programs, shared=(), warm_cache_store=None):
         # when the job's time for this program is up, where it says it, and what a server run of this job has taken
-        self.ends, self.server_runs_s = None, []
+        self.ends, self.server_runs_s, self.check_runs_s = None, [], []
         # the store of warm_cache.py, and its use by this run
         self.store, self.built, self.ended_well = warm_cache_store, None, False
         self.job = json.loads(job_file.read_text())
@@ -510,8 +510,10 @@ class Machine:
     def needs(self, files):
         """What a candidate may take: its measurement where it lacks one, the card check, and the workload without and
         with it."""
-        servers = CHECK_SERVERS + 2 * self.job["goal"]["repeats"]
-        return servers * self.server_s() + (0 if "patch" in files else ENTRIES_S)
+        # the card check's servers answer a few requests and end: far shorter than one the workload is measured on
+        check = max([CHECK_SERVERS * CHECK_SERVER_S, *self.check_runs_s])
+        workload = 2 * self.job["goal"]["repeats"] * self.server_s()
+        return check + workload + (0 if "patch" in files else ENTRIES_S)
 
     def resolve(self):
         if self.programs and "resolve" in self.programs:
@@ -937,10 +939,12 @@ class Machine:
         job = self.words("job", sys.executable, "-B", self.card / "job.py")
         job += ["--plan", str(plan), "--tree", str(self.tree), "--weights", str(weights), "--out", str(runs)]
         job += ["--deadline", str(CARD_S - 300)]
+        began = time.monotonic()
         try:
             self.run(f"card-{item}", self.shut(job, self.work), CARD_S, self.work, self.shut_env())
         except Broke as broke:
             print(broke, flush=True)  # job.py ends 1 where a question did not pass: the verdicts say which
+        self.check_runs_s.append(time.monotonic() - began)
         # made again out here, from what the servers left, so that the verdict is not the word of a file they could write
         runs = self.take(runs, f"card-{item}")
         verdicts = runs / "judge.json"
