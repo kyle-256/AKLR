@@ -67,7 +67,7 @@ for name, target in said.get("links", {}).items():
 class Run:
     """What the card stage reads of the stages before it, and a machine that writes what it is told to."""
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, compared=({"n": 16},)):
         self.at = tmp_path
         plan = tmp_path / "plan"
         held = plan / "schemas" / NAME
@@ -76,7 +76,7 @@ class Run:
         entry = {
             "schema": NAME,
             "sha256": sha(text_of(FROZEN)),
-            "rows": [{"n": 16}],
+            "rows": list(compared),
             "contract": "a_contract",
         }
         (plan / "plan.json").write_text(json.dumps({"entries": [entry]}))
@@ -142,7 +142,8 @@ def brought(accepted=None, failed="", says=None, result=None, record=None):
     held = {"stand_in": True}
     files = {}
     if accepted is not None:
-        one["accepted"] = {"file": NAME, "tree": NAME, "sha256": sha(accepted)} | (says or {})
+        named = {"file": NAME, "tree": NAME, "sha256": sha(accepted), "rows": [{"n": 16}]}
+        one["accepted"] = named | (says or {})
         files[f"measured/{ITEM}/accepted/{NAME}"] = accepted
         held |= {
             "schemas": {NAME: sha(accepted)},
@@ -181,6 +182,8 @@ def test_an_accepted_file_goes_on_and_the_machine_is_told_what_to_measure(tmp_pa
         (brought(measured_file(), says={"sha256": "0" * 64}), "not the one the result names"),
         (brought(measured_file(), says={"tree": "aklr/core/other.json"}), "not named as the frozen one"),
         (brought(measured_file(), says={"file": "../" + NAME}), "not named as the frozen one"),
+        (brought(measured_file(), says={"rows": None}), "does not say which of the compared rows"),
+        (brought(measured_file(), says={"rows": [{"n": 32}]}), "does not say which of the compared rows"),
         (brought(measured_file(), record={"schemas": {NAME: "0" * 64}}), "exactly the accepted files"),
         (brought(measured_file(), result={"schema": "aklr/plugins/other.json"}), "not of the plan's"),
     ],
@@ -189,6 +192,19 @@ def test_a_returned_file_that_is_more_than_the_compared_numbers_is_not_taken(tmp
     _, outcome = Run(tmp_path).card(files)
     assert (outcome.status, outcome.reason) == (FAILED, "measurement_record"), outcome
     assert said in outcome.error
+
+
+@pytest.mark.parametrize(
+    "rows, said",
+    [(((0, NUMBERS),), ""), (((0, NUMBERS), (1, NUMBERS)), "a row it is not accepted for changes")],
+)
+def test_a_row_another_kernel_won_stays_as_it_was_frozen(tmp_path, rows, said):
+    run = Run(tmp_path, compared=({"n": 16}, {"n": 32}))
+    _, outcome = run.card(brought(measured_file(rows=rows)))
+    if not said:
+        assert outcome.status == PASSED, outcome
+    else:
+        assert (outcome.status, outcome.reason) == (FAILED, "measurement_record") and said in outcome.error
 
 
 def test_an_accepted_file_that_is_a_link_is_not_read(tmp_path):
@@ -309,7 +325,10 @@ def test_the_report_names_the_frozen_schema_files_and_the_measured_ones(tmp_path
         if stage.name == "decide":
             said["facts"] = decided
         else:
-            said |= {"table": True, "items": {ITEM: entry | {"outputs": outputs[stage.name]}}}
+            facts = (
+                {"to_write": [{"contract": "a_contract", "axes": {"n": 64}}]} if stage.name == "patch" else {}
+            )
+            said |= {"table": True, "items": {ITEM: entry | {"outputs": outputs[stage.name], "facts": facts}}}
         return said, tmp_path / f"run/0{index}-{stage.name}/attempt-1"
 
     used = {"machine_starts": 1, "card_hours": 0.1}
@@ -320,5 +339,6 @@ def test_the_report_names_the_frozen_schema_files_and_the_measured_ones(tmp_path
     assert held["schema_files_frozen"] == f"00-patch/attempt-2/measure/{ITEM}/plan"
     assert held["schema_files_measured"] == f"01-card/attempt-2/machine/measured/{ITEM}"
     written = report.markdown(said)
+    assert f"{ITEM}, points that still need a kernel: a_contract [64]." in written
     assert f"- schema files frozen: {held['schema_files_frozen']}" in written
     assert f"- schema files measured: {held['schema_files_measured']}" in written

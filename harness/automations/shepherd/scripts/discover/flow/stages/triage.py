@@ -44,6 +44,8 @@ def lacked(context, out, job):
     """``{(phase, question): [the points supplement/candidates.py lists of it]}``."""
     command = [sys.executable, "-B", str(SUPPLEMENT), "--tree", context.runner["tree"]]
     command += ["--out", str(out / "supplement")]
+    if (most := context.runner.get("neighbours")) is not None:
+        command += ["--neighbours", str(int(most))]
     for phase, directory in run.phases_of(job / "pack"):
         reviewed = job / "run" / phase / "reviewed.json"
         if reviewed.is_file():
@@ -81,22 +83,33 @@ def judged(context, out, item, row, handed, points):
     passed, listed = handed.get(key), points.get(key, [])
     here = out / "targets" / passed["id"] if passed and passed.get("handed_over") else None
     held = json.loads((here / "case.json").read_text()).get("held") if here else None
-    place = routing.place(row, passed, [one["tier"] for one in listed], held)
+    tiers = {one["tier"] for one in listed}
+    place = routing.place(row, passed, tiers, held)
+    measuring = place.kind == routing.MEASURE and place.reason == "unmeasured"
+    not_now = measurable(context, out, item, row) if measuring else ""
+    to_write = [
+        {"contract": one["contract"], "axes": one["axes"]}
+        for one in listed
+        if one["tier"] in routing.NEEDS_WRITING
+    ]
+    if not_now and to_write:
+        # nothing of it can be measured now, so what is left to do is the kernel
+        place, measuring = routing.Place(routing.KERNEL, "kernel_missing", routing.KERNEL_LACKS), False
     facts = {"class": place.kind, "handoff": passed["id"] if here else None}
+    if to_write:
+        facts["to_write"] = to_write
     state.write_json(out / f"{item}.json", facts | {"why": place.why, "points": listed})
     outputs = {"triage": f"{item}.json"}
     if place.kind == routing.ROUTE:
         outputs["case"] = str(here.relative_to(out))
         return Outcome(PASSED, outputs=outputs, facts=facts)
-    if place.kind == routing.KERNEL and here:
+    if (place.kind == routing.KERNEL or to_write) and here:
         shutil.copyfile(here / "target.json", out / f"{item}.target.json")
         outputs["target"] = f"{item}.target.json"
-    why = place.why
-    if place.kind == routing.MEASURE and place.reason == "unmeasured":
-        if not (not_now := measurable(context, out, item, row)):
-            outputs["points"] = f"{item}.points"
-            return Outcome(PASSED, outputs=outputs, facts=facts)
-        why = f"{why}; {not_now}"
+    if measuring and not not_now:
+        outputs["points"] = f"{item}.points"
+        return Outcome(PASSED, outputs=outputs, facts=facts)
+    why = f"{place.why}; {not_now}" if not_now else place.why
     where = place.destination
     return Outcome(JUDGED, place.reason, STEP, why, where, outputs=outputs, facts=facts)
 

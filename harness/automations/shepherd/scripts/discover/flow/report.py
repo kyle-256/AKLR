@@ -41,6 +41,9 @@ def collect(records, stages, ended, reached):
                 | {"stage": stage.name}
             )
             held |= {"stage": stage.name, "status": entry["status"]}
+            # points of one question that need a kernel, whatever became of its others
+            if to_write := entry.get("facts", {}).get("to_write"):
+                held["to_write"] = to_write
             # both versions of a measured schema file are kept: the one frozen before the card, and the machine's
             for of_stage, output, key in SCHEMA_FILES:
                 if stage.name == of_stage and output in entry.get("outputs", {}):
@@ -90,6 +93,10 @@ def markdown(said):
             why = decided.get("reason") or last.get("reason", "")
             status = {PASSED: "passed", JUDGED: "judged", FAILED: "not judged"}[held["status"]]
             lines.append(f"| {item} | {held['stage']} | {status} | {held['destination']} | {why} |")
+        for item, held in sorted(said["candidates"].items()):
+            if to_write := held.get("to_write"):
+                points = "; ".join(f"{one['contract']} {list(one['axes'].values())}" for one in to_write)
+                lines += ["", f"{item}, points that still need a kernel: {points}."]
     for item, decision in sorted(said.get("decisions", {}).get("candidates", {}).items()):
         lines += ["", f"### {item}: {decision['destination']}", ""]
         if decision["reason"]:

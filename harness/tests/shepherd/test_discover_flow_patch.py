@@ -44,7 +44,18 @@ def short(*statuses, needs="kernel"):
         ({"row": ranked("hold", holds={"replaces_aiter": None})}, "person", "waits_for_person"),
         ({"row": ranked("low"), "handed": ROUTED}, "later", "not_tried"),
         ({"row": ranked("kernel", "points_missing"), "tiers": ["measure"]}, "measure", "to_measure"),
-        ({"row": ranked("kernel", "points_missing"), "tiers": ["try", "write"]}, "kernel", "kernel_target"),
+        # one question stands for several points: those that can be measured go on
+        ({"row": ranked("kernel", "points_missing"), "tiers": ["try", "write"]}, "measure", "to_measure"),
+        (
+            {"row": ranked("kernel", "points_missing"), "tiers": ["measure", "faster"]},
+            "measure",
+            "to_measure",
+        ),
+        (
+            {"row": ranked("kernel", "points_missing"), "tiers": ["write", "unkeyed"]},
+            "kernel",
+            "kernel_target",
+        ),
         ({"row": ranked("reuse", "points_missing"), "tiers": ["served"]}, "later", "not_tried"),
         ({"row": ranked("kernel", "points_missing"), "tiers": ["unkeyed"]}, "unclear", "cannot_judge"),
         ({"row": ranked(), "handed": {"outlet": "precedent"}}, "person", "waits_for_person"),

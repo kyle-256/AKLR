@@ -64,7 +64,8 @@ def write(path, said):
 def listing(at):
     """What supplement/candidates.py leaves: a point to measure, a new file to try and one of another question."""
     row = {"contract": "x@1.0", "var_axes": ["n"], "native": {"ops": ["aiter::x"]}}
-    measured = row | {"axes": {"n": 48}, "schemas": [MEASURED], "sources": ["decode:Q1"]}
+    row |= {"axes": {"width": 64}, "dtypes": {"a": "float16"}, "attrs": {}, "layout": "row_major"}
+    measured = row | {"axes": {"width": 64, "n": 48}, "schemas": [MEASURED], "sources": ["decode:Q1"]}
     tried = row | {
         "rows": [{"n": 48}],
         "schema": TRIED,
@@ -123,11 +124,11 @@ class Run:
     def items(self, stage):
         return {"decode-Q1": {"outputs": self.stages[stage][1].outputs}}
 
-    def to(self, stage):
+    def to(self, stage, tiers=("measure",)):
         """Run the stages up to ``stage`` on decode-Q1 and return its outcome there."""
         out = self.root / "records/05-triage/attempt-1"
         listing(out / "supplement")
-        points = {("decode", "Q1"): [{"tier": "measure"}]}
+        points = {("decode", "Q1"): [{"tier": t, "contract": "x@1.0", "axes": {"width": 64}} for t in tiers]}
         said = triage.judged(self, out, "decode-Q1", ROW, {}, points)
         self.stages["triage"] = out, said
         for name, one in (("patch", patch.Patch()), ("verify", verify.Verify()), ("review", review.Review())):
@@ -152,6 +153,18 @@ def test_a_candidate_that_can_be_measured_takes_its_own_rows_on(tmp_path, monkey
     assert sorted(p.relative_to(points).as_posix() for p in points.rglob("*.json")) == sorted(
         ["measure.json", f"schemas/{TRIED}"]
     )
+
+
+def test_points_that_need_a_kernel_do_not_hold_back_those_that_can_be_measured(tmp_path, monkeypatch):
+    said = Run(tmp_path, monkeypatch).to("triage", ("try", "write"))
+    assert (said.status, said.facts["class"]) == (PASSED, "measure")
+    assert said.facts["to_write"] == [{"contract": "x@1.0", "axes": {"width": 64}}]
+
+
+def test_where_nothing_can_be_measured_now_the_missing_kernel_is_what_is_left(tmp_path, monkeypatch):
+    said = Run(tmp_path, monkeypatch, image_ref=None).to("triage", ("try", "write"))
+    assert (said.status, said.destination, said.reason) == (JUDGED, "kernel_target", "kernel_missing")
+    assert said.facts["to_write"]
 
 
 def test_without_the_image_of_the_card_s_machine_it_is_not_measured(tmp_path, monkeypatch):

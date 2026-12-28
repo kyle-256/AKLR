@@ -23,9 +23,10 @@ A contract's Baseline has to run what the sample ran (another implementation say
 asks the same check first, of every entry at every size, and an entry that is not the same at one of them is not
 measured; what was found of each is in NEW_DIR/verdicts.json before the first is measured. Each of the others goes
 through two steps and stops at the first it does not pass: the errors of both against one reference
-(compare.py), and AKLR's own validation of the schema file, which measures speed and accuracy. Nothing is
-written into --tree: the schema files that pass are under NEW_DIR/accepted, each named by its result under
-"accepted", and are suggestions for a person. What
+(compare.py), and AKLR's own validation of the schema file, which measures speed and accuracy. A point may have
+several kernels to choose from: at each size the fastest of those that pass is the one suggested. Nothing is
+written into --tree: the schema files suggested are under NEW_DIR/accepted, each named by its result under
+"accepted" with the sizes it won, and are suggestions for a person. What
 the service gains takes a comparison of the service with and without them, which this does not do.
 """
 
@@ -51,8 +52,8 @@ LAUNCHES_FILE = Path(launches.__file__)
 SAME = ("same", "same_by_kernels")
 SEEDS = [0, 1, 2, 3, 4]
 # why an entry is not suggested: a number above the native kernel's, or not faster by enough, or the Baseline is not what
-# the sample ran, or a step did not give its numbers
-FAILED = ("error", "speed", "baseline", "did_not_run")
+# the sample ran, or a step did not give its numbers, or another kernel of the same point is faster at every size
+FAILED = ("error", "speed", "baseline", "did_not_run", "outrun")
 # what a validation writes into a row of a schema file
 MEASURED = ("accuracy", "speedup", "microseconds")
 RULES = [
@@ -65,6 +66,7 @@ RULES = [
     "no metric of no output of the new kernel is above the native kernel's",
     "where the new kernel comes from a coarser input dtype, rounding that input to it changes outputs and errors",
     "AKLR's validation passes accuracy and reaches its least speedup at every listed size",
+    "where several kernels of one point pass at a size, only the fastest of them is suggested for it",
 ]
 
 
@@ -89,6 +91,13 @@ def coarser(differs):
     return out
 
 
+def point_of(row):
+    """What the kernels of one point have in common, the variable axes apart: those sizes are each entry's rows."""
+    pinned = {k: v for k, v in row["axes"].items() if k not in row["var_axes"]}
+    said = [row["contract"], row["dtypes"], row["attrs"], row["layout"], pinned]
+    return json.dumps(said, sort_keys=True)
+
+
 def entries_of(listed, list_dir, tree):
     """(entry, the schema file it judges) for every row of measure.json that has one."""
     for row in listed["try"]:
@@ -104,6 +113,7 @@ def entries_of(listed, list_dir, tree):
                 "differs": row["differs"],
                 "from": row["from"],
                 "native": row["native"],
+                "point": point_of(row),
             },
             list_dir / "schemas" / row["schema"],
         )
@@ -119,6 +129,7 @@ def entries_of(listed, list_dir, tree):
                     "differs": [],
                     "from": schema,
                     "native": row["native"],
+                    "point": point_of(row),
                 },
                 tree / schema,
             )
@@ -383,7 +394,10 @@ def note(results):
     for one in results:
         sizes = ", ".join(str(list(axes.values())) for axes in one["rows"])
         # a reason is one cell of the table, whatever an error message holds
-        result = "can be suggested" if one["suggested"] else " ".join(one["why"].split()).replace("|", "/")
+        why = " ".join(one["why"].split()).replace("|", "/")
+        result = why
+        if one["suggested"]:
+            result = f"can be suggested; {why}" if why else "can be suggested"
         lines.append(
             f"| {one['contract']} | {sizes} | {one['from'].rsplit('/', 1)[-1]} {one['differs']} | {result} |"
         )
@@ -441,6 +455,43 @@ def verdicts_of(plan, native):
     return verdicts
 
 
+def speedup_at(result, axes):
+    return max(w["speedup"] for w in result["speed"]["workloads"] if w["axes"] == axes)
+
+
+def choose(plan_dir, out, judged):
+    """One kernel a point and size: of the entries that passed there, the fastest. ``judged``: (entry, result, the file
+    the validation wrote) of those that passed so far. A result that won a size names under "accepted" its file below
+    accepted/, which holds the new numbers of the sizes it won and of no other row; one that won none is not suggested.
+    Either way its own numbers stay in the result."""
+    best = {}
+    for entry, result, _ in judged:
+        for axes in entry["rows"]:
+            key = entry["point"], json.dumps(axes, sort_keys=True)
+            if key not in best or speedup_at(result, axes) > speedup_at(best[key][1], axes):
+                best[key] = entry["schema"], result
+    for entry, result, written in judged:
+        name, won, lost = entry["schema"], [], []
+        for axes in entry["rows"]:
+            winner, theirs = best[entry["point"], json.dumps(axes, sort_keys=True)]
+            if winner == name:
+                won.append(axes)
+            else:
+                said = f"{speedup_at(theirs, axes)}x against {speedup_at(result, axes)}x"
+                lost.append(f"at {axes} {winner} is faster: {said}")
+        accepted = out / "accepted" / name
+        result.pop("accepted", None)
+        result |= {"suggested": bool(won), "failed": "" if won else "outrun", "why": "; ".join(lost)}
+        if not won:
+            accepted.unlink(missing_ok=True)
+            continue
+        accepted.parent.mkdir(parents=True, exist_ok=True)
+        accepted.write_text(of_these_rows(plan_dir / "schemas" / name, written, won), encoding="utf-8")
+        # the file under accepted/, where it goes in the tree, what it holds and the sizes it is suggested for: only
+        # these files are to be copied
+        result["accepted"] = {"file": name, "tree": name, "sha256": digest(accepted), "rows": won}
+
+
 def run(plan_dir, out, steps, least):
     plan = json.loads((plan_dir / "plan.json").read_text())
     if "check" not in plan:
@@ -465,7 +516,7 @@ def run(plan_dir, out, steps, least):
     (out / "native.json").write_text(json.dumps(native, indent=1) + "\n")
     verdicts = verdicts_of(plan, native)
     (out / "verdicts.json").write_text(json.dumps(verdicts, indent=1) + "\n")
-    results = []
+    results, judged = [], []
     for index, (entry, verdict) in enumerate(zip(plan["entries"], verdicts, strict=True)):
         said = [one for one in native if one["schema"] == entry["schema"]]
         if verdict["measure"]:
@@ -475,13 +526,8 @@ def run(plan_dir, out, steps, least):
             result, written = described(entry, said) | not_same, None
         results.append(result)
         if written is not None:
-            accepted = out / "accepted" / entry["schema"]
-            accepted.parent.mkdir(parents=True, exist_ok=True)
-            frozen = plan_dir / "schemas" / entry["schema"]
-            accepted.write_text(of_these_rows(frozen, written, entry["rows"]), encoding="utf-8")
-            # the file under accepted/, where it goes in the tree, and what it holds: only these are to be copied
-            name = entry["schema"]
-            result["accepted"] = {"file": name, "tree": name, "sha256": digest(accepted)}
+            judged.append((entry, result, written))
+        choose(plan_dir, out, judged)
         # written after every entry: a job that is cut off keeps what it judged
         (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
         (out / "note.md").write_text(note(results))

@@ -196,11 +196,16 @@ def accepted_faults(plan_dir, returned, entry, said):
         return [f"{name}: the accepted file is not the one the result names"]
     if faults := frozen_of(plan_dir, name, data)[1]:
         return faults
+    won = said.get("rows")
+    if not won or any(axes not in entry["rows"] for axes in won):
+        return [f"{name}: the result does not say which of the compared rows it is accepted for"]
     before = json.loads((plan_dir / "schemas" / name).read_bytes())["workloads"]
     for old, new in zip(before, json.loads(data)["workloads"], strict=True):
         if old["axes"] not in entry["rows"] and old != new:
             return [f"{name}: a row whose errors were not compared changes at {old['axes']}"]
-        if old["axes"] in entry["rows"] and new.get("accuracy") != "passed":
+        if old["axes"] in entry["rows"] and old["axes"] not in won and old != new:
+            return [f"{name}: a row it is not accepted for changes at {old['axes']}"]
+        if old["axes"] in won and new.get("accuracy") != "passed":
             return [f"{name}: a compared row is not passed at {old['axes']}"]
     return []
 

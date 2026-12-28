@@ -134,9 +134,10 @@ SCHEMA = "aklr/plugins/x/impls/triton/y/0123456789abcdef.json"
 OTHER = "aklr/plugins/x/impls/triton/y/89abcdef01234567.json"
 
 
-def listed(tmp_path, schemas=(SCHEMA,)):
+def listed(tmp_path, schemas=(SCHEMA,), one_point=False):
+    """A list of one kernel a schema file: each for a point of its own, or all of them for one point."""
     rows = []
-    for schema in schemas:
+    for index, schema in enumerate(schemas):
         held = tmp_path / "schemas" / schema
         held.parent.mkdir(parents=True, exist_ok=True)
         held.write_text(
@@ -145,6 +146,10 @@ def listed(tmp_path, schemas=(SCHEMA,)):
         rows.append(
             {
                 "contract": "x@1.0",
+                "axes": {"width": 64 if one_point else 64 + index},
+                "dtypes": {"bias": "float32"},
+                "attrs": {},
+                "layout": "row_major",
                 "var_axes": ["n_tokens"],
                 "rows": [{"n_tokens": 8, "scale": 2.5}, {"n_tokens": 16, "scale": 2.5}],
                 "schema": schema,
@@ -241,6 +246,7 @@ def test_what_passes_every_step_is_suggested_and_written_apart(tmp_path):
     # what is to be copied into a tree is what the result names, and nothing else found under accepted/
     schema = accepted.relative_to(tmp_path / "out/accepted").as_posix()
     named = {"file": schema, "tree": schema, "sha256": measure.digest(accepted)}
+    named["rows"] = [{"n_tokens": 8}, {"n_tokens": 16}]
     assert result["accepted"] == named
     assert json.loads((tmp_path / "out/results.json").read_text())[0]["accepted"] == named
     assert asked == ["native", "native", "errors", "errors", "validate"]
@@ -507,6 +513,75 @@ def test_a_schema_file_changed_after_the_freeze_is_not_judged(tmp_path):
 
 
 LAUNCHES = [{"name": "quant", "grid": [4, 1, 1], "block": [64, 1, 1]}]
+
+
+class Racing(Steps):
+    """Validation whose speedup is what it is told for the entry and the size."""
+
+    def __init__(self, tmp_path, speedups, **said):
+        super().__init__(tmp_path, **said)
+        self.speedups = speedups
+
+    def validate(self, entry, index):
+        said, written = super().validate(entry, index)
+        workloads = [
+            one | {"speedup": self.speedups[entry["schema"]][one["axes"]["n_tokens"]]}
+            for one in said["workloads"]
+        ]
+        # a file of its own for each entry, as the card's validation leaves them
+        written = written.with_name(f"measured-{index}.json")
+        written.write_text(json.dumps({"workloads": workloads}))
+        return said | {"workloads": workloads}, written
+
+
+def raced(tmp_path, speedups):
+    """``run`` of two kernels of one point: (results by schema, its out)."""
+    path, _ = listed(tmp_path, (SCHEMA, OTHER), one_point=True)
+    measure.freeze(path, tmp_path, tmp_path / "plan")
+    seal(tmp_path, facts(tmp_path, SCHEMA, "same", "same", also=(OTHER,)))
+    out = tmp_path / "out"
+    out.mkdir()
+    results = measure.run(tmp_path / "plan", out, Racing(tmp_path, speedups), 1.0)
+    assert json.loads((out / "results.json").read_text()) == results
+    return {one["schema"]: one for one in results}, out
+
+
+def test_of_the_kernels_of_one_point_only_the_fastest_is_suggested(tmp_path):
+    # the slower one is judged first: the file it was given is taken back when the faster one is judged
+    results, out = raced(tmp_path, {SCHEMA: {8: 1.2, 16: 1.3}, OTHER: {8: 1.5, 16: 1.6}})
+    lost, won = results[SCHEMA], results[OTHER]
+    assert (lost["suggested"], lost["failed"], "accepted" in lost) == (False, "outrun", False)
+    assert OTHER in lost["why"] and "1.5x against 1.2x" in lost["why"]
+    # what was measured of the kernel that lost stays in its result
+    assert [w["speedup"] for w in lost["speed"]["workloads"]] == [1.2, 1.3]
+    assert (won["suggested"], won["failed"], won["why"]) == (True, "", "")
+    assert won["accepted"]["rows"] == [{"n_tokens": 8}, {"n_tokens": 16}]
+    assert sorted(f.relative_to(out / "accepted").as_posix() for f in (out / "accepted").rglob("*.json")) == [
+        OTHER
+    ]
+
+
+def test_kernels_that_win_a_size_each_are_suggested_for_that_size_alone(tmp_path):
+    results, out = raced(tmp_path, {SCHEMA: {8: 1.9, 16: 1.1}, OTHER: {8: 1.2, 16: 1.6}})
+    for schema, size, speedup in ((SCHEMA, 8, 1.9), (OTHER, 16, 1.6)):
+        said = results[schema]
+        assert said["suggested"] and said["accepted"]["rows"] == [{"n_tokens": size}]
+        assert said["why"] and said["why"] in (out / "note.md").read_text()
+        workloads = json.loads((out / "accepted" / schema).read_text())["workloads"]
+        assert [w.get("speedup") for w in workloads] == [
+            speedup if w["axes"]["n_tokens"] == size else None for w in workloads
+        ]
+        assert said["accepted"]["sha256"] == measure.digest(out / "accepted" / schema)
+
+
+def test_the_same_sizes_of_two_points_are_no_competition(tmp_path):
+    path, _ = listed(tmp_path, (SCHEMA, OTHER))
+    measure.freeze(path, tmp_path, tmp_path / "plan")
+    seal(tmp_path, facts(tmp_path, SCHEMA, "same", "same", also=(OTHER,)))
+    (tmp_path / "out").mkdir()
+    speedups = {SCHEMA: {8: 1.2, 16: 1.2}, OTHER: {8: 1.5, 16: 1.5}}
+    results = measure.run(tmp_path / "plan", tmp_path / "out", Racing(tmp_path, speedups), 1.0)
+    assert [one["suggested"] for one in results] == [True, True]
 
 
 def site(tmp_path, name, size=8, contract="x@1.0"):

@@ -35,8 +35,17 @@ and says so where the checkout does not have it. The other programs need only `d
 
 - **measure**: a compiled kernel sits at the point and is not measured.
 - **try**: no kernel sits at the point, and a neighbouring one may serve it: same contract, attributes and layout,
-  and either one input dtype or one constant axis apart and passing at these sizes, or the same key and passing at
-  sizes within a factor of 2 per axis.
+  and either
+  - the same constant axes and passing near these sizes (within a factor of 2 per variable axis), or one input dtype
+    apart and passing at these sizes: all of them;
+  - the same dtypes, other constant axes, no code that writes its own value of them, and passing near these sizes: at
+    most `--neighbours` (3; `neighbours` in the flow's runner configuration), ranked by how far the sizes are in
+    doublings, less the doublings of speed the kernel was measured to give at the nearest ones.
+
+A checked question stands for every call its hot spots hold: each shape the sample called the contract with, in the
+same place of the same operator, is a point of its own. A point's scalars are those its calls passed, as recorded with
+their arguments. Where the sample does not give one of them as one value the point is `unkeyed` and says which: the
+contract's default stands in for none.
 
 ## The kernel has to replace what the sample ran
 
@@ -77,7 +86,9 @@ is judged, and under `by_seed` those of each seed alone. Each result that is not
 `failed`: `error`, `speed`, `baseline` (the card does not find the Baseline the same) or `did_not_run` (a step gave no
 numbers). The validation measures every row of a file again, so a file under `RUN/accepted` is the frozen one with the
 new numbers in the rows whose errors were compared and in no other: what the other rows serve does not change.
-A suggested result names its file under `accepted`: the path below `RUN/accepted`, the path in the tree and the digest.
+A point may have several kernels to try. At each size the fastest of those that pass is the one suggested; one that is
+faster at no size fails as `outrun` and keeps its numbers. A suggested result names its file under `accepted`: the path
+below `RUN/accepted`, the path in the tree, the digest and the sizes it won, the only rows with new numbers.
 `RUN/note.md` says errors and speed apart. The schema files
 under `RUN/accepted` go into a change of their own, and a comparison of the service with and without them is still to be
 run.

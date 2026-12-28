@@ -24,6 +24,7 @@ DESTINATION = {
 NO_KERNEL = {"no_schema", "no_point_same_precision"}
 # of supplement/candidates.py's tiers
 NEEDS_WRITING, NEEDS_MEASURING = {"write", "faster"}, {"measure", "try"}
+KERNEL_LACKS = "a point of it has no kernel that serves it, or only a slow one"
 # a verdict of the diagnosis that the ranking lists none of (section "said")
 SAID = {
     "taken_over": (LATER, "AKLR serves it already"),
@@ -60,15 +61,15 @@ def held_text(holds):
 
 
 def missing_points(row, tiers):
-    """A question a route already asks about: what its points lack."""
-    if tiers & NEEDS_WRITING:
-        return Place(
-            KERNEL, "kernel_missing", "a point of it has no kernel that serves it, or only a slow one"
-        )
+    """A question a route already asks about: what its points lack. One question stands for several points: those a
+    kernel can be measured at go on even where others of it need one written."""
     if tiers & NEEDS_MEASURING:
-        return Place(
-            MEASURE, "unmeasured", "a kernel sits at its points or next to them and is not measured there"
-        )
+        why = "a kernel sits at its points or next to them and is not measured there"
+        if tiers & NEEDS_WRITING:
+            why += "; others of its points need a kernel written"
+        return Place(MEASURE, "unmeasured", why)
+    if tiers & NEEDS_WRITING:
+        return Place(KERNEL, "kernel_missing", KERNEL_LACKS)
     if tiers == {"served"}:
         return Place(LATER, "served_by_the_tree", "the tree's schemas serve its points already")
     return Place(UNCLEAR, "points_unkeyed", "what the sample holds does not give the keys of its points")
