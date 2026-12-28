@@ -7,7 +7,8 @@ the machine besides the tree:
                                   "goal", "workload", "concurrency"}, every path relative to the job directory; with a
                                   candidate that is to be measured also "image_ref" (the image the machine runs, by
                                   digest) and "sites" {candidate: {contract: "module.Class.method"}}; "order" lists
-                                  the candidates as ④ ranked them, the order the machine takes them in
+                                  the candidates as ④ ranked them, the order the machine takes them in, and "limit_s"
+                                  is how many seconds from its start the machine's program may take
     inputs/<candidate>/...       "patch", "record" (of the review), "triage"; "chain" (from ⑦), "measured" and
                                   "measure_plan" (from ⑥) are directories, of which the files of SENT alone are sent
     inputs/sample/...            the sample's capture/manifest.json and plan.json, and as "server_log" the log of the
@@ -49,6 +50,9 @@ from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, 
 from discover.flow.stages.analyse import ranked
 
 SECONDS = {"start": 1800, "card": 14400}
+# of the card's seconds, those that are not the program's: what a machine does before it starts it, and what a provider
+# takes off at the end to bring the records back
+AROUND_S = 900
 # What a candidate's earlier stages left that the machine is sent: (stage, output, files). None: the output is one file.
 # A directory is never sent whole, it also holds what agents said and were told, logs and the ledgers the run's model
 # use is counted from: only what card/plan.py reads of it goes, and the first of its files has to be there.
@@ -264,6 +268,8 @@ class Card(ItemStage):
                     bring(context.output(stage, name, item), directory / candidates[item][name], files)
         said = {"candidates": candidates, "sample": sample, "goal": context.config["goal"]}
         said["order"] = ranked(context, candidates) if candidates else []
+        # from its own start on, for what it has no time left for to be left out rather than cut off
+        said["limit_s"] = max(0, (SECONDS | context.runner["limits_s"])["card"] - AROUND_S)
         said |= {name: context.config[name] for name in ("workload", "concurrency")}
         if measuring := [item for item, sent in candidates.items() if "measure_plan" in sent]:
             said["image_ref"] = context.runner["check"]["image_ref"]

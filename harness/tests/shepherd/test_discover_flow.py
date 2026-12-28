@@ -111,11 +111,14 @@ def test_the_machine_is_sent_the_sample_s_server_log(tmp_path, rehearsal):
         output=lambda *_: tmp_path / "entry.json",
         rehearsal=rehearsal,
         config={"goal": {}, "workload": "a/workload", "concurrency": 1},
+        runner={"limits_s": {"card": 3000}},
     )
 
     def sent(name):
         directory = Card()._collect(context, tmp_path / name, [])
-        return directory, json.loads((directory / "job.json").read_text())["sample"]
+        job = json.loads((directory / "job.json").read_text())
+        assert job["limit_s"] == 2100  # the card's seconds, less what is not the program's
+        return directory, job["sample"]
 
     # a stand-in's sample has no log; a real one that has none is not sent without it
     if rehearsal:
@@ -453,7 +456,11 @@ def test_the_registration_of_a_registered_model_goes_with_its_sample(tmp_path):
     names("recipes/serving.json")
     config = {"goal": {}, "workload": "w", "concurrency": 1}
     context = SimpleNamespace(
-        output=lambda *a: entry, items=lambda stage: {}, config=config, runner={}, rehearsal=True
+        output=lambda *a: entry,
+        items=lambda stage: {},
+        config=config,
+        runner={"limits_s": {}},
+        rehearsal=True,
     )
     with pytest.raises(Stop, match="missing_input"):
         card.Card()._collect(context, tmp_path / "without", [])
