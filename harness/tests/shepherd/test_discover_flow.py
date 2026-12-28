@@ -129,6 +129,53 @@ def test_the_machine_is_sent_the_sample_s_server_log(tmp_path, rehearsal):
     assert (directory / sample["server_log"]).read_text() == "tree core: a line of the server\n"
 
 
+def test_the_card_stage_asks_for_the_number_of_cards_the_sample_was_taken_with(tmp_path, monkeypatch):
+    from discover import intake, registry
+    from discover.flow.interface import Stop
+    from discover.flow.stages.card import Card
+    from discover.flow.stages.preflight import Preflight
+
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    entry = {"id": "s-0", "sha256": str(kept / "SHA256SUMS")}
+    monkeypatch.setattr(registry, "samples_of", lambda _: [entry])
+    monkeypatch.setattr(intake, "choose", lambda *_: (entry, None))
+
+    def facts(config):
+        config = {"sample": "s-0", "workload": "w", "concurrency": 1} | config
+        return Preflight().run(SimpleNamespace(config=config, samples=None), tmp_path).facts
+
+    (kept / "plan.json").write_text('{"gpus": 1}')
+    assert facts({})["gpus"] == facts({"gpus": 1})["gpus"] == 1
+    with pytest.raises(Stop, match="cards_differ"):
+        facts({"gpus": 8})
+    for said in ("{}", '{"gpus": 0}', '{"gpus": "1"}'):
+        (kept / "plan.json").write_text(said)
+        with pytest.raises(Stop, match="no_card_count"):
+            facts({"gpus": 1})
+
+    asked = []
+
+    class Asked(Exception):
+        pass
+
+    def machine(gpus, seconds):
+        asked.append(gpus)
+        raise Asked
+
+    for go, found in enumerate(({"gpus": 1}, {})):
+        context = SimpleNamespace(
+            facts=lambda _, found=found: found,
+            runner={"limits_s": {}, "tree": "t", "provider": "p"},
+            config={},
+            rehearsal=True,
+            machine=machine,
+        )
+        with pytest.raises(Asked if found else Stop):
+            Card()._on_a_machine(context, tmp_path, tmp_path / f"machine-{go}", ["run"], tmp_path)
+    assert asked == [1]
+
+
 def test_why_the_machine_program_stopped_is_kept(tmp_path):
     from discover.flow.stages.card import Card
 

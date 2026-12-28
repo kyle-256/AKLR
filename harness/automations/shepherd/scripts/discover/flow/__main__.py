@@ -68,11 +68,11 @@ def load(path):
             said[name] = str((path.parent / said[name]).resolve())
         said.setdefault("sample", "new")
         said.setdefault("again", False)
-        said.setdefault("gpus", 8)
         said["goal"] = GOAL | {"points": [said["concurrency"]]} | said.get("goal", {})
         goal, limits = said["goal"], said["limits"]
         wrong = [n for n in ("workload", "sample") if not isinstance(said[n], str)]
         wrong += [] if type(said["concurrency"]) is int else ["concurrency"]
+        wrong += [] if "gpus" not in said or type(said["gpus"]) is int and said["gpus"] >= 1 else ["gpus"]
         wrong += [] if goal["metric"] in METRICS else ["goal.metric"]
         wrong += [] if type(goal["repeats"]) is int and goal["repeats"] >= 2 else ["goal.repeats"]
         wrong += [] if 0 < goal["max_noise"] < 1 else ["goal.max_noise"]

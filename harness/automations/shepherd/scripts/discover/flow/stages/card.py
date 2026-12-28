@@ -165,7 +165,10 @@ class Card(ItemStage):
         return directory
 
     def _on_a_machine(self, context, out, machine, command, job_dir):
-        plan = context.facts("preflight")
+        # the sample's number of cards, which ① held the configuration to; a run that has none asks for no machine
+        gpus = context.facts("preflight").get("gpus")
+        if not gpus:
+            raise Stop("no_card_count", "asking for a machine", "① recorded no number of cards of the sample")
         limits = SECONDS | context.runner["limits_s"]
         for go in (1, 2):
             if machine.exists():
@@ -174,7 +177,6 @@ class Card(ItemStage):
             job_file = job_dir / "job.json"
             words = {"python": sys.executable, "job": str(job_file), "out": str(machine)}
             words["tree"] = context.runner["tree"]
-            gpus = plan.get("gpus", context.config["gpus"])  # a kept sample's preflight says no number
             job = {
                 "name": f"flow-card-{go}",
                 "command": [word.format(**words) for word in command],
