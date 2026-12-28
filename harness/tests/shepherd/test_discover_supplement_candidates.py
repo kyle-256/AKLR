@@ -4,6 +4,7 @@
 schemas of each case are fixed here, taken from the tree's own, so that what the tree measures later changes nothing."""
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -61,8 +62,27 @@ def wanted(point, **more):
     return {"point": point, "scalars": scalars, "calls": 1, "source": "test", "covers": []} | more
 
 
+def not_writing(pair, number):
+    """(path, schema) of the same kernel with the number taken out of its code."""
+    from aklr.core.contract.spec import KernelSpec
+
+    path, schema = pair
+    said = schema.kernel.model_dump(mode="json")
+    for source in said["sources"]:
+        source["content"] = re.sub(rf"(?<![\w.]){number}(?![\w.])", "ASKED", source["content"])
+    return path, schema.model_copy(update={"kernel": KernelSpec.model_validate(said)})
+
+
 def test_neighbouring_kernels_are_tried_where_no_kernel_sits(tree, moe, monkeypatch, tmp_path):
-    other_dtype, other_size = moe[("bfloat16", 256)], moe[("float32", 512)]
+    other_dtype, written_for_512 = moe[("bfloat16", 256)], moe[("float32", 512)]
+    asked = [point_like(tree, other_dtype[1], rows, correction_bias="float32") for rows in ROWS]
+    # the tree's kernel of the other expert size has "f == 512" in its code: it is of that size only
+    assert candidates.writes(written_for_512[1].kernel, 512)
+    hold(tree, monkeypatch, [other_dtype, written_for_512])
+    _, tries, _ = candidates.classify(tree, [wanted(p) for p in asked])
+    assert [row["differs"] for row in tries] == [["correction_bias: bfloat16 -> float32"]]
+
+    other_size = not_writing(written_for_512, 512)
     hold(tree, monkeypatch, [other_dtype, other_size])
     asked = [point_like(tree, other_dtype[1], rows, correction_bias="float32") for rows in ROWS]
     measure, tries, others = candidates.classify(tree, [wanted(p) for p in asked])
@@ -120,3 +140,227 @@ def test_route_records_count_fallbacks_that_ran_and_keep_no_key(tmp_path):
     assert candidates.unkeyed(tmp_path) == [
         {"route": "aklr/plugins/x/api.py:_forward", "reason": "no_workload", "argument_groups": 1}
     ]
+
+
+GEMM, NORM = "gemm@1.0", "rmsnorm@1.0"
+# 1e-5 as the kernel receives it, in float32
+SAMPLED_EPSILON = 9.999999747378752e-06
+
+
+def made(tree, contract_id, axes, speedup, source="", at=None, dtypes=None):
+    """(path, schema) of a schema of the contract at ``axes`` whose made-up kernel passed at the sizes ``at`` of the
+    variable axis with this speedup; None: nothing measured."""
+    from aklr.core.contract.spec import KernelSpec, PointSpec
+
+    contract = tree.contract(contract_id)
+    taken = next(s for _, s in tree.schemas(contract) if s.kernel.language == "triton")
+    # a comment of its own, so that each made kernel is another one: comments are no code
+    content = f"# {sorted(axes.items())} {speedup}\n{source}def kernel():\n    return None\n"
+    said = taken.kernel.model_dump(mode="json") | {
+        "entry_point": "kernel.py::kernel",
+        "sources": [{"path": "kernel.py", "content": content}],
+        "requires": {"triton": ">=3.0"},
+    }
+    if contract_id == GEMM:
+        names, attrs = ("a", "b", "out"), {"trans_b": True, "has_bias": False}
+    else:
+        names, attrs = ("input", "weight", "normalized"), {"use_model_sensitive_rmsnorm": 0}
+    point = PointSpec(
+        contract_id=contract_id,
+        axes=axes,
+        dtypes={n: (dtypes or {}).get(n, "bfloat16") if n in names else None for n in contract.tensors()},
+        attrs=attrs,
+        layout_variant_name="row_major",
+    )
+    scalars = {} if contract_id == GEMM else {"epsilon": SAMPLED_EPSILON}
+    var = next(n for n in contract.var_axes if n in axes)
+    measured = {} if speedup is None else {"speedup": speedup, "accuracy": "passed", "microseconds": 1.0}
+    rows = [{"axes": {var: size}, "scalars": scalars} | measured for size in at or [axes[var]]]
+    schema = contract.narrow(point, workloads=rows, kernel=KernelSpec.model_validate(said))
+    return f"made/{schema.name}/{schema.kernel.content_hash[:16]}.json", schema
+
+
+def hold_made(tree, monkeypatch, contract_id, schemas):
+    monkeypatch.setattr(tree.lookup, "schemas_of", lambda held: (list(schemas), 0))
+    monkeypatch.setitem(tree.read, contract_id, list(schemas))
+    monkeypatch.setattr(tree, "held", {})
+
+
+def gemm_row(n=46080, k=6144, **more):
+    dtypes = {"a": "bfloat16", "b": "bfloat16", "out": "bfloat16"}
+    attrs = {"trans_b": True, "has_bias": False}
+    row = {"contract": GEMM, "axes": {"m": 48, "n": n, "k": k}, "dtypes": dtypes, "attrs": attrs}
+    return row | {"layout": "row_major", "status": "no_workload"} | more
+
+
+def test_kernels_of_another_size_are_ranked_by_how_far_and_how_fast_they_are(tree, monkeypatch):
+    def of(n, speedup, k=6144, **more):
+        return made(tree, GEMM, {"m": 64, "n": n, "k": k}, speedup, **more)
+
+    wanted_row = gemm_row()
+    contract = tree.contract(GEMM)
+    near = of(50016, 1.8, source='"""Tuned at n=50016."""\n# and k = 6144 for 46080\n')
+    far_and_fast = of(19360, 3.0)
+    slower = of(25008, 1.2)
+    beyond = of(4096, 1.4, k=1536)
+    # none of these is one to try: each writes its own size, or passed nowhere near these sizes, or not fast enough
+    guarded = of(50000, 9.0, source="GUARD = 50000\n")
+    said_in_a_string = of(48000, 9.0, source="WHY = 'n == 48000 only'\n")
+    one_size_of_m = of(46000, 9.0, at=[256])
+    no_faster = of(46592, 1.0)
+    everything = [beyond, slower, far_and_fast, near, guarded, said_in_a_string, one_size_of_m, no_faster]
+    hold_made(tree, monkeypatch, GEMM, everything)
+    point = candidates.point_of(tree, wanted_row)
+    got = [path for path, _, _ in candidates.neighbours(tree, contract, point)]
+    assert got == [near[0], far_and_fast[0], slower[0]]
+    assert [p for p, _, _ in candidates.neighbours(tree, contract, point, most=5)] == [*got, beyond[0]]
+    assert [p for p, _, _ in candidates.neighbours(tree, contract, point, most=1)] == [near[0]]
+    measure, tries, others = candidates.classify(tree, [wanted_scalars(point)])
+    assert (measure, others) == ([], [])
+    assert [row["from"] for row in tries] == got
+    assert [row["nearby"] for row in tries][0] == [{"axes": {"m": 64}, "speedup": 1.8}]
+
+
+def wanted_scalars(point, **scalars):
+    return {"point": point, "scalars": scalars, "calls": 1, "source": "test", "covers": []}
+
+
+def recorded(op, shapes, correlation, scalars=()):
+    """A launch as the profiler records its operator: tensors in the first places, then the scalars."""
+    args = [{"position": i, "shape": list(shape), "dtype": "BFloat16"} for i, shape in enumerate(shapes)]
+    args += [{"position": i, "value": value, "dtype": "Scalar"} for i, value in scalars]
+    return {"op": op, "level": 0, "trace": "t", "correlation": correlation, "args": args}
+
+
+def asked(op, contract_id, correlation, points):
+    """An item's entry of the contracts that take a launch."""
+    launched = [{"op": op, "trace": "t", "correlation": correlation}]
+    taken = [
+        {
+            "contract_id": contract_id,
+            "points": [{"axes": a, "attrs": b, "mappings": [c]} for a, b, c in points],
+        }
+    ]
+    return {"op": op, "from": launched, "taken": taken}
+
+
+def diagnosed(tmp_path, row, items, covers):
+    """A checked question and the evidence its items are in."""
+    evidence = tmp_path / "evidence"
+    (evidence / "items").mkdir(parents=True)
+    for name, item in items.items():
+        (evidence / "items" / f"{name}.json").write_text(json.dumps({"id": name} | item))
+    (evidence / "route_attributes.json").write_text('{"routes": []}')
+    reviewed = tmp_path / "decode" / "reviewed.json"
+    reviewed.parent.mkdir()
+    question = {"id": "Q1", "verdict": "points_missing", "covers": covers, "originals": [{"points": [row]}]}
+    reviewed.write_text(json.dumps({"questions": [question]}))
+    return reviewed, str(evidence)
+
+
+def norm_item(correlation, epsilons):
+    """An item whose RMSNorm launches passed these values of epsilon, one launch each."""
+    op, attrs = "aiter::rmsnorm2d_fwd", {"use_model_sensitive_rmsnorm": "0"}
+    maps = {"params": {"0": "input", "1": "weight"}, "transposed": []}
+    records, entries = [], []
+    for number, epsilon in enumerate(epsilons, correlation):
+        said = [] if epsilon is None else [(2, epsilon)]
+        records.append(recorded(op, [(48, 6144), (6144,)], number, said))
+        entries.append(asked(op, NORM, number, [({"n_tokens": 48, "hidden_size": 6144}, attrs, maps)]))
+    return {"native_args": records, "contracts": entries}
+
+
+def norm_row():
+    dtypes = {"input": "bfloat16", "weight": "bfloat16", "normalized": "bfloat16"}
+    row = {"contract": NORM, "axes": {"n_tokens": 48, "hidden_size": 6144}, "dtypes": dtypes}
+    return row | {"attrs": {"use_model_sensitive_rmsnorm": 0}, "layout": "row_major", "status": "no_workload"}
+
+
+def test_the_plan_holds_the_epsilon_the_sample_passed_and_not_the_contracts(tree, monkeypatch, tmp_path):
+    from discover import trusted_tree
+    from discover.supplement import measure
+
+    contract = tree.contract(NORM)
+    assert contract.inputs["epsilon"].default == 1e-6
+    hold_made(tree, monkeypatch, NORM, [made(tree, NORM, {"n_tokens": 64, "hidden_size": 6144}, 1.3)])
+    reviewed, evidence = diagnosed(
+        tmp_path, norm_row(), {"h1": norm_item(1, ["1.0000000000000001e-05"])}, ["h1"]
+    )
+    monkeypatch.setattr(candidates, "Tree", lambda _: tree)
+    monkeypatch.setattr(trusted_tree, "declare", lambda *_: None)
+    listing = tmp_path / "list"
+    candidates.main(["--tree", str(REPO), "--out", str(listing), "--reviewed", f"{reviewed}={evidence}"])
+    [row] = json.loads((listing / "measure.json").read_text())["try"]
+    assert row["scalars"] == {"epsilon": SAMPLED_EPSILON}
+    plan = measure.freeze(listing / "measure.json", REPO, tmp_path / "plan")
+    [entry] = plan["entries"]
+    held = json.loads((tmp_path / "plan/schemas" / entry["schema"]).read_text())
+    assert [w["scalars"] for w in held["workloads"]] == [{"epsilon": SAMPLED_EPSILON}]
+
+
+@pytest.mark.parametrize(
+    "epsilons, why",
+    [([None], "epsilon (no value)"), (["1e-05", "1e-06"], "epsilon (several values)")],
+)
+def test_a_scalar_the_sample_does_not_give_as_one_value_is_no_key(tree, monkeypatch, tmp_path, epsilons, why):
+    hold_made(tree, monkeypatch, NORM, [made(tree, NORM, {"n_tokens": 64, "hidden_size": 6144}, 1.3)])
+    reviewed, evidence = diagnosed(tmp_path, norm_row(), {"h1": norm_item(1, epsilons)}, ["h1"])
+    wanted = list(candidates.from_reviewed(tree, reviewed, evidence, []))
+    measure, tries, others = candidates.classify(tree, wanted)
+    assert (measure, tries) == ([], [])
+    assert [one["tier"] for one in others] == ["unkeyed"] and why in others[0]["why"]
+
+
+def test_an_unmeasured_kernel_written_for_another_epsilon_is_not_measured(tree, monkeypatch, tmp_path):
+    def held(epsilon):
+        path, schema = made(tree, NORM, {"n_tokens": 48, "hidden_size": 6144}, None)
+        rows = tuple(w.model_copy(update={"scalars": {"epsilon": epsilon}}) for w in schema.workloads)
+        return path, schema.model_copy(update={"workloads": rows})
+
+    reviewed, evidence = diagnosed(tmp_path, norm_row(), {"h1": norm_item(1, ["1e-05"])}, ["h1"])
+    for epsilon, listed, tiers in ((SAMPLED_EPSILON, 1, []), (1e-6, 0, ["other_scalars"])):
+        hold_made(tree, monkeypatch, NORM, [held(epsilon)])
+        wanted = list(candidates.from_reviewed(tree, reviewed, evidence, []))
+        measure, tries, others = candidates.classify(tree, wanted)
+        assert (len(measure), tries, [one["tier"] for one in others]) == (listed, [], tiers)
+
+
+def gemm_item(correlation, n, k, attrs=None, dtype="BFloat16"):
+    """An item with one gemm launch; the listing also gives the reading with a and b swapped, as the packs do."""
+    op, said = "aiter::gemm_a16w16", attrs or {"trans_b": "True", "has_bias": "False"}
+    record = recorded(op, [(48, k), (n, k)], correlation)
+    record["args"][0]["dtype"] = dtype
+    ours = ({"m": 48, "n": n, "k": k}, said, {"params": {"0": "a", "1": "b"}, "transposed": []})
+    swapped = ({"m": n, "n": 48, "k": k}, said, {"params": {"1": "a", "0": "b"}, "transposed": []})
+    return {"native_args": [record], "contracts": [asked(op, GEMM, correlation, [ours, swapped])]}
+
+
+def test_every_shape_the_sample_called_the_contract_with_is_a_point(tree, monkeypatch, tmp_path):
+    hold_made(tree, monkeypatch, GEMM, [made(tree, GEMM, {"m": 64, "n": 50016, "k": 6144}, 1.8)])
+    items = {
+        "h1": gemm_item(1, 46080, 6144),
+        "h2": gemm_item(2, 6144, 6144),
+        "h3": gemm_item(3, 6144, 23040),
+        "h4": gemm_item(4, 6656, 6144, attrs={"trans_b": "False", "has_bias": "False"}),
+        "h5": gemm_item(5, 4096, 6144, dtype="Half"),
+        "h6": gemm_item(6, 2048, 6144),
+    }
+    # h6 is not among what the question covers
+    reviewed, evidence = diagnosed(tmp_path, gemm_row(), items, ["h1", "h2", "h3", "h4", "h5"])
+    wanted = list(candidates.from_reviewed(tree, reviewed, evidence, []))
+    assert [(w["point"].axes["n"], w["point"].axes["k"], w["covers"]) for w in wanted] == [
+        (46080, 6144, ["h1"]),
+        (6144, 6144, ["h2"]),
+        (6144, 23040, ["h3"]),
+        (4096, 6144, ["h5"]),
+    ]
+    measure, tries, others = candidates.classify(tree, wanted)
+    assert [(row["axes"]["n"], row["axes"]["k"]) for row in tries] == [
+        (46080, 6144),
+        (6144, 6144),
+        (6144, 23040),
+    ]
+    assert [(one["axes"]["n"], one["tier"]) for one in others] == [(4096, "unkeyed")]
+    assert "a is float16" in others[0]["why"]
+    # what the sample launched for a shape is what that shape's own launches were
+    assert [w["records"][0]["correlation"] for w in wanted] == [1, 2, 3, 5]

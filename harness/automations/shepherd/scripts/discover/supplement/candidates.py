@@ -12,22 +12,33 @@ fallbacks for a missing point are only counted. Every status is read from --tree
     served   a schema of the tree serves the point
     measure  (A) a compiled kernel sits at the point and is not measured: its schema file is measured
     try      (B) no kernel sits at the point, and the kernel of a neighbouring point may serve it: the same contract,
-             attributes and layout, and either one input dtype or one constant axis apart and passing at these
-             sizes, or the same key and passing at sizes within a factor of 2 per axis. A schema file for it, with
-             no measurement, is written below NEW_DIR/schemas
+             attributes and layout, and either
+               - the same constant axes and passing near these sizes (within a factor of 2 per variable axis), or
+                 one input dtype apart and passing at these sizes: all of them;
+               - the same dtypes, other constant axes, no code that writes its own value of them, and passing near
+                 these sizes: the --neighbours first, ranked by how far its sizes are (in doublings, all axes) less
+                 the doublings of speed it was measured to give at the nearest sizes.
+             A schema file for each, with no measurement, is written below NEW_DIR/schemas
     faster   a kernel is measured at the point and is too slow
     write    none of these: a kernel has to be written
-    unkeyed  what the sample holds does not give the contract's key
+    unkeyed  what the sample holds does not give the contract's key, or a scalar its call passed
+
+A checked question stands for every call its items hold, so each shape the sample called the contract with in the same
+way is a point of its own. Scalars are those the sample's calls passed, never the contract's defaults.
 
 What gets measured is decided by measuring: this list only says what is worth a card.
 """
 
 import argparse
+import ast
 import collections
 import importlib.util
+import inspect
 import json
 import math
+import re
 import sys
+import textwrap
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[2]
@@ -42,6 +53,8 @@ MISSING = ("no_schema", "no_workload", "no_point_same_precision", "not_measured"
 NO_KERNEL = ("no_schema", "no_workload", "no_point_same_precision")
 # questions whose call AKLR's plugin already asks about: a measured point is all it takes to serve it
 WIRED = ("points_missing", "declined")
+# kernels of another size tried at a point, at most
+NEIGHBOURS = 3
 
 
 def checker():
@@ -121,73 +134,199 @@ def var_axes(contract, point):
 
 
 def apart(tree, contract, schema, point):
-    """What makes the schema's key differ from the point's, or None where it is no neighbour at all."""
+    """([input dtypes], [constant axes]) in which the schema's key differs from the point's, each as "name: theirs ->
+    ours", or None where it is no neighbour at all."""
     rows = var_axes(contract, point)
     if list(rows) != list(schema.var_axes):
         return None
     theirs = schema.point(rows)
     if theirs.attrs != point.attrs or theirs.layout_variant_name != point.layout_variant_name:
         return None
-    diffs = [f"{n}: {theirs.dtypes[n]} -> {d}" for n, d in point.dtypes.items() if theirs.dtypes[n] != d]
-    diffs += [
+    dtypes = [f"{n}: {theirs.dtypes[n]} -> {d}" for n, d in point.dtypes.items() if theirs.dtypes[n] != d]
+    sizes = [
         f"{n}: {theirs.axes[n]} -> {v}"
         for n, v in point.axes.items()
         if n not in rows and theirs.axes[n] != v
     ]
-    return diffs
+    return dtypes, sizes
 
 
-def covers(contract, schema, diffs, rows):
-    """Whether what the schema has passing speaks for these sizes of the variable axes."""
-    passing = [w for w in schema.workloads if qualified(w)]
-    if diffs:
-        return any(all(w.axes[n] == v for n, v in rows.items()) for w in passing)
-    for w in passing:
+def nearest(schema, rows):
+    """(how far in doublings, the workload) of the passing workload nearest these sizes of the variable axes, within a
+    factor of 2 per axis and 4 in all; None where the schema has none so near."""
+    near = []
+    for w in (w for w in schema.workloads if qualified(w)):
         far = [abs(math.log2(v / w.axes[n])) for n, v in rows.items() if v and w.axes[n]]
         if len(far) == len(rows) and max(far, default=0) <= starts.PER_AXIS and sum(far) <= starts.IN_ALL:
-            return True
+            near.append((sum(far), -w.speedup, len(near), w))
+    if not near:
+        return None
+    far, _, _, workload = min(near)
+    return far, workload
+
+
+def writes(kernel, value):
+    """Whether the kernel's code writes the number itself, so that it is of that size only. Comments, docstrings and
+    numbers inside names do not count."""
+    said = re.compile(rf"(?<![\w.]){value}[uUlL]*(?![\w.])")
+    for source in kernel.sources:
+        try:
+            tree = ast.parse(source.content)
+        except (SyntaxError, ValueError):  # not Python: HIP
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source.content, flags=re.S)
+            if said.search(code):
+                return True
+            continue
+        texts = {
+            id(n.value)
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or id(node) in texts:
+                continue
+            if type(node.value) is int and node.value == value:
+                return True
+            if isinstance(node.value, str) and said.search(node.value):
+                return True
     return False
 
 
-def neighbours(tree, contract, point):
-    """[(path, schema, what differs)] of the kernels worth trying at the point, each kernel once, the same
-    hardware's schema with the most passing workloads first."""
-    found = []
+def neighbours(tree, contract, point, most=NEIGHBOURS):
+    """[(path, schema, what differs)] of the kernels worth trying at the point, each kernel once: first those of the
+    point's constant axes, the same hardware's schema with the most passing workloads first, then at most ``most`` of
+    other sizes, the best ranked first."""
+    rows = var_axes(contract, point)
+    found, sized = [], []
     for path, schema in tree.schemas(contract):
-        diffs = apart(tree, contract, schema, point)
-        if diffs is None or len(diffs) > 1 or not covers(contract, schema, diffs, var_axes(contract, point)):
+        if (differs := apart(tree, contract, schema, point)) is None:
             continue
-        found.append((path, schema, diffs))
+        dtypes, sizes = differs
+        if not sizes:
+            if len(dtypes) > 1:
+                continue
+            passing = [w for w in schema.workloads if qualified(w)]
+            if dtypes and not any(all(w.axes[n] == v for n, v in rows.items()) for w in passing):
+                continue
+            if not dtypes and nearest(schema, rows) is None:
+                continue
+            found.append((path, schema, dtypes))
+        elif not dtypes and (near := nearest(schema, rows)):
+            theirs = schema.point(rows).axes
+            pairs = [(theirs[n], v) for n, v in point.axes.items() if n not in rows and theirs[n] != v]
+            if not all(a > 0 and b > 0 for a, b in pairs) or any(writes(schema.kernel, a) for a, _ in pairs):
+                continue
+            far, workload = near
+            rank = far + sum(abs(math.log2(a / b)) for a, b in pairs) - math.log2(workload.speedup)
+            sized.append((rank, path, schema, sizes))
     once = {}
-    for path, schema, diffs in sorted(found, key=lambda x: (len(x[2]), -sum(map(qualified, x[1].workloads)))):
-        once.setdefault(schema.kernel.content_hash, (path, schema, diffs))
-    return list(once.values())
+    for path, schema, differs in sorted(
+        found, key=lambda x: (len(x[2]), -sum(map(qualified, x[1].workloads)))
+    ):
+        once.setdefault(schema.kernel.content_hash, (path, schema, differs))
+    others = {}
+    for _, path, schema, differs in sorted(sized, key=lambda x: x[:2]):
+        if schema.kernel.content_hash not in once and len(others) < most:
+            others.setdefault(schema.kernel.content_hash, (path, schema, differs))
+    return [*once.values(), *others.values()]
 
 
-def unmeasured_at(tree, contract, point):
-    """The schema files that hold the point with no measurement."""
+def unmeasured_at(tree, contract, point, workload):
+    """([the schema files that hold the point with no measurement, in rows written for the workload's scalars], [the
+    scalars the other unmeasured rows there are written for])."""
     codec = tree.held[contract.contract_id].codec
     wanted = codec.match_key(codec.to_fast_key(point))
-    out = []
+    held, elsewhere = [], []
     for path, schema in tree.schemas(contract):
-        for w in schema.workloads:
-            here = codec.match_key(codec.to_fast_key(schema.point(w.axes)))
-            if here == wanted and w.speedup is None and w.accuracy != "failed":
-                out.append(path)
-                break
-    return out
+        rows = [
+            w
+            for w in schema.workloads
+            if codec.match_key(codec.to_fast_key(schema.point(w.axes))) == wanted
+            and w.speedup is None
+            and w.accuracy != "failed"
+        ]
+        if any(dict(w.scalars) == dict(workload.scalars) for w in rows):
+            held.append(path)
+        else:
+            elsewhere += [dict(w.scalars) for w in rows]
+    return held, elsewhere
+
+
+def passed_scalars(contract):
+    """{operator function: {argument position or keyword: scalar}}: how the contract's Baseline hands its scalars to
+    the operators it calls, read from its source."""
+    from aklr.core.contract.spec import TensorSpec
+
+    scalars = {n for n, s in contract.inputs.items() if not isinstance(s, TensorSpec)}
+    try:
+        source = textwrap.dedent(inspect.getsource(type(contract.baseline)))
+    except (OSError, TypeError):
+        return {}
+    found = collections.defaultdict(dict)
+    for call in ast.walk(ast.parse(source)):
+        if not isinstance(call, ast.Call):
+            continue
+        name = getattr(call.func, "attr", getattr(call.func, "id", None))
+        positional = []
+        for value in call.args:
+            if isinstance(value, ast.Starred):
+                break  # what follows has no position of its own
+            positional.append(value)
+        for where, value in [*enumerate(positional), *((k.arg, k.value) for k in call.keywords)]:
+            if isinstance(value, ast.Name) and value.id in scalars:
+                found[name][where] = value.id
+    return found
+
+
+def scalar_value(spec, text):
+    """A recorded scalar as the contract's dtype reads it; ValueError where the text is not one."""
+    if spec.dtype.value == "bool":
+        if str(text) not in ("True", "False"):
+            raise ValueError(text)
+        return str(text) == "True"
+    try:
+        number = int(str(text))
+    except ValueError:
+        number = float(str(text))
+    return spec.normalize(number)
+
+
+def recorded_scalars(contract, records):
+    """{scalar: {values}} that the sample's launches were recorded to pass."""
+    passed = passed_scalars(contract)
+    found = collections.defaultdict(set)
+    for record in records:
+        where = passed.get(str(record.get("op") or "").rpartition("::")[2], {})
+        for arg in record.get("args") or []:
+            if arg.get("shape") or arg.get("value") is None:
+                continue
+            name = arg.get("param") if arg.get("param") in where.values() else where.get(arg.get("position"))
+            if name is None:
+                continue
+            try:
+                found[name].add(scalar_value(contract.inputs[name], arg["value"]))
+            except ValueError:
+                continue
+    return dict(found)
 
 
 def workload_at(contract, point, given):
-    """The point's workload with the scalars the call gave, the contract's defaults for the others."""
+    """The point's workload with the scalars the sample's calls passed. ``given``: {scalar: {values}}. A scalar they do
+    not give as one value raises: no default stands in for it."""
     from aklr.core.contract.spec import TensorSpec
 
-    present = {
+    present = [
         n
         for n, s in contract.inputs.items()
         if not isinstance(s, TensorSpec) and (s.present_when is None or point.attrs.get(s.present_when))
-    }
-    return contract.workload_for(point, {k: v for k, v in given.items() if k in present})
+    ]
+    if unknown := [
+        f"{n} ({'several values' if given.get(n) else 'no value'})"
+        for n in present
+        if len(given.get(n, ())) != 1
+    ]:
+        raise ValueError(f"the sample's calls do not give the scalar {', '.join(unknown)}")
+    return contract.workload_for(point, {n: next(iter(given[n])) for n in present})
 
 
 def from_records(tree, directory):
@@ -226,33 +365,92 @@ def point_of(tree, row):
     )
 
 
+def texts(mapping):
+    return {k: str(v) for k, v in mapping.items()}
+
+
+def other_dtypes(records, maps, dtypes):
+    """The arguments recorded in another dtype than ``dtypes`` says, under the mappings of their operator."""
+    found = set()
+    for op, params, _ in maps:
+        for record in records:
+            if record.get("op") != op:
+                continue
+            seen = {str(a.get("position")): a for a in record.get("args") or [] if a.get("shape")}
+            for position, name in params:
+                if position in seen and dtypes.get(name):
+                    dtype = handoff.dtype_name(seen[position].get("dtype"))
+                    if dtype != dtypes[name]:
+                        found.add(f"{name} is {dtype}")
+    return sorted(found)
+
+
+def members_of(items, row):
+    """The calls of the covered items that ask the row's contract as the listed point does: the same attributes, and
+    the arguments in the same places of the same operator. Yields (axes, item, records of those launches, [arguments
+    recorded in another dtype than the row's])."""
+    asked = []
+    for item in items:
+        for entry in item.get("contracts") or []:
+            for taken in entry.get("taken") or []:
+                if taken.get("contract_id") != row["contract"]:
+                    continue
+                for point in taken.get("points") or []:
+                    if texts(point.get("attrs") or {}) != texts(row["attrs"]):
+                        continue
+                    maps = {
+                        (
+                            entry.get("op"),
+                            tuple(sorted((m.get("params") or {}).items())),
+                            tuple(m.get("transposed") or []),
+                        )
+                        for m in point.get("mappings") or []
+                    }
+                    asked.append((item, entry, point["axes"], maps))
+    ours = set().union(*(maps for _, _, axes, maps in asked if axes == row["axes"]))
+    for item, entry, axes, maps in asked:
+        if not (matched := maps & ours):
+            continue
+        launched = {(f.get("trace"), f.get("correlation")) for f in entry.get("from") or []}
+        recorded = item.get("native_args") or []
+        records = [r for r in recorded if (r.get("trace"), r.get("correlation")) in launched]
+        yield axes, str(item.get("id")), records, other_dtypes(records, matched, row["dtypes"])
+
+
 def from_reviewed(tree, reviewed, evidence, left):
-    """Wanted points of checked questions. A question whose call site no route asks about is left to ``left``."""
+    """Wanted points of checked questions: every shape the items of a question called a listed contract with. A question
+    whose call site no route asks about is left to ``left``."""
     for question in json.loads(Path(reviewed).read_text())["questions"]:
-        answers = question.get("originals") or []
-        rows = [r for one in answers for r in one.get("points") or [] if r.get("status") in MISSING]
-        if not rows:
+        listed = [r for one in question.get("originals") or [] for r in one.get("points") or []]
+        if not listed:
             continue
         label = f"{Path(reviewed).parent.name}:{question.get('id')}"
         if question.get("verdict") not in WIRED:
-            left.append(
-                {"source": label, "points": len(rows), "why": "not wired: a measurement alone serves nothing"}
-            )
+            if missing := [r for r in listed if r.get("status") in MISSING]:
+                why = "not wired: a measurement alone serves nothing"
+                left.append({"source": label, "points": len(missing), "why": why})
             continue
-        given = {}
-        for one in answers:
-            for name, value in ((one.get("takeover") or {}).get("params") or {}).items():
-                if isinstance(value, dict) and type(value.get("value")) in (int, float, bool):
-                    given[name] = value["value"]
-        for row in rows:
-            yield {
-                "point": point_of(tree, row),
-                "scalars": given,
-                "calls": None,
-                "source": label,
-                "covers": question.get("covers") or [],
-                "evidence": evidence,
-            }
+        covers = question.get("covers") or []
+        items = list(handoff.items_of(evidence, covers))
+        for row in listed:
+            members = list(members_of(items, row))
+            if not any(axes == row["axes"] for axes, *_ in members):
+                # no item says which call asked for it: all that the question covers speak for it
+                members.append((row["axes"], None, handoff.records_of(evidence, covers), []))
+            for axes, item, records, others in members:
+                point = point_of(tree, row | {"axes": axes})
+                why = (
+                    f"its call has other dtypes than the listed point: {', '.join(others)}" if others else ""
+                )
+                yield {
+                    "point": point,
+                    "scalars": recorded_scalars(tree.contract(row["contract"]), records),
+                    "calls": None,
+                    "source": label,
+                    "covers": [item] if item else covers,
+                    "records": records,
+                    "unkeyed": why,
+                }
 
 
 def native_by_contract(evidence):
@@ -284,16 +482,27 @@ def unkeyed(evidence):
     ]
 
 
-def classify(tree, wanted):
+def as_sets(scalars):
+    """{scalar: {values}}, from that or from the values of one call."""
+    return {n: set(v) if isinstance(v, (set, frozenset)) else {v} for n, v in scalars.items()}
+
+
+def classify(tree, wanted, most=NEIGHBOURS):
     """(measure rows, try rows, the others) for the wanted points, each point once."""
     merged = {}
     for one in wanted:
         key = (one["point"].contract_id, one["point"].key())
+        one = one | {"scalars": as_sets(one["scalars"])}
         if key not in merged:
             merged[key] = one | {"sources": [one["source"]]}
-        else:
-            merged[key]["sources"] = sorted({*merged[key]["sources"], one["source"]})
-            merged[key]["covers"] = merged[key]["covers"] or one["covers"]
+            continue
+        held = merged[key]
+        held["sources"] = sorted({*held["sources"], one["source"]})
+        held["covers"] = sorted({*held["covers"], *one["covers"]})
+        held["records"] = [*held.get("records", []), *one.get("records", [])]
+        held["unkeyed"] = held.get("unkeyed") or one.get("unkeyed")
+        for name, values in one["scalars"].items():
+            held["scalars"][name] = held["scalars"].get(name, set()) | values
     measure, tries, others = [], {}, []
     for one in merged.values():
         point = one["point"]
@@ -308,23 +517,33 @@ def classify(tree, wanted):
             "calls": one["calls"],
         }
         try:
+            if one.get("unkeyed"):
+                raise ValueError(one["unkeyed"])
             contract.check_point(point)
             if not contract.domain.contains(point):
                 raise ValueError("outside the contract's domain")
             found = tree.status(contract, point)
-            workload = workload_at(contract, point, one["scalars"])
+            status = found["status"]
             said["var_axes"] = list(var_axes(contract, point))
+            # a served point or one that only needs another kernel is not run: its scalars decide nothing
+            if status == "not_measured" or status in NO_KERNEL:
+                workload = workload_at(contract, point, one["scalars"])
+                said["scalars"] = dict(workload.scalars)
         except ValueError as error:
             others.append(said | {"tier": "unkeyed", "why": str(error)[:200]})
             continue
-        status = found["status"]
         if status == "usable":
             others.append(said | {"tier": "served", "why": f"served by {found['name']}"})
         elif status == "not_measured":
-            measure.append(said | {"schemas": unmeasured_at(tree, contract, point), "one": one})
+            schemas, elsewhere = unmeasured_at(tree, contract, point, workload)
+            if schemas:
+                measure.append(said | {"schemas": schemas, "one": one})
+            else:
+                why = f"the unmeasured rows there are written for other scalars: {elsewhere}"
+                others.append(said | {"tier": "other_scalars", "why": why[:200]})
         elif status == "not_qualified":
             others.append(said | {"tier": "faster", "why": f"measured {found.get('speedup')}"})
-        elif status in NO_KERNEL and (near := neighbours(tree, contract, point)):
+        elif status in NO_KERNEL and (near := neighbours(tree, contract, point, most)):
             pinned = {n: v for n, v in point.axes.items() if n not in var_axes(contract, point)}
             fixed = json.dumps([pinned, said["dtypes"], point.attrs, said["layout"]], sort_keys=True)
             for path, schema, diffs in near:
@@ -332,10 +551,12 @@ def classify(tree, wanted):
                 row = tries.setdefault(
                     group,
                     said | {"axes": pinned, "from": path, "differs": diffs, "kernel": schema.kernel, "rows": [],
-                            "point": point, "one": one, "sources": []},
+                            "point": point, "one": one, "sources": [], "nearby": []},
                 )  # fmt: skip
                 row["rows"].append(workload)
                 row["sources"] = sorted({*row["sources"], *one["sources"]})
+                if beside := nearest(schema, var_axes(contract, point)):
+                    row["nearby"].append({"axes": dict(beside[1].axes), "speedup": beside[1].speedup})
         elif status in NO_KERNEL:
             others.append(said | {"tier": "write", "why": f"{status}, and no neighbouring kernel"})
         else:
@@ -361,8 +582,8 @@ def write_schema(tree, out, row):
 def native_of(row, evidence_of):
     """What the sample launched for the point, for the check that the contract's Baseline runs the same."""
     one = row.pop("one")
-    if one["covers"] and one.get("evidence"):
-        records = handoff.records_of(one["evidence"], one["covers"])
+    if one.get("records"):
+        records = one["records"]
     else:
         name = row["contract"].split("@")[0]
         records = [r for by_name in evidence_of for r in by_name.get(name, [])]
@@ -378,6 +599,9 @@ def main(argv=None):
     parser.add_argument("--records", action="append", default=[])
     parser.add_argument("--reviewed", action="append", default=[], metavar="reviewed.json=EVIDENCE")
     parser.add_argument("--evidence", action="append", default=[])
+    parser.add_argument(
+        "--neighbours", type=int, default=NEIGHBOURS, help="kernels of another size tried at a point, at most"
+    )
     args = parser.parse_args(argv)
     out = Path(args.out).resolve()
     out.mkdir(parents=True)
@@ -392,7 +616,7 @@ def main(argv=None):
     for said in args.reviewed:
         reviewed, _, evidence = said.partition("=")
         wanted += from_reviewed(tree, reviewed, evidence, not_wired)
-    measure, tries, others = classify(tree, wanted)
+    measure, tries, others = classify(tree, wanted, args.neighbours)
     evidence = [*args.evidence, *(s.partition("=")[2] for s in args.reviewed if "=" in s)]
     natives = [native_by_contract(e) for e in evidence]
     for row in measure:
