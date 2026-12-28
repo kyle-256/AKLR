@@ -79,7 +79,8 @@ class Context:
     def limits(self):
         """The configuration's limits with what was added to them for this run."""
         limits = self.config["limits"]
-        for granted in self.records.run().get("grants", []):
+        run = self.records.run() if self.records.run_file.is_file() else {}  # none yet: nothing was added
+        for granted in run.get("grants", []):
             add = granted["add"]
             limits = limits | {name: limits[name] + add[name] for name in add if name != "model"}
             if "model" in add:
