@@ -344,10 +344,11 @@ class Machine:
         # the server without any change, as read before anything of one ran, and how its run was set up
         self.reference, self.set_up = None, {}
         # the radix tree core every server has to take: the sample's, else that of the run before anything was shut in
-        self.core = None
+        self.sampled_core = None
         if log := (self.job.get("sample") or {}).get("server_log"):
             found = crosscheck.tree_cores(self.path(log).read_text(errors="replace"))
-            self.core = found[0] if len(found) == 1 else None
+            self.sampled_core = found[0] if len(found) == 1 else None
+        self.core = self.sampled_core
 
     def path(self, name):
         return (self.at / name).resolve()
@@ -828,7 +829,7 @@ class Machine:
             "vram": {name: value for name, value in vram.items() if name not in ("without", "more")},
             "tree_core": {
                 "took": crosscheck.tree_cores(said),
-                "expected": self.core,
+                "expected": self.sampled_core,
                 "python_because": sorted(set(re.findall(r"Using the Python TreeCore: (.+)", said))),
             },
             "compiled": self.compiled(said),

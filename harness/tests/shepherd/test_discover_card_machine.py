@@ -307,7 +307,9 @@ def test_with_no_candidate_the_unchanged_checkout_is_run_once_shut_in(world):
         and record["vram"]["steady_gb"] == 20.0
         and "more" not in record["vram"]
     )
-    assert record["tree_core"] == {"took": ["RustUnifiedTreeCore"], "python_because": []}, record
+    # no sample's server log in this job: nothing was expected of the server, and the record says so
+    core = {"took": ["RustUnifiedTreeCore"], "expected": None, "python_because": []}
+    assert record["tree_core"] == core, record
     compiled = record["compiled"]
     assert compiled["caches"]["flydsl-runtime"] == 1 and compiled["caches"]["aklr-kernels/hip"] == 1, compiled
     assert compiled["asked_and_not_built"] == {
