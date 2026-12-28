@@ -21,9 +21,16 @@ python3 job.py --plan PLAN --tree AKLR --weights DIR --out RUNS [--deadline SECO
 exits 0 when every question that got a card ended wired, alone and together; 1 when one did not; 2 when there is no
 verdict, the installed AITER not being the sample's among the reasons.
 
-Each server runs in the environment of `--image-env` (without it, the basic variables of the job's), with the job's cards,
-the sample's own settings and what `scripts/install_aklr.sh` wrote into its `aklr.env`, taken from the job's
-environment: load that file before `job.py`, as the sampling does.
+Each server runs with the job's cards, the sample's own settings and what `scripts/install_aklr.sh` wrote into its
+`aklr.env`, taken from the job's environment: load that file before `job.py`, as the sampling does. With
+`plan.py --capture-manifest`, the sample's `capture/manifest.json`, a server also gets all the sample's server was
+launched with, AKLR's switches among it, on top of the job's whole environment, as the sampling's server has it. Once
+ready, the environment its processes were started with is held against that record: a server that has another one gets
+no request, and no server is started after it. `--image-env` gives the servers the image's environment in place of the
+job's; without either they get the basic variables of it.
+
+Each step has its own limit: a server `--ready-seconds` (3600) to be ready, the first two requests `--first-seconds`
+(600) each, every other one `--request-seconds` (900), a group's comparison of numbers 900 s and the verdicts 600 s.
 
 ## What gets a card
 

@@ -55,6 +55,8 @@ INSTALLED = (
     "AITER_JIT_DIR",
     "AKLR_COMPAT_PATCHES_STRICT",
 )
+# what the card itself sets in a server, whatever the sample's had: not held against what the sample's was launched with
+OWN = ("PYTHONPATH", "AKLR_TRACE", "AKLR_MEASURED_DIR")
 
 
 def command_of(command, arm, weights, port, python):
@@ -76,16 +78,55 @@ def command_of(command, arm, weights, port, python):
 
 
 def server_env(plan_dir, plan):
-    """What the sample's server runs in, whatever it serves."""
-    image = plan_dir / "image_env.json"
+    """What the sample's server runs in, whatever it serves: the image's environment where the plan carries it; else,
+    where it carries what the sample's server was launched with, this process's whole environment, as the sampling gives
+    its server its own; else the basic variables of it."""
+    image, sampled = plan_dir / "image_env.json", plan.get("sampled_env")
     if image.is_file():
         env = json.loads(image.read_text())
+    elif sampled is not None:
+        env = dict(os.environ)
     else:
         env = {name: os.environ[name] for name in KEPT if name in os.environ}
     env |= {name: os.environ[name] for name in (*CARDS, *INSTALLED) if name in os.environ}
     # what the launcher of the sample filled in is not a value
     env |= {k: v for k, v in (plan["server"].get("env") or {}).items() if "${" not in str(v)}
+    # the switches among them; the path of the installed checkout is each server's own
+    env |= {k: v for k, v in (sampled or {}).items() if k != "PYTHONPATH"}
     return env
+
+
+def unlike_sample(plan, group, arm, environ):
+    """The names in which ``environ``, of a process of the server, is not what the sample's server was launched with.
+    Nothing where the plan says nothing of that."""
+    if (sampled := plan.get("sampled_env")) is None:
+        return []
+    expected = {k: v for k, v in sampled.items() if k not in OWN}
+    if arm in ("N", "F"):
+        expected["AKLR_DISABLE"] = ",".join(group["contracts"])
+    differs = {name for name, value in expected.items() if environ.get(name) != value}
+    # AKLR's own switches that the sample's server did not have
+    known = (*expected, *INSTALLED, *OWN, "AKLR_SGLANG_PLUGIN", "AKLR_DISABLE")
+    differs |= {name for name in environ if name.startswith("AKLR_") and name not in known}
+    return sorted(differs)
+
+
+def env_differs(plan, group, arm, process, calls):
+    """unlike_sample of every process of the server's own group that loaded the probe, the launched one among them, as
+    the machine says each was started."""
+    pids = {process.pid} | {int(file.stem.split("-")[1]) for file in calls.glob("stacks-*.txt")}
+    differs, read = set(), 0
+    for pid in sorted(pids):
+        try:
+            if os.getpgid(pid) != process.pid:
+                continue
+            said = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace")
+        except (ProcessLookupError, FileNotFoundError):
+            continue
+        read += 1
+        environ = dict(entry.split("=", 1) for entry in said.split("\0") if "=" in entry)
+        differs |= set(unlike_sample(plan, group, arm, environ))
+    return sorted(differs) if read else ["no process of the server could be read"]
 
 
 def environment(args, plan, group, version_path, probe_config):
@@ -353,6 +394,9 @@ def drive(args, plan, said, port, facts):
             )
         for one in facts["load"]:
             answered(one)
+        # an engine may run a step on after its last answer: a server stopped in the middle of one leaves a rank one
+        # collective ahead of the others
+        settle(args, plan)
 
 
 def main(argv=None):
@@ -414,6 +458,13 @@ def main(argv=None):
         facts["fault"] = ready(process, args.port, plan["ready_timeout_s"])
         if not facts["fault"]:
             facts["ready"], facts["ready_s"] = True, round(time.monotonic() - started)
+            if plan.get("sampled_env") is not None:
+                facts["env_differs"] = env_differs(plan, group, args.arm, process, calls)
+        if facts.get("env_differs"):
+            facts["fault"] = (
+                f"the server's environment is not the sample's: {', '.join(facts['env_differs'])}"
+            )
+        elif not facts["fault"]:
             first(args, plan, said, args.port)
             drive(args, plan, said, args.port, facts)
             facts["requests_s"] = round(time.monotonic() - started) - facts["ready_s"]

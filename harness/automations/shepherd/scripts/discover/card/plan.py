@@ -231,6 +231,23 @@ def patch_questions(chain, tree, reviewed, records, readings, compared, files, t
     return questions, {n: p for n, p in patches.items() if n in carded}, servers, samples
 
 
+def sampled_env(manifest, server):
+    """The environment the sample's server was launched with, by ``manifest``, the sample's capture/manifest.json; what
+    ``server``, the one the plan serves, says of its environment has to agree with it."""
+    try:
+        env = read(manifest)["launch"]["profile"]["env"]
+        if not env or not all(isinstance(value, str) for value in env.values()):
+            raise ValueError("no names and values")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise SystemExit(
+            f"{manifest} does not say what the sample's server was launched with: {error!r}"
+        ) from None
+    said = {k: str(v) for k, v in ((server or {}).get("env") or {}).items() if "${" not in str(v)}
+    if other := sorted(name for name, value in said.items() if env.get(name) != value):
+        raise SystemExit(f"{manifest} is of another server than the plan serves: {', '.join(other)}")
+    return env
+
+
 def one_aiter(samples):
     """The commit of the one AITER the plan's samples ran, at its longest."""
     longest = max(samples, key=len)
@@ -399,6 +416,11 @@ def main(argv=None):
     parser.add_argument("--every", type=int, default=7)
     parser.add_argument("--compared", type=int, default=6)
     parser.add_argument("--first-seconds", type=float, default=600.0)
+    parser.add_argument("--request-seconds", type=float, default=900.0)
+    parser.add_argument("--ready-seconds", type=float, default=3600.0)
+    parser.add_argument(
+        "--capture-manifest", type=Path, metavar="FILE", help="the sample's capture/manifest.json"
+    )
     parser.add_argument("--collective", action="append", default=[], metavar="module.Class.method")
     args = parser.parse_args(argv)
     if args.every < 1 or args.compared < 1:
@@ -444,6 +466,9 @@ def main(argv=None):
         raise SystemExit("no server to run: give --server, a case.json of the sample")
     if groups and not samples:
         raise SystemExit("the server's case.json does not say which AITER the sample ran")
+    launched = None
+    if args.capture_manifest and groups:
+        launched = sampled_env(args.capture_manifest, servers[0])
     out = args.out.resolve()
     (out / "patches").mkdir(parents=True)
     for name, patch in patches.items():
@@ -464,6 +489,8 @@ def main(argv=None):
         "trial": args.trial,
         "base": base,
         "server": servers[0] if servers else None,
+        # what the sample's server was launched with: each server gets it, and is stopped where it did not (serve.py)
+        "sampled_env": launched,
         # the commit of the AITER the sample ran: the card has to have that one installed (job.py)
         "aiter": one_aiter(samples) if samples else None,
         "measured": bool(args.measured),
@@ -484,9 +511,9 @@ def main(argv=None):
         "glue": args.glue,
         "settle_s": args.settle,
         "first_s": args.first_seconds,
-        "request_s": 900,
+        "request_s": args.request_seconds,
         "collectives": args.collective or list(COLLECTIVES),
-        "ready_timeout_s": 3600,
+        "ready_timeout_s": args.ready_seconds,
     }
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")
     for name, question in questions.items():

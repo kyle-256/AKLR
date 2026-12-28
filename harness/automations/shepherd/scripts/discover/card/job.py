@@ -36,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 PASSED = ("wired_native", "wired_served")
 TRIAL_DONE, TRIAL_BROKEN = 4, 5
+# the most one group's comparison of numbers, and the verdicts, are given
+SHADOW_S, JUDGE_S = 900, 600
 
 
 def said(text):
@@ -161,11 +163,15 @@ def checked(args, plan, server_env):
         code = timed(out.name, [*words, "--weights", args.weights, "--out", out, "--port", args.port], left)
         said(f"group {number} arm {arm}: exit {code}")
         facts = out / "facts.json"
-        if facts.is_file() and (comm := json.loads(facts.read_text()).get("comm")):
+        found = json.loads(facts.read_text()) if facts.is_file() else {}
+        if comm := found.get("comm"):
             said(
                 f"the collective communication did not complete: {comm['why']}; no further server is started"
             )
             stopped.append(comm["why"])
+        elif found.get("env_differs"):
+            said(f"{found['fault']}; no further server is started")
+            stopped.append(found["fault"])
         return out
 
     def check(number):
@@ -179,12 +185,12 @@ def checked(args, plan, server_env):
             shadow = serve(number, "S")
             if shadow and (trial or (shadow / "dumps").is_dir()):
                 words = ["shadow.py", "--plan", args.plan, "--run", shadow, "--device", args.device]
-                left, env = max(end - time.monotonic(), 1), server_env(args.plan, plan)
+                left, env = max(min(end - time.monotonic(), SHADOW_S), 1), server_env(args.plan, plan)
                 code = timed(f"{shadow.name} shadow", words, left, env)
                 said(f"group {number} comparison of numbers: exit {code}")
 
     def verdicts():
-        if timed("judge", ["judge.py", "--plan", args.plan, "--runs", args.out], 600):
+        if timed("judge", ["judge.py", "--plan", args.plan, "--runs", args.out], JUDGE_S):
             return None
         file = args.out / "judge.json"
         return json.loads(file.read_text()) if file.is_file() else None

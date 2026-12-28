@@ -1,6 +1,7 @@
 """The card check against a stand-in engine: real processes over HTTP and no card. The dispatcher is a stand-in too, but
 for the comparison of numbers, which runs AKLR's own dispatcher, contract and reference with a kernel in Python."""
 
+import argparse
 import hashlib
 import importlib.util
 import json
@@ -1068,10 +1069,15 @@ def test_the_server_gets_the_image_environment_of_the_plan(world):
     assert outcome == "undecided" and "differs from itself" in why, why
 
 
-def test_the_server_gets_what_the_install_wrote_down(tmp_path, monkeypatch):
+def card_serve():
     spec = importlib.util.spec_from_file_location("card_serve", CARD / "serve.py")
     serve = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(serve)
+    return serve
+
+
+def test_the_server_gets_what_the_install_wrote_down(tmp_path, monkeypatch):
+    serve = card_serve()
     (tmp_path / "image_env.json").write_text(json.dumps({"HOME": "/image"}))
     for name in serve.INSTALLED:
         monkeypatch.setenv(name, f"as installed: {name}")
@@ -1086,6 +1092,104 @@ def test_the_server_gets_what_the_install_wrote_down(tmp_path, monkeypatch):
         r"for name in (FLYDSL[A-Z_\s\\]+); do", (REPO / "scripts/install_aklr.sh").read_text()
     )
     assert set(written[1].replace("\\", " ").split()) == set(serve.INSTALLED)
+
+
+@pytest.mark.parametrize("arm", ["P", "N", "S"])
+def test_the_ranks_are_waited_for_before_a_server_is_left_to_be_stopped(tmp_path, monkeypatch, arm):
+    serve = card_serve()
+    done = []
+    monkeypatch.setattr(serve, "post", lambda *a, **k: None)
+    monkeypatch.setattr(serve, "ask", lambda port, model, prompt, *a: done.append(prompt) or {"status": 200})
+    monkeypatch.setattr(serve, "settle", lambda args, plan: done.append("waited"))
+    plan = {"server": {"command": []}, "passes": 1, "request_s": 1}
+    said = {"serial": ["one"], "load": ["two", "three"], "concurrency": 2, "max_tokens": 1}
+    serve.drive(argparse.Namespace(arm=arm, out=tmp_path), plan, said, 0, {})
+    assert done[-1] == "waited", done
+    assert ("two" in done) == (arm != "N"), done
+
+
+def test_a_server_is_held_to_what_the_sample_was_launched_with(tmp_path, monkeypatch):
+    serve = card_serve()
+    sampled = {"HF_HUB_OFFLINE": "1", "AKLR_AITER_PLUGIN": "1", "AKLR_DISABLE": "0", "PYTHONPATH": "/sampled"}
+    plan = {"server": {"env": {"HF_HUB_OFFLINE": "1"}}, "sampled_env": sampled}
+    monkeypatch.setenv("SET_ON_THE_MACHINE", "1")
+    monkeypatch.setenv("PYTHONPATH", "/job")
+    env = serve.server_env(tmp_path, plan)
+    assert (
+        env["AKLR_AITER_PLUGIN"] == "1" and env["SET_ON_THE_MACHINE"] == "1" and env["PYTHONPATH"] == "/job"
+    )
+    group = {"contracts": ["a@1", "b@1"]}
+    off = {"AKLR_DISABLE": "a@1,b@1"}
+    assert serve.unlike_sample(plan, group, "P", env) == []
+    assert serve.unlike_sample(plan, group, "N", env | off) == []
+    assert serve.unlike_sample(plan, group, "N", env) == ["AKLR_DISABLE"]
+    assert serve.unlike_sample(plan, group, "S", env | off) == ["AKLR_DISABLE"]
+    without = {name: value for name, value in env.items() if name != "AKLR_AITER_PLUGIN"}
+    assert serve.unlike_sample(plan, group, "S", without) == ["AKLR_AITER_PLUGIN"]
+    assert serve.unlike_sample(plan, group, "P", env | {"AKLR_AITER_PLUGIN": "capture"}) == [
+        "AKLR_AITER_PLUGIN"
+    ]
+    assert serve.unlike_sample(plan, group, "P", env | {"AKLR_ANOTHER": "1"}) == ["AKLR_ANOTHER"]
+    # what the card and the install set is not the sample's to say
+    assert (
+        serve.unlike_sample(plan, group, "P", env | {"AKLR_TRACE": "op", "AKLR_KERNEL_CACHE_DIR": "/c"}) == []
+    )
+    assert serve.unlike_sample(plan | {"sampled_env": None}, group, "P", {}) == []
+
+
+def manifest_of(world, env):
+    file = world / "manifest.json"
+    file.write_text(json.dumps({"launch": {"profile": {"env": env}}}))
+    return file
+
+
+LAUNCHED = {
+    "AKLR_SGLANG_PLUGIN": "1",
+    "AKLR_AITER_PLUGIN": "1",
+    "AKLR_DISABLE": "0",
+    "PYTHONPATH": "/sampled",
+}
+
+
+@pytest.mark.parametrize("plugin", ["1", "0"], ids=["as launched", "not as launched"])
+def test_a_server_that_is_not_the_samples_gets_no_request_and_none_follows(world, plugin):
+    words = ["--capture-manifest", manifest_of(world, LAUNCHED | {"AKLR_SGLANG_PLUGIN": plugin})]
+    words += ["--ready-seconds", 120, "--request-seconds", 90]
+    done, plan = planned(world, *chain_of(world, route()), words=words)
+    assert done.returncode == 0, done.stdout + done.stderr
+    held = json.loads((plan / "plan.json").read_text())
+    assert (held["ready_timeout_s"], held["request_s"], held["sampled_env"]["AKLR_AITER_PLUGIN"]) == (
+        120,
+        90,
+        "1",
+    )
+    code, said, runs = job(world, plan)
+    why = "; ".join(said["decode-q1"]["why"])
+    served = json.loads((runs / "g0-P/facts.json").read_text())
+    if plugin == "1":
+        assert (code, served["env_differs"], said["decode-q1"]["outcome"]) == (0, [], "wired_native"), why
+        assert arms(runs) == ["g0-F", "g0-N", "g0-P"]
+    else:
+        assert (code, served["env_differs"], arms(runs)) == (1, ["AKLR_SGLANG_PLUGIN"], ["g0-P"]), why
+        assert served["ready"] and "passes" not in served and "not the sample's" in why, why
+
+
+@pytest.mark.parametrize(
+    ("held", "said"),
+    [
+        ({"launch": {"profile": {"env": {"AKLR_DISABLE": "0"}}}}, "is of another server"),
+        ({"launch": {"profile": {"env": {"AKLR_DISABLE": "0", "STAND_IN_AFTER": "2"}}}}, "STAND_IN_AFTER"),
+        ({"launch": {}}, "does not say what the sample's server was launched with"),
+        ({"launch": {"profile": {"env": {}}}}, "does not say what the sample's server was launched with"),
+    ],
+    ids=["lacks a setting", "says another", "says nothing", "says nothing at all"],
+)
+def test_a_record_of_another_launch_makes_no_plan(world, held, said):
+    file = world / "manifest.json"
+    file.write_text(json.dumps(held))
+    given = chain_of(world, route(), env={"STAND_IN_AFTER": "1"})
+    done, _ = planned(world, *given, words=["--capture-manifest", file])
+    assert done.returncode != 0 and said in done.stderr, done.stdout + done.stderr
 
 
 def test_a_function_that_does_more_than_the_op_is_judged_against_the_baseline(real_world):

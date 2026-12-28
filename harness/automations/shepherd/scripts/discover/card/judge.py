@@ -308,10 +308,21 @@ def stuck(plan, runs, number):
     return None
 
 
+def unlike(plan, runs, number):
+    """Why a server of the group was not the sample's, or None."""
+    for arm in (*arms_of(plan, number), "S"):
+        facts = runs / f"g{number}-{arm}" / "facts.json"
+        if facts.is_file() and (found := json.loads(facts.read_text())).get("env_differs"):
+            return f"arm {arm}: {found['fault']}"
+    return None
+
+
 def of_group(plan, runs, number, name, question):
     """(outcome, why) of one question by the servers of one group."""
     if why := stuck(plan, runs, number):
         return COMM, [why]
+    if why := unlike(plan, runs, number):
+        return UNDECIDED, [why]
     if absent := ran(plan, runs, number):
         return UNDECIDED, [f"these arms did not run: {', '.join(absent)}"]
     arms = {arm: Run(runs / f"g{number}-{arm}") for arm in arms_of(plan, number)}
