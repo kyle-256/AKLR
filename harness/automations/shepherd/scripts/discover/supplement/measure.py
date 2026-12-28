@@ -24,7 +24,8 @@ asks the same check first, of every entry at every size, and an entry that is no
 measured; what was found of each is in NEW_DIR/verdicts.json before the first is measured. Each of the others goes
 through two steps and stops at the first it does not pass: the errors of both against one reference
 (compare.py), and AKLR's own validation of the schema file, which measures speed and accuracy. Nothing is
-written into --tree: the schema files that pass are under NEW_DIR/accepted, and are suggestions for a person. What
+written into --tree: the schema files that pass are under NEW_DIR/accepted, each named by its result under
+"accepted", and are suggestions for a person. What
 the service gains takes a comparison of the service with and without them, which this does not do.
 """
 
@@ -478,6 +479,9 @@ def run(plan_dir, out, steps, least):
             accepted.parent.mkdir(parents=True, exist_ok=True)
             frozen = plan_dir / "schemas" / entry["schema"]
             accepted.write_text(of_these_rows(frozen, written, entry["rows"]), encoding="utf-8")
+            # the file under accepted/, where it goes in the tree, and what it holds: only these are to be copied
+            name = entry["schema"]
+            result["accepted"] = {"file": name, "tree": name, "sha256": digest(accepted)}
         # written after every entry: a job that is cut off keeps what it judged
         (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
         (out / "note.md").write_text(note(results))

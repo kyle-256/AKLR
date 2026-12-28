@@ -238,6 +238,11 @@ def judged_plan(tmp_path, **said):
 def test_what_passes_every_step_is_suggested_and_written_apart(tmp_path):
     result, asked, accepted = judged_plan(tmp_path)
     assert result["suggested"] and accepted.is_file()
+    # what is to be copied into a tree is what the result names, and nothing else found under accepted/
+    schema = accepted.relative_to(tmp_path / "out/accepted").as_posix()
+    named = {"file": schema, "tree": schema, "sha256": measure.digest(accepted)}
+    assert result["accepted"] == named
+    assert json.loads((tmp_path / "out/results.json").read_text())[0]["accepted"] == named
     assert asked == ["native", "native", "errors", "errors", "validate"]
     plan = json.loads((tmp_path / "plan/plan.json").read_text())
     assert plan["seeds"] == measure.SEEDS and plan["rules"] == measure.RULES
@@ -258,6 +263,7 @@ def test_a_refused_entry_still_has_the_errors_and_speed_of_every_size(tmp_path, 
     result, ran, accepted = judged_plan(tmp_path, **said)
     assert not result["suggested"] and why in result["why"]
     assert ran == ["native", "native", "errors", "errors", "validate"] and not accepted.exists()
+    assert "accepted" not in result
     assert [one["axes"] for one in result["errors"]] == [{"n_tokens": 8}, {"n_tokens": 16}]
     assert [w["axes"] for w in result["speed"]["workloads"]] == [{"n_tokens": 8}, {"n_tokens": 16}]
     written = (tmp_path / "out/note.md").read_text()

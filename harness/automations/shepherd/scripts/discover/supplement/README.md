@@ -77,6 +77,7 @@ is judged, and under `by_seed` those of each seed alone. Each result that is not
 `failed`: `error`, `speed`, `baseline` (the card does not find the Baseline the same) or `did_not_run` (a step gave no
 numbers). The validation measures every row of a file again, so a file under `RUN/accepted` is the frozen one with the
 new numbers in the rows whose errors were compared and in no other: what the other rows serve does not change.
+A suggested result names its file under `accepted`: the path below `RUN/accepted`, the path in the tree and the digest.
 `RUN/note.md` says errors and speed apart. The schema files
 under `RUN/accepted` go into a change of their own, and a comparison of the service with and without them is still to be
 run.
