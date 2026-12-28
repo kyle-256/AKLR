@@ -5,6 +5,7 @@ sizes and by the rules fixed beforehand. Kernels here are stand-ins on the CPU; 
 that compare them are skipped and the others run."""
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
 from discover.supplement import compare, measure  # noqa: E402
+from discover.supplement import crash as crashes  # noqa: E402
 
 SEEDS = [0, 1, 2]
 
@@ -213,6 +215,10 @@ class Steps:
         written.write_text(json.dumps({"workloads": workloads}))
         return {"exit_code": 0, "workloads": workloads}, written
 
+    def card_fault(self):
+        self.asked.append("card")
+        return ""
+
 
 def facts(tmp_path, schema, *statuses, sizes=(8, 16), also=(), refuses=()):
     """The card-less check's lines: one status for each size, and the same for each entry of ``also``. The kernels of
@@ -370,13 +376,24 @@ def test_an_entry_that_is_not_the_same_on_the_card_says_so_as_its_way(tmp_path):
     assert [one["failed"] for one in results] == ["baseline"]
 
 
+def rows_of(tmp_path):
+    """results.json of ``tmp_path/out``, which has one row for every entry of the plan and in its order."""
+    results = json.loads((tmp_path / "out/results.json").read_text())
+    entries = json.loads((tmp_path / "plan/plan.json").read_text())["entries"]
+    assert [one["schema"] for one in results] == [one["schema"] for one in entries]
+    return results
+
+
 def refused(tmp_path, steps, message):
-    """``run`` stops before anything is measured."""
+    """``run`` stops before anything is measured, and every row says why."""
     out = tmp_path / "out"
     out.mkdir()
     with pytest.raises(SystemExit, match=message):
         measure.run(tmp_path / "plan", out, steps, 1.0)
-    assert set(steps.asked) <= {"native"} and not (out / "results.json").exists()
+    assert set(steps.asked) <= {"native"}
+    results = rows_of(tmp_path)
+    assert results and all(one["failed"] == "not_measured" and not one["suggested"] for one in results)
+    assert all(re.search(message, one["why"]) for one in results)
 
 
 def none_measured(tmp_path, steps, message):
@@ -696,3 +713,223 @@ def test_a_kernel_that_is_not_taken_leaves_its_place_to_the_next_ranked(tmp_path
     for schema, why in left.items():
         said = "its kernel refuses {'n_tokens': 8}" if schema in refusing else "not needed: 2 kernels"
         assert why[0].startswith(said), why
+
+
+CRASH = {
+    "ended": "was killed by SIGABRT (exit 134)",
+    "card": ["Memory Fault Error [GPU index: 0, kernel: _gemm_xcd_kernel]"],
+    "kernels": ["_gemm_xcd_kernel"],
+}
+FOURTH = "aklr/plugins/x/impls/triton/y/4444555566667777.json"
+
+
+class Faulting(Steps):
+    """A card on which the kernels of ``faults`` crash their process, and which then says ``broken`` of itself."""
+
+    def __init__(self, tmp_path, faults, broken="", crash=CRASH, **said):
+        super().__init__(tmp_path, **said)
+        self.faults, self.broken, self.crash = faults, broken, crash
+
+    def errors(self, entry, axes):
+        if entry["schema"] in self.faults:
+            self.measured.append(entry["schema"])
+            raise crashes.CandidateFailed(crashes.told(CRASH), self.crash)
+        return super().errors(entry, axes)
+
+    def card_fault(self):
+        super().card_fault()
+        return self.broken
+
+
+def of_kernels(tmp_path, *sources):
+    """A sealed plan of one entry a source kernel given, and an empty ``out``."""
+    schemas = (SCHEMA, OTHER, THIRD, FOURTH)[: len(sources)]
+    path, _ = listed(tmp_path, schemas)
+    measure.freeze(path, tmp_path, tmp_path / "plan")
+    seal(tmp_path, facts(tmp_path, SCHEMA, "same", "same", also=schemas[1:]))
+    at = tmp_path / "plan/plan.json"
+    plan = json.loads(at.read_text())
+    for entry, source in zip(plan["entries"], sources, strict=True):
+        entry["from"] = f"taken/{source}.json"
+    at.write_text(json.dumps(plan))
+    (tmp_path / "out").mkdir()
+
+
+def test_a_kernel_that_crashes_costs_its_own_entry_and_its_other_sizes_go_last(tmp_path):
+    of_kernels(tmp_path, "a", "a", "b", "b")
+    steps = Faulting(tmp_path, {SCHEMA})
+    measure.run(tmp_path / "plan", tmp_path / "out", steps, 1.0)
+    assert list(dict.fromkeys(steps.measured)) == [SCHEMA, THIRD, FOURTH, OTHER]
+    first, same, third, fourth = rows_of(tmp_path)
+    assert (first["failed"], first["suggested"], first["crash"]) == ("did_not_run", False, CRASH)
+    assert "SIGABRT (exit 134)" in first["why"] and "_gemm_xcd_kernel" in first["why"]
+    assert all(one["suggested"] for one in (same, third, fourth))
+    assert first["source_crashed"] == same["source_crashed"] == [SCHEMA]
+    assert "source_crashed" not in third and "source_crashed" not in fourth
+    assert steps.asked.count("card") == 1
+    said = (tmp_path / "out/note.md").read_text()
+    assert "## Kernels that crashed their process on the card" in said and "taken/a.json" in said
+
+
+def test_a_kernel_that_only_raises_is_no_crash(tmp_path):
+    of_kernels(tmp_path, "a", "a")
+    steps = Faulting(tmp_path, {SCHEMA}, crash=None)
+    measure.run(tmp_path / "plan", tmp_path / "out", steps, 1.0)
+    first, second = rows_of(tmp_path)
+    assert first["failed"] == "did_not_run" and second["suggested"]
+    assert "crash" not in first and "source_crashed" not in second and "card" not in steps.asked
+
+
+def test_a_crash_in_validation_did_not_run_whatever_the_errors_said(tmp_path):
+    of_kernels(tmp_path, "a")
+
+    class Dies(Steps):
+        def validate(self, entry, index):
+            raise crashes.CandidateFailed(crashes.told(CRASH), CRASH)
+
+    measure.run(tmp_path / "plan", tmp_path / "out", Dies(tmp_path, worse=["max_abs of out: 3 over 2"]), 1.0)
+    [result] = rows_of(tmp_path)
+    assert result["failed"] == "did_not_run"
+    assert "less exact than native" in result["why"] and "SIGABRT" in result["why"]
+
+
+def test_a_card_that_fails_the_check_after_a_crash_measures_no_more(tmp_path):
+    of_kernels(tmp_path, "a", "b", "c")
+    steps = Faulting(tmp_path, {SCHEMA}, broken="in this process: RuntimeError: device lost")
+    with pytest.raises(SystemExit, match="did not pass a small check after a crash"):
+        measure.run(tmp_path / "plan", tmp_path / "out", steps, 1.0)
+    assert steps.measured == [SCHEMA] and not (tmp_path / "out/accepted").exists()
+    first, *rest = rows_of(tmp_path)
+    assert first["failed"] == "did_not_run"
+    for one in rest:
+        assert one["failed"] == "not_measured" and "device lost" in one["why"] and SCHEMA in one["why"]
+
+
+def test_a_program_cut_off_before_its_checks_are_done_has_every_row(tmp_path):
+    of_kernels(tmp_path, "a", "b")
+
+    class Cut(Steps):
+        def native(self, entry, axes):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        measure.run(tmp_path / "plan", tmp_path / "out", Cut(tmp_path), 1.0)
+    assert [one["failed"] for one in rows_of(tmp_path)] == ["not_measured", "not_measured"]
+
+
+def test_a_program_that_is_cut_off_has_a_row_for_what_it_did_not_come_to(tmp_path):
+    of_kernels(tmp_path, "a", "b", "c")
+
+    class Cut(Steps):
+        def errors(self, entry, axes):
+            if entry["schema"] == OTHER:
+                raise KeyboardInterrupt
+            return super().errors(entry, axes)
+
+    with pytest.raises(KeyboardInterrupt):
+        measure.run(tmp_path / "plan", tmp_path / "out", Cut(tmp_path), 1.0)
+    first, second, third = rows_of(tmp_path)
+    assert first["suggested"] and (tmp_path / "out/accepted" / SCHEMA).is_file()
+    for one in (second, third):
+        assert one["failed"] == "not_measured" and "did not come to this entry" in one["why"]
+
+
+def validating(tmp_path, program):
+    """A Card's validation, of which ``program`` stands in for AKLR's."""
+    (tmp_path / "tree").mkdir()
+    (tmp_path / "stand_in.py").write_text("import os, signal, sys, time\n" + program)
+    card = object.__new__(measure.Card)
+    card.out, card.root, card.device = tmp_path, tmp_path / "tree", 0
+    card.through = (sys.executable, "-B", str(tmp_path / "stand_in.py"))
+    return lambda: card.validate({"schema": "x.json"}, 0)
+
+
+FAULT = ":0:rocdevice.cpp :3905: Memory Fault Error [host: h, GPU index: 0, kernel: _gemm_xcd_kernel]"
+
+
+@pytest.mark.parametrize(
+    "program, ended",
+    [
+        (f"print({FAULT!r}, flush=True)\nos.kill(os.getpid(), signal.SIGABRT)\n", "SIGABRT (exit 134)"),
+        (f"print({FAULT!r}, flush=True)\nsys.exit(1)\n", "ended with exit 1"),
+        ("os.kill(os.getpid(), signal.SIGSEGV)\n", "SIGSEGV (exit 139)"),
+    ],
+)
+def test_a_validation_that_crashes_says_how_and_what_the_card_said(tmp_path, program, ended):
+    with pytest.raises(crashes.CandidateFailed) as stopped:
+        validating(tmp_path, program)()
+    assert ended in str(stopped.value) and ended in stopped.value.crash["ended"]
+    if "print" in program:
+        assert stopped.value.crash["kernels"] == ["_gemm_xcd_kernel"] and "Memory Fault" in str(stopped.value)
+
+
+def test_a_validation_that_does_not_end_is_ended(tmp_path, monkeypatch):
+    monkeypatch.setattr(measure, "VALIDATE_SECONDS", 1)
+    with pytest.raises(crashes.CandidateFailed, match="did not end in time"):
+        validating(tmp_path, "time.sleep(60)\n")()
+
+
+def test_a_validation_that_writes_no_report_says_what_it_said(tmp_path):
+    found, written = validating(tmp_path, "print('no such validator')\nsys.exit(2)\n")()
+    assert written is None and found == {"exit_code": 2, "workloads": [], "said": "no such validator"}
+
+
+def test_the_card_is_checked_here_and_in_a_new_process(tmp_path, monkeypatch):
+    card = object.__new__(measure.Card)
+    card.out, card.device, card.checks = tmp_path, 0, 0
+    monkeypatch.setattr(measure.crashes, "multiplies", lambda device: None)
+
+    def new_process(command, log, seconds, **options):
+        Path(log).write_text("no device\n")
+        return -6
+
+    monkeypatch.setattr(measure.crashes, "run", new_process)
+    assert card.card_fault() == "in a new process, which was killed by SIGABRT (exit 134): no device"
+
+    def broken(device):
+        raise RuntimeError("device lost")
+
+    monkeypatch.setattr(measure.crashes, "multiplies", broken)
+    assert card.card_fault() == "in this process: RuntimeError: device lost"
+
+
+def test_the_small_check_of_a_card_runs_as_a_program(tmp_path):
+    pytest.importorskip("torch")
+    assert crashes.run([sys.executable, "-B", crashes.__file__, "cpu"], tmp_path / "log", 300) == 0
+
+
+@pytest.mark.parametrize(
+    "code, said",
+    [
+        (None, "did not end in time"),
+        (-6, "was killed by SIGABRT (exit 134)"),
+        (134, "was killed by SIGABRT (exit 134)"),  # what a shell around it says of the same end
+        (139, "was killed by SIGSEGV (exit 139)"),
+        (130, "ended with exit 130"),
+        (1, "ended with exit 1"),
+    ],
+)
+def test_how_a_process_ended_is_said(code, said):
+    assert crashes.ended(code) == said
+
+
+def test_a_card_that_gives_a_wrong_product_fails_the_small_check(monkeypatch):
+    torch = pytest.importorskip("torch")
+    crashes.multiplies("cpu")
+    monkeypatch.setattr(torch.Tensor, "cpu", lambda self: self + 1)  # what comes back from the card
+    with pytest.raises(RuntimeError, match="differs from the host"):
+        crashes.multiplies("cpu")
+
+
+def test_every_row_is_there_when_the_card_cannot_even_be_set_up(tmp_path, monkeypatch):
+    of_kernels(tmp_path, "a", "b")
+    (tmp_path / "out").rmdir()
+
+    def cannot(*given):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(measure, "Card", cannot)
+    words = ["run", "--plan", str(tmp_path / "plan"), "--tree", str(tmp_path), "--image", "i@sha256:0"]
+    with pytest.raises(OSError, match="no space left"):
+        measure.main([*words, "--out", str(tmp_path / "out")])
+    assert [one["failed"] for one in rows_of(tmp_path)] == ["not_measured", "not_measured"]

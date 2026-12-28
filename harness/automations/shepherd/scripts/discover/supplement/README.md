@@ -92,9 +92,22 @@ cannot be read from inside it, so `--image` is what the machine was asked for, b
 
 A kernel refused by one of these three still has its errors at every size and its speed taken, so that the result says
 how far off it is. `RUN/results.json` holds, for every size, both kernels' errors pooled over the seeds, which is what
-is judged, and under `by_seed` those of each seed alone. Each result that is not suggested names which way under
-`failed`: `error`, `speed`, `baseline` (the card does not find the Baseline the same) or `did_not_run` (a step gave no
-numbers). The validation measures every row of a file again, so a file under `RUN/accepted` is the frozen one with the
+is judged, and under `by_seed` those of each seed alone.
+
+`RUN/results.json` has one row for every entry of the plan from the moment the program starts, also where it stops
+early. Each result that is not suggested names which way under `failed`: `error`, `speed`, `baseline` (the card does
+not find the Baseline the same), `did_not_run` (the kernel raised, crashed, did not end, or a step gave no numbers),
+`outrun`, or `not_measured` (nothing was measured of the entry; `why` says what kept it).
+
+The kernel of an entry runs in processes of its own: the one that computes the errors imports none of its code, and the
+validation is another one; `--through` gives words to put before each of those commands, to shut them in. A kernel that
+faults the card or does not end therefore costs its own entry. Its row then
+holds `crash`: the signal or the time limit, the lines of the GPU's runtime and the GPU kernels they name. After a
+crash the card has to give a small product right before the next entry is measured; where it does not, the program
+stops and every row left says so. The other sizes taken from the same kernel are measured after all others, and every
+row of that kernel names under `source_crashed` the schema files that crashed.
+
+The validation measures every row of a file again, so a file under `RUN/accepted` is the frozen one with the
 new numbers in the rows whose errors were compared and in no other: what the other rows serve does not change.
 A point may have several kernels to try. At each size the fastest of those that pass is the one suggested; one that is
 faster at no size fails as `outrun` and keeps its numbers. A suggested result names its file under `accepted`: the path

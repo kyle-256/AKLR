@@ -28,6 +28,11 @@ several kernels to choose from: at each size the fastest of those that pass is t
 written into --tree: the schema files suggested are under NEW_DIR/accepted, each named by its result under
 "accepted" with the sizes it won, and are suggestions for a person. What
 the service gains takes a comparison of the service with and without them, which this does not do.
+
+NEW_DIR/results.json holds one row for every entry of the plan from the start: an entry nothing measured says
+"not_measured" and why. A candidate's kernel runs in processes of its own, so one that faults the card or hangs costs its
+own entry. After such a crash the card has to pass a small check before the next entry, the other sizes taken from the
+same kernel go to the back of the line, and every row of that kernel says that it crashed (``source_crashed``).
 """
 
 import argparse
@@ -38,7 +43,7 @@ import re
 import shutil
 import subprocess
 import sys
-import traceback
+import tempfile
 from importlib.metadata import distribution
 from pathlib import Path
 
@@ -47,6 +52,8 @@ sys.path.insert(0, str(SCRIPTS))
 
 from discover.patch import baseline_check  # noqa: E402
 from discover.supplement import compare, launches  # noqa: E402
+from discover.supplement import crash as crashes  # noqa: E402
+from discover.supplement.exchange import raised_at  # noqa: E402
 
 CHECK_FILE = Path(baseline_check.__file__)
 LAUNCHES_FILE = Path(launches.__file__)
@@ -54,8 +61,13 @@ LAUNCHES_FILE = Path(launches.__file__)
 SAME = ("same", "same_by_kernels")
 SEEDS = [0, 1, 2, 3, 4]
 # why an entry is not suggested: a number above the native kernel's, or not faster by enough, or the Baseline is not what
-# the sample ran, or a step did not give its numbers, or another kernel of the same point is faster at every size
-FAILED = ("error", "speed", "baseline", "did_not_run", "outrun")
+# the sample ran, or a step did not give its numbers, or another kernel of the same point is faster at every size, or
+# nothing was measured of it
+FAILED = ("error", "speed", "baseline", "did_not_run", "outrun", "not_measured")
+# how long one validation, and the small check of the card after a crash, may take
+VALIDATE_SECONDS = 1800
+PROBE_SECONDS = 300
+NOT_REACHED = "the program did not come to this entry"
 # what a validation writes into a row of a schema file
 MEASURED = ("accuracy", "speedup", "microseconds")
 RULES = [
@@ -266,12 +278,15 @@ def seal(plan_dir, native_log, tree, image):
 
 
 class Card:
-    """The steps of one entry on a GPU, in a scratch copy of the tree."""
+    """The steps of one entry on a GPU, in a scratch copy of the tree. ``through``: words put before the command of every
+    process that imports a candidate's kernel, to shut it in; see compare.placed."""
 
-    def __init__(self, tree, plan_dir, out, device, seeds, image):
+    def __init__(self, tree, plan_dir, out, device, seeds, image, through=()):
         self.root, self.out, self.device, self.seeds = out / "tree", out, device, seeds
-        self.source, self.image = tree, image
+        self.source, self.image, self.through = tree, image, tuple(through)
         self.profiles = 0  # the captures taken, each in a file of its own
+        self.checks = 0  # the checks of the card, each with a log of its own
+        self.computed = 0  # the candidate processes started, the same
         shutil.copytree(tree, self.root, ignore=shutil.ignore_patterns(".git", "__pycache__"), symlinks=True)
         git = ["git", "-C", str(self.root), "-c", "user.name=measure", "-c", "user.email=measure@localhost"]
         # the validation takes its schema files from a repository
@@ -293,18 +308,17 @@ class Card:
         return {"aiter": aiter, "tree": git(self.source, "rev-parse", "HEAD"), "image": self.image}
 
     def baseline_call(self, entry, axes):
-        """The contract of an entry, and the arguments of one call of it at these sizes on the card."""
+        """The contract of an entry, and the arguments of one call of it at these sizes on the card. Nothing of the
+        entry's kernel is built or imported for this."""
         from aklr.core.contract.registry import ContractRegistry
-        from aklr.core.validation.validators.bench._measure._built_kernel import BuiltKernel
         from aklr.core.validation.validators.bench._measure._contract_workload import ContractWorkload
 
         path = self.root / entry["schema"]
         schema = ContractRegistry.default().parse_schema(path.read_bytes(), str(path))
         contract = ContractRegistry.default().get(schema.contract_id)
-        built = BuiltKernel.build(schema, f"cuda:{self.device}")
         workload = ContractWorkload.of(schema, axes)
         inputs = workload.draw(f"compare {self.seeds[0]}", f"cuda:{self.device}")
-        return contract, built.call(inputs, axes)
+        return contract, workload.assemble_call(inputs, f"cuda:{self.device}")
 
     def native(self, entry, axes):
         """What the Baseline check says of the contract against what the sample launched, at one size."""
@@ -323,20 +337,53 @@ class Card:
 
     def errors(self, entry, axes):
         path = self.root / entry["schema"]
-        return compare.on_card(path, axes, f"cuda:{self.device}", self.seeds, entry["coarser"])
+        with tempfile.TemporaryDirectory(dir=self.out) as scratch:
+            try:
+                return compare.on_card(
+                    self.root,
+                    path,
+                    axes,
+                    f"cuda:{self.device}",
+                    self.seeds,
+                    Path(scratch),
+                    entry["coarser"],
+                    self.through,
+                )
+            finally:  # what the candidate's process printed stays with the run
+                if (printed := Path(scratch) / "candidate.log").is_file():
+                    self.computed += 1
+                    printed.replace(self.out / f"candidate-{self.computed}.log")
 
     def validate(self, entry, index):
         """{size: (accuracy, speedup, microseconds)} as AKLR's validation measured the schema file, and the file."""
         report = self.out / "validate" / str(index)
-        command = [sys.executable, "-m", "aklr", "validate", entry["schema"], "--validators", "bench"]
+        # the validation imports the kernel too: it goes behind the same words, its report the one place it writes
+        command = compare.placed(self.through, tree=self.root, **{"in": self.root}, out=report)
+        command += [sys.executable, "-m", "aklr", "validate", entry["schema"], "--validators", "bench"]
         command += ["--devices", str(self.device), "--out", str(report)]
-        with open(self.out / f"validate-{index}.log", "w") as log:
-            code = subprocess.run(command, cwd=self.root, stdout=log, stderr=subprocess.STDOUT).returncode
+        log = self.out / f"validate-{index}.log"
+        code = crashes.run(command, log, VALIDATE_SECONDS, cwd=self.root)
         written = report / "schemas" / entry["schema"]
+        if crash := crashes.crash_of(code, log, gave=written.is_file()):
+            raise crashes.CandidateFailed(f"in AKLR's validation, {crashes.told(crash)}", crash)
         if not written.is_file():
-            return {"exit_code": code, "workloads": []}, None
+            return {"exit_code": code, "workloads": [], "said": crashes.tail(log)[-300:].strip()}, None
         workloads = json.loads(written.read_text())["workloads"]
         return {"exit_code": code, "workloads": workloads}, written
+
+    def card_fault(self):
+        """What a small product on the card says against it, in this process and in a new one; "" where it is right."""
+        try:
+            crashes.multiplies(f"cuda:{self.device}")
+        except Exception as error:
+            return f"in this process: {type(error).__name__}: {str(error)[:300]}"
+        self.checks += 1
+        log = self.out / f"card-check-{self.checks}.log"
+        command = [sys.executable, "-B", crashes.__file__, f"cuda:{self.device}"]
+        code = crashes.run(command, log, PROBE_SECONDS)
+        if code == 0:
+            return ""
+        return f"in a new process, which {crashes.ended(code)}: {crashes.tail(log)[-300:].strip()}"
 
 
 def by_launches(said, site, launched):
@@ -371,14 +418,6 @@ def of_these_rows(frozen, written, rows):
     return json.dumps(held, indent=2, ensure_ascii=False) + "\n"
 
 
-def raised_at(error):
-    """Where an error was raised, by file name: of a kernel's own assert that line is often all there is to read."""
-    frames = traceback.extract_tb(error.__traceback__)
-    if not frames:
-        return ""
-    return f" at {Path(frames[-1].filename).name}:{frames[-1].lineno} ({(frames[-1].line or '')[:200]})"
-
-
 def judge(entry, index, steps, least, native):
     """One entry's result: what each step said, and why it is not suggested where it is not: in words under "why", and
     as one of FAILED under "failed"."""
@@ -401,7 +440,13 @@ def judge(entry, index, steps, least, native):
                 refused.append(f"nothing shows that the kernel reads the finer dtype of {', '.join(unread)}")
         said["speed"], written = steps.validate(entry, index)
     except Exception as error:  # one entry that cannot run does not take the card's other entries with it
-        why = "; ".join([*refused, f"{type(error).__name__}{raised_at(error)}: {str(error)[:400]}"])
+        said_of_it, crash = f"{type(error).__name__}{raised_at(error)}: {str(error)[:400]}", None
+        if isinstance(error, crashes.CandidateFailed):  # already what the candidate's process says of itself
+            said_of_it, crash = str(error), error.crash
+        why = "; ".join([*refused, said_of_it])
+        if crash:  # it did not run through, whatever the sizes before said
+            said["crash"] = crash
+            return stop(why, "did_not_run")
         return stop(why, "error" if refused else "did_not_run")
     if refused:
         return stop("; ".join(refused), "error")
@@ -420,7 +465,10 @@ def judge(entry, index, steps, least, native):
             failed = "did_not_run"
         else:
             failed = "speed"
-        return stop(f"not passing or below {least}x at {short + missing}", failed)
+        why = f"not passing or below {least}x at {short + missing}"
+        if tail := said["speed"].get("said"):
+            why += f"; the validation wrote no report (exit {said['speed']['exit_code']}): {tail}"
+        return stop(why, failed)
     return said | {"suggested": True, "failed": "", "why": ""}, written
 
 
@@ -437,6 +485,12 @@ def note(results):
         lines.append(
             f"| {one['contract']} | {sizes} | {one['from'].rsplit('/', 1)[-1]} {one['differs']} | {result} |"
         )
+    if crashed := [one for one in results if one.get("crash")]:
+        lines += ["", "## Kernels that crashed their process on the card", ""]
+        lines += [
+            f"- {one['contract']} {one['rows']}, kernel from {one['from']}: {crashes.told(one['crash'])}"
+            for one in crashed
+        ]
     lines += ["", "## Errors against the reference, pooled over the seeds (native / this kernel)", ""]
     for one in results:
         for found in one.get("errors") or []:
@@ -528,8 +582,19 @@ def choose(plan_dir, out, judged):
         result["accepted"] = {"file": name, "tree": name, "sha256": digest(accepted), "rows": won}
 
 
-def run(plan_dir, out, steps, least):
-    plan = json.loads((plan_dir / "plan.json").read_text())
+def unmeasured(entry, native, why):
+    """The row of an entry nothing was measured of."""
+    said = {"suggested": False, "failed": "not_measured", "why": f"not measured: {why}"}
+    return described(entry, native) | said
+
+
+def put(out, results):
+    (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
+    (out / "note.md").write_text(note(results))
+
+
+def hold_to_the_plan(plan_dir, out, plan, steps):
+    """SystemExit where what is here is not what the plan was sealed with."""
     if "check" not in plan:
         raise SystemExit("the plan is not sealed: it holds no card-less check")
     for name, path in (("baseline_check_sha256", CHECK_FILE), ("launches_sha256", LAUNCHES_FILE)):
@@ -548,25 +613,55 @@ def run(plan_dir, out, steps, least):
         if here.get(name) != sealed
     ]:
         raise SystemExit("\n".join(["not what the plan was sealed for: nothing is measured", *others]))
+
+
+def run(plan_dir, out, steps, least):
+    plan = json.loads((plan_dir / "plan.json").read_text())
+    # one row an entry of the plan from the start, whatever ends the program
+    results = [unmeasured(entry, [], NOT_REACHED) for entry in plan["entries"]]
+    put(out, results)
+    try:
+        hold_to_the_plan(plan_dir, out, plan, steps)
+    except SystemExit as stopped:
+        put(out, [unmeasured(entry, [], str(stopped)) for entry in plan["entries"]])
+        raise
     native = checked_on_card(plan, steps)
     (out / "native.json").write_text(json.dumps(native, indent=1) + "\n")
     verdicts = verdicts_of(plan, native)
     (out / "verdicts.json").write_text(json.dumps(verdicts, indent=1) + "\n")
-    results, judged = [], []
+    judged, waiting = [], []
     for index, (entry, verdict) in enumerate(zip(plan["entries"], verdicts, strict=True)):
         said = [one for one in native if one["schema"] == entry["schema"]]
         if verdict["measure"]:
-            result, written = judge(entry, index, steps, least, said)
+            results[index] = unmeasured(entry, said, NOT_REACHED)
+            waiting.append((index, entry, said))
         else:
             not_same = {"suggested": False, "failed": "baseline", "why": verdict["why"]}
-            result, written = described(entry, said) | not_same, None
-        results.append(result)
+            results[index] = described(entry, said) | not_same
+    put(out, results)
+    crashed, unusable = {}, ""  # {the kernel taken: the schema files of it that crashed}
+    while waiting:
+        index, entry, said = waiting.pop(0)
+        results[index], written = judge(entry, index, steps, least, said)
         if written is not None:
-            judged.append((entry, result, written))
+            judged.append((entry, results[index], written))
+        if "crash" in results[index]:
+            crashed.setdefault(entry["from"], []).append(entry["schema"])
+            # the other sizes of a kernel that crashed are still tried, after every kernel that has not
+            waiting.sort(key=lambda one: one[1]["from"] in crashed)
+            if unusable := steps.card_fault():
+                why = f"after {entry['schema']} crashed, the card did not pass a small check, {unusable}"
+                for other, left, checked in waiting:
+                    results[other] = unmeasured(left, checked, why)
+                waiting = []
+        for one in results:
+            if one["from"] in crashed:
+                one["source_crashed"] = crashed[one["from"]]
         choose(plan_dir, out, judged)
         # written after every entry: a job that is cut off keeps what it judged
-        (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
-        (out / "note.md").write_text(note(results))
+        put(out, results)
+    if unusable:
+        raise SystemExit(f"the card did not pass a small check after a crash, {unusable}")
     if not any(verdict["measure"] for verdict in verdicts):
         whys = [verdict["why"] for verdict in verdicts[:8]]
         raise SystemExit("\n".join(["no entry is the same on the card: nothing is measured", *whys]))
@@ -591,6 +686,12 @@ def main(argv=None):
     parser.add_argument("--image", help="the image of the card's machine, by digest (seal, run)")
     parser.add_argument("--out")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument(
+        "--through",
+        default="[]",
+        help="a JSON list of words put before every command that imports a candidate's kernel, to shut it in; "
+        "{tree}, {in} and {out} in them are what it reads and the one directory it writes (run)",
+    )
     args = parser.parse_args(argv)
     needs = {
         "freeze": ("list", "tree", "out"),
@@ -610,8 +711,14 @@ def main(argv=None):
         return
     plan_dir = Path(args.plan).resolve()
     out.mkdir(parents=True)
-    seeds = json.loads((plan_dir / "plan.json").read_text())["seeds"]
-    card = Card(tree, plan_dir, out, args.device, seeds, args.image)
+    plan = json.loads((plan_dir / "plan.json").read_text())
+    # said before anything that can fail: the copy of the tree and the engine's imports come after
+    put(out, [unmeasured(entry, [], NOT_REACHED) for entry in plan["entries"]])
+    seeds = plan["seeds"]
+    through = json.loads(args.through)
+    if not (isinstance(through, list) and all(isinstance(word, str) for word in through)):
+        parser.error("--through takes a JSON list of words")
+    card = Card(tree, plan_dir, out, args.device, seeds, args.image, through)
     from aklr.core.platform.env import DEFAULT_MIN_SPEEDUP
 
     results = run(plan_dir, out, card, DEFAULT_MIN_SPEEDUP)
