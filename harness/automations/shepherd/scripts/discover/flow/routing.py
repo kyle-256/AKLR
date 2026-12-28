@@ -1,0 +1,139 @@
+"""Where one ranked question goes, from what the programs before it wrote: the ranking's list and verdict, the handoff's
+row and case, and the status of the points it lacks (supplement/candidates.py). Nothing here reads prose to decide.
+
+Only a "route" goes on to have its change written. Every other question has somewhere to go:
+
+  kernel   an implementation is missing: a kernel or a provider op. The handoff's target or the points say what of
+  measure  only a measurement is missing: a point nobody measured, or two kernels nobody compared on the same inputs
+  person   a hold, or a change that is not the program's to make (an interface of AITER, a precedent)
+  unclear  it cannot be told
+  later    nothing to do now: too small, or the tree serves it already
+"""
+
+from dataclasses import dataclass
+
+ROUTE, KERNEL, MEASURE, PERSON, UNCLEAR, LATER = "route", "kernel", "measure", "person", "unclear", "later"
+DESTINATION = {
+    KERNEL: "kernel_target",
+    MEASURE: "to_measure",
+    PERSON: "waits_for_person",
+    UNCLEAR: "cannot_judge",
+    LATER: "not_tried",
+}
+NEW_KERNEL = {"kernel", "faster_kernel"}  # of a ranked row's "needs"
+# of supplement/candidates.py's tiers
+NEEDS_WRITING, NEEDS_MEASURING = {"write", "faster"}, {"measure", "try"}
+# a verdict of the diagnosis that the ranking lists none of (section "said")
+SAID = {
+    "taken_over": (LATER, "AKLR serves it already"),
+    "aklr_direct": (LATER, "AKLR's own kernel serves it, with no contract"),
+    "fused_elsewhere": (LATER, "an AKLR fused kernel that the call reaches computes it"),
+    "new_contract": (KERNEL, "no contract takes it: a contract and a kernel have to be written"),
+    "copy_only": (LATER, "it moves data and computes nothing"),
+    "waiting": (LATER, "its launches mostly wait for other cards or the host"),
+    "undecided": (UNCLEAR, "the diagnosis could not tell"),
+}
+# handoff.py's outlets, for a question that gets no route
+OUTLETS = {
+    "aiter_provider": (KERNEL, "it takes an op in AKLR's aiter provider"),
+    "aiter_interface": (PERSON, "AITER has to open an interface"),
+    "precedent": (PERSON, "whether to write such a route is a person's call"),
+    "native_unclear": (UNCLEAR, "what the native side runs cannot be told"),
+}
+
+
+@dataclass
+class Place:
+    kind: str
+    reason: str
+    why: str
+
+    @property
+    def destination(self):
+        """ "" for a route, which goes on."""
+        return DESTINATION.get(self.kind, "")
+
+
+def held_text(holds):
+    return "; ".join(f"{name}: {said}" if said else name for name, said in holds.items())
+
+
+def missing_points(row, tiers):
+    """A question a route already asks about: what its points lack."""
+    if tiers & NEEDS_WRITING:
+        return Place(
+            KERNEL, "kernel_missing", "a point of it has no kernel that serves it, or only a slow one"
+        )
+    if tiers & NEEDS_MEASURING:
+        return Place(
+            MEASURE, "unmeasured", "a kernel sits at its points or next to them and is not measured there"
+        )
+    if tiers == {"served"}:
+        return Place(LATER, "served_by_the_tree", "the tree's schemas serve its points already")
+    return Place(UNCLEAR, "points_unkeyed", "what the sample holds does not give the keys of its points")
+
+
+def of_the_handoff(row, handed, held):
+    """A question whose call no route asks about, or whose route declines it."""
+    if not handed or not handed.get("handed_over"):
+        why = str((handed or {}).get("why") or "the handoff does not list it")
+        kind, said = OUTLETS.get((handed or {}).get("outlet"), (UNCLEAR, None))
+        return Place(
+            kind, (handed or {}).get("outlet") or "not_handed_over", f"{said}: {why}" if said else why
+        )
+    if NEW_KERNEL & set(row.get("needs") or ()):
+        return Place(KERNEL, "kernel_missing", "the call needs a route and a kernel that does not exist")
+    if held:
+        return Place(MEASURE, "compare_first", f"both kernels' errors have to be measured first: {held}")
+    return Place(ROUTE, "route", "wiring alone reaches AKLR; what serves it is found by the check")
+
+
+def place(row, handed=None, tiers=(), held=None):
+    """``row``: the ranked question with its "section". ``handed``: its row of the handoff's index. ``tiers``: the
+    statuses of its points. ``held``: what the handoff's case says the diagnosis holds its precision on."""
+    if row["section"] == "said" and (said := SAID.get(row.get("verdict"))):
+        return Place(said[0], row["verdict"], said[1])
+    if row["section"] == "hold":
+        return Place(PERSON, "held", held_text(row.get("holds") or {}) or "the ranking holds it")
+    if row["section"] == "low":
+        return Place(LATER, "low_gain", "the most it could gain is under the ranking's floor")
+    if row.get("verdict") == "points_missing":
+        return missing_points(row, set(tiers))
+    if row.get("verdict") in ("route_missing", "declined"):
+        return of_the_handoff(row, handed, held)
+    return Place(UNCLEAR, "unlisted_verdict", f"the ranking lists it with verdict {row.get('verdict')!r}")
+
+
+def after_check(row, result):
+    """``(facts, place)`` of a written change, from its row of the chain and the record of the check without a card.
+    facts: {"wiring", "numbers", "cause"}. ``place`` is None where the change goes on to the review."""
+    tests = row.get("tests") or {}
+    numbers = (result.get("numbers") or {}).get("status") or "unchecked"
+    if "taken" in (result.get("wiring"), result.get("verdict")):
+        wiring = "taken"
+    else:
+        wiring = "undecided" if result.get("verdict") == "undecided" else "not_taken"
+    cause = result.get("cause_code") or ""
+    facts = {"wiring": wiring, "numbers": numbers, "cause": cause}
+    why = str(result.get("why") or "the check gives no reason")
+    if tests.get("exit") != 0:
+        return facts, Place(UNCLEAR, "tests_failed", "the patch's tests did not pass")
+    if tests.get("doubles_unheld"):
+        said = "its tests stand in for AKLR in a way nothing held to the op's contract"
+        return facts, Place(UNCLEAR, "doubles_unheld", said)
+    if numbers == "differ":
+        return facts, Place(UNCLEAR, "wrong_numbers", why)
+    if wiring == "not_taken":
+        return facts, Place(UNCLEAR, "not_taken", why)
+    if wiring == "taken":
+        states = set(result.get("kernel_state") or ())
+        if states != {"served"}:
+            if states and states <= {"served", "not_measured"}:
+                return facts, Place(MEASURE, "unmeasured", "the route is taken and its point is not measured")
+            said = f"the route is taken and no committed kernel serves the call ({', '.join(sorted(states))})"
+            return facts, Place(KERNEL, "kernel_missing", said)
+        if numbers == "match":
+            return facts | {"cause": ""}, None
+    if cause:
+        return facts, None
+    return facts, Place(UNCLEAR, "numbers_unchecked" if wiring == "taken" else "undecided", why)
