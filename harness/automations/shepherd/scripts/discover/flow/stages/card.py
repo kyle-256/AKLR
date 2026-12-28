@@ -34,7 +34,9 @@ directory:
                              whole of it: it is not judged, and nothing else of it is written
     stopped.json             {"why", "stand_in"}, where the program stopped before its end
 
-Nothing is taken from the machine on its word but these records; this stage and the next judge them.
+Nothing is taken from the machine on its word but these records; this stage and the next judge them. A candidate is
+judged on what was looked at: where a schema file of its plan has no result or says "not_measured", or the card check
+could not decide one of its questions or never compared its numbers, it is not judged and --resume runs it again.
 """
 
 import hashlib
@@ -128,6 +130,25 @@ def stopped(machine):
     return str(said.get("why", ""))[:500] if said else ""
 
 
+# of a question of the card check: it came to no verdict, or a kernel served and its numbers were not compared
+NOT_COMPARED = ("undecided", "wired_numbers_unchecked")
+
+
+def not_compared(said):
+    """Why the card check of the card record ``said`` compared nothing for one of its questions, else ""."""
+    hit = said.get("hit")
+    evidence = hit.get("evidence") if isinstance(hit, dict) else None
+    if not isinstance(evidence, dict):
+        return ""
+    # a patch's record holds its one verdict, a measurement's one per question
+    for one in [evidence] if "outcome" in evidence else evidence.values():
+        if isinstance(one, dict) and one.get("outcome") in NOT_COMPARED:
+            why = one.get("why")
+            why = why if isinstance(why, str) else "; ".join(map(str, why or ()))
+            return f"{one['outcome']}: {why}"[:500]
+    return ""
+
+
 # why nothing was accepted, the first of these any schema file says: the reason of the candidate
 NOT_ACCEPTED = (
     ("did_not_run", "measure_did_not_run"),
@@ -172,13 +193,15 @@ def measured(plan_dir, returned, schemas):
     facts = {"measure": said}
     if faults:
         return FAILED, "measurement_record", "; ".join(faults)[:2000], facts
+    # a kernel that raised or crashed was tried and did not run; one never reached says nothing of the candidate
+    if left := len(entries) - len(results) + sum(one.get("failed") == "not_measured" for one in results):
+        why = f"{left} of {len(entries)} schema files were not measured"
+        return FAILED, "measure_incomplete", f"{why}; {whys}"[:2000] if whys else why, facts
     if digests:
         if schemas != digests:
             why = "the card record does not say B held exactly the accepted files"
             return FAILED, "measurement_record", why, facts
         return PASSED, "", "", facts | {"schemas": digests}
-    if len(results) != len(entries):
-        return FAILED, "measure_did_not_run", "not every schema file has a result", facts
     reason = next((reason for name, reason in NOT_ACCEPTED if name in failed), None)
     if reason is None:
         if failed != {"baseline"}:
@@ -356,6 +379,8 @@ class Card(ItemStage):
             return Outcome(
                 FAILED, "other_patch", "the card check", "the record is of another patch", facts=facts
             )
+        if why := not_compared(said):
+            return Outcome(FAILED, "card_undecided", "the card check", why, facts=facts)
         try:
             found = {
                 "hit": said["hit"]["served"] is True,

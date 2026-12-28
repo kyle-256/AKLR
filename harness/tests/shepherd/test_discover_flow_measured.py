@@ -238,6 +238,63 @@ def test_why_nothing_was_accepted_says_where_the_candidate_goes(
     assert outcome.facts["measure"][0]["failed"] == failed
 
 
+def two_files(tmp_path, *results, accepted=None):
+    """⑧ of a plan of two schema files where the machine says ``results`` of them; the first ``accepted`` or not."""
+    run = Run(tmp_path)
+    plan = run.outputs["patch", "measure_plan"]
+    other = "aklr/plugins/aiter/provider/other.json"
+    entries = json.loads((plan / "plan.json").read_text())["entries"]
+    (plan / "plan.json").write_text(json.dumps({"entries": [*entries, entries[0] | {"schema": other}]}))
+    (plan / "schemas" / other).parent.mkdir(parents=True, exist_ok=True)
+    (plan / "schemas" / other).write_text((plan / "schemas" / NAME).read_text())
+    files = brought(accepted, failed="" if accepted else "speed")
+    first = json.loads(files[f"measured/{ITEM}/results.json"])[0]
+    said = [
+        first,
+        *(first | {"schema": other, "suggested": False, "accepted": None} | one for one in results),
+    ]
+    files[f"measured/{ITEM}/results.json"] = json.dumps(
+        [{name: value for name, value in one.items() if value is not None} for one in said]
+    )
+    return run.card(files)[1]
+
+
+@pytest.mark.parametrize("accepted", [None, measured_file()])
+@pytest.mark.parametrize("results", [(), ({"failed": "not_measured", "why": "no time"},)])
+def test_a_plan_that_was_not_measured_whole_is_not_judged(tmp_path, results, accepted):
+    outcome = two_files(tmp_path, *results, accepted=accepted)
+    assert (outcome.status, outcome.reason) == (FAILED, "measure_incomplete"), outcome
+    assert "1 of 2 schema files were not measured" in outcome.error
+
+
+def test_a_kernel_that_did_not_run_was_measured(tmp_path):
+    outcome = two_files(tmp_path, {"failed": "did_not_run", "why": "it raised"}, accepted=measured_file())
+    assert outcome.status == PASSED, outcome
+
+
+@pytest.mark.parametrize("served", [True, False])
+@pytest.mark.parametrize("outcome_of", ["undecided", "wired_numbers_unchecked"])
+def test_a_card_check_that_compared_nothing_judges_nothing(tmp_path, outcome_of, served):
+    """What the machine records of such a question, that the numbers are not known to be good, is no finding."""
+    verdict = {"outcome": outcome_of, "why": ["arm P: the server is not the sample's"], "served_calls": 0}
+    said = {
+        "hit": {"served": served, "evidence": {"a_question": verdict}},
+        "precision": {"above_native": True},
+    }
+    said |= {"vram": {"fits": None}}
+    _, outcome = Run(tmp_path).card(brought(measured_file(), record=said))
+    assert (outcome.status, outcome.reason) == (FAILED, "card_undecided"), outcome
+    assert "the server is not the sample's" in outcome.error
+
+
+def test_a_card_check_that_compared_and_found_worse_numbers_says_precision(tmp_path):
+    verdict = {"outcome": "failed", "why": ["less exact than the engine in every request"], "served_calls": 3}
+    said = {"hit": {"served": True, "evidence": {"a_question": verdict}}, "precision": {"above_native": True}}
+    said |= {"vram": {"fits": None}}
+    _, outcome = Run(tmp_path).card(brought(measured_file(), record=said))
+    assert (outcome.status, outcome.reason, outcome.destination) == (JUDGED, "precision", "rolled_back")
+
+
 def test_a_machine_that_brought_back_no_results_measured_nothing(tmp_path):
     files = brought(measured_file())
     del files[f"measured/{ITEM}/results.json"]
