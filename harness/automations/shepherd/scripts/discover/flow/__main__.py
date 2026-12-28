@@ -12,7 +12,6 @@ from discover.flow import engine, rehearse, state  # noqa: E402
 from discover.flow.stages import stages  # noqa: E402
 from discover.trusted_tree import declare  # noqa: E402
 
-REPOSITORY = Path(__file__).resolve().parents[6]
 FAULT_IDLE = 4  # a rehearsal whose fault did not take effect
 GOAL = {"metric": "total_token_throughput", "repeats": 2, "max_noise": 0.05}
 METRICS = ("total_token_throughput", "p90_ttft_ms", "p90_tpot_ms")
@@ -34,7 +33,11 @@ def arguments(argv):
     parser.add_argument("--redo", action="append", default=[], metavar="STAGE[:ITEM]")
     parser.add_argument("--until", metavar="STAGE", help="end after this stage; --resume goes on")
     parser.add_argument("--rehearse", action="store_true", help="no GPU, no model: stand-ins throughout")
-    parser.add_argument("--tree", type=Path, default=REPOSITORY, help="of a rehearsal (default: this one)")
+    parser.add_argument(
+        "--tree",
+        type=Path,
+        help="of a rehearsal (default: a checkout of this repository's commit, made for it)",
+    )
     parser.add_argument("--setup", type=Path, help="of a rehearsal (default: <out>.setup)")
     parser.add_argument(
         "--break", action="append", default=[], dest="broken", metavar="STAGE:FAULT", help="of a rehearsal"

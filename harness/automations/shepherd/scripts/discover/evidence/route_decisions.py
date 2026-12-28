@@ -808,10 +808,9 @@ def vllm_route_matches(installed, versions):
 
 def declared_routes(tree, aiter_plugin, framework="sglang"):
     """The routes the sampled tree declares with these switches, from its own registry."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from discover.trusted_tree import base_tree
+    from tree_guard import trusted_tree
 
-    sys.path.insert(0, base_tree(tree))
+    sys.path.insert(0, trusted_tree().base_tree(tree))
     from aklr.core.contract.locate import op_packages
 
     modules = [f"{p}.api" for p in op_packages() if p.startswith(f"aklr.plugins.{framework}.")]
@@ -1262,10 +1261,9 @@ def main():
     parser.add_argument("traces", nargs="+")
     args = parser.parse_args()
     tree = Path(args.tree).resolve()
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from discover.trusted_tree import declare
+    from tree_guard import trusted_tree
 
-    declare(tree)  # the tree named to this program is the one it may import
+    trusted_tree().declare(tree)  # the tree named to this program is the one it may import
     framework = args.framework
     if args.sglang_version is None:
         if framework == "vllm":

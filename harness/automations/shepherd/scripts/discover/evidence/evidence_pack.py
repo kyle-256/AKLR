@@ -592,10 +592,9 @@ def collective_of(name, stacks, ranks, launches):
 def overlay(tree, into):
     """The tree's aklr/ with measured/schemas read in place of the committed files, as the service reads them. What
     imports the copy imports the tree: one that may not be imported is refused here."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from discover.trusted_tree import base_tree
+    from tree_guard import trusted_tree
 
-    tree = Path(base_tree(tree))
+    tree = Path(trusted_tree().base_tree(tree))
     shutil.copytree(tree / "aklr", into / "aklr", ignore=shutil.ignore_patterns("__pycache__"))
     measured, used = tree / "measured" / "schemas", []
     for path in sorted(measured.rglob("*.json")) if measured.is_dir() else []:
@@ -1353,10 +1352,9 @@ def main(argv=None):
     )
     ap.add_argument("--min-share", type=float, default=0.002)
     a = ap.parse_args(argv)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from discover.trusted_tree import declare
+    from tree_guard import trusted_tree
 
-    declare(a.tree.resolve())  # the tree named to this program is the one it may import
+    trusted_tree().declare(a.tree.resolve())  # the tree named to this program is the one it may import
     tree_commit = commit_of(a.tree)  # before the long work: a pack that cannot say it is not made
     if not a.check_only and a.out is None:
         ap.error("--out is needed")

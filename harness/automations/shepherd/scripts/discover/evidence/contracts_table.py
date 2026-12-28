@@ -194,10 +194,10 @@ def answer(tree, sample, carried, formats, aklr_bind):
 
 
 def serve(tree_root, find_dir):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from discover.trusted_tree import not_candidate
+    sys.path.append(str(Path(__file__).resolve().parent))  # this program's own directory, which -I leaves out
+    from tree_guard import trusted_tree
 
-    sys.path.insert(0, not_candidate(tree_root))
+    sys.path.insert(0, trusted_tree().not_candidate(tree_root))
     sys.path.append(find_dir)
     out, sys.stdout = sys.stdout, sys.stderr  # whatever the tree prints is not an answer
     import aklr_bind

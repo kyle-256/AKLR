@@ -66,6 +66,8 @@ def test_the_whole_chain_keeps_one_candidate_and_rolls_one_back(done):
     said = report(done)
     assert said["ended"] == "complete"
     assert [row["status"] for row in said["stages"]] == ["passed"] * 11
+    tree = Path(json.loads((done / "setup/runner.json").read_text())["tree"])
+    assert tree == (done / "setup/tree").resolve() and (tree / ".git").is_dir()  # a checkout of its own
     assert candidate(done, KEPT) == ("kept", "")
     assert candidate(done, GAINLESS) == ("rolled_back", "no_gain")
     assert said["decisions"]["kept"] == [KEPT]
@@ -194,7 +196,7 @@ def test_a_fault_of_the_analysis_stops_the_run_and_goes_on_from_there(done, tmp_
 def test_a_limit_stops_before_a_machine_is_asked_for(tmp_path):
     from discover.flow import rehearse as setting
 
-    config = setting.set_up(tmp_path / "setup", SCRIPTS.parents[3], {})
+    config = setting.set_up(tmp_path / "setup", None, {})
     said = json.loads(config.read_text())
     said["limits"]["card_hours"] = 0.001
     config.write_text(json.dumps(said))
@@ -249,12 +251,19 @@ def test_a_tree_that_is_not_at_the_pinned_commit_is_not_run(done, tmp_path):
     assert ran.returncode == 2 and "not at base_commit" in ran.stderr, ran.stderr[-2000:]
 
 
+def test_the_analysis_also_runs_on_the_programs_own_tree(tmp_path):
+    """Every other rehearsal here runs on a checkout of its own, as a run on a runner does. One may also be given the
+    repository the programs are in."""
+    rehearse(tmp_path, "--tree", SCRIPTS.parents[3], "--until", "discover")
+    assert stages(tmp_path)["discover"]["status"] == "passed"
+
+
 def limited(tmp_path, **limits):
     """A set-up of its own with other limits. A set-up names itself to its stand-ins, so a copy of one would go on
     reading the fault that the tests of the one it was copied from left there."""
     from discover.flow import rehearse as rehearsal
 
-    config = rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
+    config = rehearsal.set_up(tmp_path / "setup", None, {})
     said = json.loads(config.read_text())
     said["limits"] |= limits
     config.write_text(json.dumps(said))

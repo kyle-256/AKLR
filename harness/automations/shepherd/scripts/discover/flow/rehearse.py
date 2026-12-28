@@ -8,12 +8,13 @@ is taken away. Two candidates are walked to the card: one that gains, and one th
 
 import contextlib
 import json
+import subprocess
 from pathlib import Path
 
 from discover import endpoint, job
 from discover.demo import answers
 from discover.flow import state
-from discover.flow.engine import LEDGER
+from discover.flow.engine import LEDGER, Refused
 from discover.flow.interface import JUDGED, PASSED, Outcome, Stop
 
 SCRIPTS = Path(__file__).resolve().parents[2]
@@ -38,19 +39,39 @@ FAULTS = {
 WALKED = 2
 
 
+def own_checkout(into):
+    """The commit of this repository checked out in ``into``. A run on a runner has its AKLR tree in a checkout beside
+    the one its programs are in, and so does a rehearsal: a program that runs apart is given that tree and not the
+    repository it is part of, and here it shows if it needs more of its own than it is given."""
+    repository = SCRIPTS.parents[3]
+    git = ["git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+
+    def run(*argv):
+        done = subprocess.run([*git, *argv], capture_output=True, text=True, umask=0o022, check=False)
+        if done.returncode:
+            raise Refused(f"no checkout for the rehearsal's tree: git: {done.stderr.strip()[-300:]}")
+        return done.stdout.strip()
+
+    commit = run("-C", str(repository), "rev-parse", "HEAD")
+    run("clone", "-q", "--shared", "--no-checkout", str(repository), str(into))
+    run("-C", str(into), "checkout", "-q", "--detach", commit)
+    return into
+
+
 def set_up(directory, tree, faults):
     """Write the files of a rehearsal and return the path of its flow.json. A set-up that is there is kept as it is,
-    but for the faults."""
+    but for the faults. ``tree``: the AKLR tree it runs on; None: a checkout of its own (own_checkout)."""
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     state.write_json(directory / "fault.json", faults)
     config = directory / "flow.json"
     if config.exists():
         return config
+    tree = own_checkout(directory / "tree") if tree is None else Path(tree).resolve()
     program = ["{python}", "-B", "-m", "discover.standins.flow", str(directory)]
     runner = {
         "rehearsal": True,
-        "tree": str(Path(tree).resolve()),
+        "tree": str(tree),
         "uncommitted_tree": True,  # on whatever checkout this is
         "keep": str(directory / "kept"),
         "provider": str(STAND_INS),

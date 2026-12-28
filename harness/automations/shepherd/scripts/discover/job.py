@@ -124,6 +124,9 @@ def pack_sample(entry, out):
     if "regression" in entry.get("kind", ""):  # a sample kept for that is not held to the admission line
         options.append("--regression")
     reads = [PACK.parent, OP_CENSUS, CAMPAIGN, entry["capture"], *checkouts, *step_times(entry["capture"])]
+    reads.append(
+        run.TRUSTED_TREE
+    )  # what these programs ask before they import the tree (evidence/tree_guard.py)
     # git is asked about the runner's checkouts alone: a directory of the sample can say it borrows any other
     sample = Path(entry["capture"]).resolve()
     for checkout in checkouts:
