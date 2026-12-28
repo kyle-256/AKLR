@@ -793,6 +793,53 @@ def test_candidates_of_both_phases_are_ranked_by_what_they_could_save_of_a_reque
     assert "is not known of prefill-Q7" in report.markdown(said)
 
 
+def test_a_candidate_that_could_save_next_to_nothing_takes_no_place_among_the_candidates(tmp_path):
+    from discover.flow.stages import analyse
+    from discover.flow.stages.patch import Patch
+
+    # read, not imported: rank.py imports what is beside it and runs as a script
+    ranking = (Path(analyse.__file__).parents[2] / "campaign/rank/rank.py").read_text()
+    assert f"\nLOW = {analyse.FLOOR_OF_REQUEST}\n" in ranking
+    bounds = {
+        "decode-Q2": 0.4,
+        "decode-Q6": 0.0008,
+        "prefill-Q1": 0.22,
+        "prefill-Q4": 0.001,
+        "prefill-Q5": None,
+    }
+    found = {item: {"section": "kernel"} for item in bounds}
+    for item, bound in bounds.items():
+        found[item] |= {} if bound is None else {"gain_bound_of_request": bound}
+    listed = tmp_path / "candidates.json"
+    listed.write_text(json.dumps(found))
+    context = SimpleNamespace(output=lambda *_: listed, record=lambda _: ({"candidates": list(found)}, None))
+    context.config = {"limits": {"candidates": 3}}
+    held = {item: outcome.reason for item, outcome in Patch().hold(context, list(found)).items()}
+    assert held == {"decode-Q6": "low_gain", "prefill-Q5": "over_candidate_limit"}
+    assert "0.080% of a request" in Patch().hold(context, ["decode-Q6"])["decode-Q6"].error
+
+
+def test_what_an_earlier_attempt_measured_stays_named_when_the_candidate_is_not_taken_again(tmp_path):
+    from discover.flow import report, state
+
+    records = state.Records(tmp_path)
+    stage = SimpleNamespace(name="card")
+    for number, items in (
+        (1, {"a": {"attempt": 1, "outputs": {"measured": {"path": "machine/measured/a"}}}}),
+        (2, {}),
+    ):
+        directory = records.stage_directory(8, stage) / f"attempt-{number}"
+        directory.mkdir(parents=True)
+        state.write_json(directory / "stage.json", {"items": items})
+    candidates = {"a": {"destination": "not_tried", "history": [{"reason": "low_gain"}]}}
+    report.measured_earlier(records, 8, stage, candidates)
+    assert candidates["a"]["schema_files_measured"] == "08-card/attempt-1/machine/measured/a"
+    said = {"ended": "complete", "used": {"machine_starts": 0, "card_hours": 0}, "stages": []}
+    said |= {"earlier_programs": [], "interventions": [], "candidates": candidates}
+    candidates["a"] |= {"stage": "patch", "status": "judged"}
+    assert "low_gain; measured on a card, not compared in service" in report.markdown(said)
+
+
 def test_what_a_measurement_accepted_is_in_the_commit_of_what_was_kept(tmp_path):
     from discover.flow import rounds, state
 

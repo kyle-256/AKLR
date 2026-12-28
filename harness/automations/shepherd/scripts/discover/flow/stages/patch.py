@@ -29,7 +29,7 @@ from pathlib import Path
 from discover import sandbox
 from discover.flow import measure, rehearse, routing, state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
-from discover.flow.stages.analyse import ranked
+from discover.flow.stages.analyse import ranked, under_floor
 from discover.patch import write
 
 SCRIPTS = Path(__file__).resolve().parents[3]
@@ -293,12 +293,17 @@ class Patch(ItemStage):
 
     def hold(self, context, items):
         """No more than limits.candidates get a change written and go on to a card: the first as analyse.ranked
-        orders them."""
+        orders them. One that could save next to nothing of a request is not among them and takes no place."""
         order = ranked(context, items)
+        step = "holding the run to what could show a gain"
+        held = {
+            item: Outcome(JUDGED, "low_gain", step, why, "not_tried")
+            for item, why in under_floor(context, order).items()
+        }
         limit = context.config["limits"]["candidates"]
         said = f"{limit} candidates a run, and it is not among the first of them"
         over = Outcome(JUDGED, "over_candidate_limit", "holding the run to its limit", said, "not_tried")
-        return dict.fromkeys(order[limit:], over)
+        return held | dict.fromkeys([item for item in order if item not in held][limit:], over)
 
     def run(self, context, out, items):
         if context.rehearsal:

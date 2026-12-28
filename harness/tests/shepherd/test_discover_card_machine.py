@@ -687,6 +687,14 @@ def test_candidates_run_as_ranked_and_only_while_the_jobs_time_lasts(tmp_path, m
     shutil.rmtree(made.base)
 
 
+def test_before_a_server_of_this_job_ran_the_sample_s_stands_for_one(tmp_path, monkeypatch):
+    made = a_machine(tmp_path, monkeypatch, {"goal": {"repeats": 2}, "candidates": {}, "server_s": 1005})
+    assert made.needs({"patch": "p"}) == 7 * 1005
+    made.server_runs_s = [700]
+    assert made.needs({"patch": "p"}) == 7 * 700
+    shutil.rmtree(made.base)
+
+
 def test_a_step_is_ended_by_the_jobs_clock(tmp_path, monkeypatch):
     made = a_machine(tmp_path, monkeypatch, {"limit_s": machine.WRITE_S + 3})
     began = time.monotonic()

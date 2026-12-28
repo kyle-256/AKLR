@@ -7,8 +7,9 @@ the machine besides the tree:
                                   "goal", "workload", "concurrency"}, every path relative to the job directory; with a
                                   candidate that is to be measured also "image_ref" (the image the machine runs, by
                                   digest) and "sites" {candidate: {contract: "module.Class.method"}}; "order" lists
-                                  the candidates as ④ ranked them, the order the machine takes them in, and "limit_s"
-                                  is how many seconds from its start the machine's program may take
+                                  the candidates as ④ ranked them, the order the machine takes them in, "limit_s"
+                                  is how many seconds from its start the machine's program may take, and "server_s" how
+                                  long one server took with the workload at it when the sample was taken
     inputs/<candidate>/...       "patch", "record" (of the review), "triage"; "chain" (from ⑦), "measured" and
                                   "measure_plan" (from ⑥) are directories, of which the files of SENT alone are sent
     inputs/sample/...            the sample's capture/manifest.json and plan.json, and as "server_log" the log of the
@@ -44,6 +45,7 @@ import json
 import shutil
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from discover import provider
@@ -128,6 +130,22 @@ def stopped(machine):
     """Why the machine program stopped before its end, as far as it said; else ""."""
     said = read(machine / "stopped.json")
     return str(said.get("why", ""))[:500] if said else ""
+
+
+def server_seconds(baseline):
+    """How long one server took with the workload driven at it, by the repetitions of the Baseline in the file
+    ``baseline``: the longest of them; None where it does not say."""
+    try:
+        said = json.loads(Path(baseline).read_bytes())["repetitions"]
+        took = [
+            (
+                datetime.fromisoformat(r["finished_at"]) - datetime.fromisoformat(r["started_at"])
+            ).total_seconds()
+            for r in said
+        ]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return round(max(took)) if took and max(took) > 0 else None
 
 
 # of a question of the card check: it came to no verdict, or a kernel served and its numbers were not compared
@@ -294,6 +312,8 @@ class Card(ItemStage):
         # whose seconds leave the program none; a rehearsal's then says no limit
         if (left := (SECONDS | context.runner["limits_s"])["card"] - AROUND_S) > 0:
             said["limit_s"] = left
+        if took := server_seconds(kept / "baseline_results.json"):
+            said["server_s"] = took
         said |= {name: context.config[name] for name in ("workload", "concurrency")}
         if measuring := [item for item, sent in candidates.items() if "measure_plan" in sent]:
             said["image_ref"] = context.runner["check"]["image_ref"]

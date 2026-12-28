@@ -295,6 +295,23 @@ def test_a_card_check_that_compared_and_found_worse_numbers_says_precision(tmp_p
     assert (outcome.status, outcome.reason, outcome.destination) == (JUDGED, "precision", "rolled_back")
 
 
+def test_the_machine_is_told_how_long_the_sample_s_server_took(tmp_path):
+    run = Run(tmp_path)
+    spans = [("11:35:18", "11:52:03"), ("11:52:03", "12:08:37")]
+    repetitions = [
+        {"started_at": f"2026-01-01T{begun}Z", "finished_at": f"2026-01-01T{ended}Z"}
+        for begun, ended in spans
+    ]
+    (tmp_path / "sample/baseline_results.json").write_text(json.dumps({"repetitions": repetitions}))
+    job, _ = run.card(brought(measured_file()))
+    assert job["server_s"] == 1005
+
+
+def test_a_sample_that_does_not_say_how_long_its_server_took_says_nothing_of_it(tmp_path):
+    job, _ = Run(tmp_path).card(brought(measured_file()))
+    assert "server_s" not in job
+
+
 def test_a_machine_that_brought_back_no_results_measured_nothing(tmp_path):
     files = brought(measured_file())
     del files[f"measured/{ITEM}/results.json"]
@@ -415,7 +432,7 @@ def test_the_report_names_the_frozen_schema_files_and_the_measured_ones(tmp_path
 
     used = {"machine_starts": 1, "card_hours": 0.1}
     run = {"used": used, "log": [{"programs": "p"}]}
-    records = SimpleNamespace(run=lambda: run, latest=latest, out=tmp_path / "run")
+    records = SimpleNamespace(run=lambda: run, latest=latest, out=tmp_path / "run", attempts=lambda *_: [1])
     said = report.collect(records, stages, 0, len(stages))
     held = said["candidates"][ITEM]
     assert held["schema_files_frozen"] == f"00-patch/attempt-2/measure/{ITEM}/plan"

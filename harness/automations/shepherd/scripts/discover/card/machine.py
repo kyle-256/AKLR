@@ -498,7 +498,8 @@ class Machine:
         return None if self.ends is None else self.ends - time.monotonic()
 
     def server_s(self):
-        return max(self.server_runs_s, default=SERVER_S)
+        # the longest a server of this job took; before one did, what the sample's took, where the job says it
+        return max(self.server_runs_s, default=self.job.get("server_s") or SERVER_S)
 
     def too_late(self, needs):
         """Why work that may take ``needs`` seconds is not started, or None."""

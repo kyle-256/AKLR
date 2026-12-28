@@ -62,6 +62,9 @@ def collect(records, stages, ended, reached):
         for item, decision in last["facts"].get("candidates", {}).items():
             if item in said["candidates"]:
                 said["candidates"][item]["destination"] = decision["destination"]
+    for index, stage in enumerate(stages[:reached]):
+        if stage.name == "card":
+            measured_earlier(records, index, stage, said["candidates"])
     # what a person did to the run: every start after the first, and what it was allowed
     said["interventions"] = run["log"][1:]
     said["round"] = run.get("round", 1)
@@ -77,6 +80,26 @@ def collect(records, stages, ended, reached):
             said["next"]["command"] = rounds.command(records.out)
         said["open"] = [e for e in after.get("decided", []) if e["destination"] in rounds.OPEN]
     return said
+
+
+def measured_earlier(records, index, stage, candidates):
+    """A candidate that the last attempt of ⑧ no longer holds may have been measured on a card in an earlier one: what
+    was measured stays named, for a later round to take up."""
+    for number in reversed(records.attempts(index, stage)[:-1]):
+        directory = records.stage_directory(index, stage) / f"attempt-{number}"
+        for item, entry in state.read_json(directory / "stage.json").get("items", {}).items():
+            held, measured = candidates.get(item), entry.get("outputs", {}).get("measured")
+            if (
+                measured
+                and held
+                and held["destination"] == "not_tried"
+                and "schema_files_measured" not in held
+            ):
+                place = directory.parent / f"attempt-{entry['attempt']}" / measured["path"]
+                held |= {
+                    "schema_files_measured": str(place.relative_to(records.out)),
+                    "measured_earlier": True,
+                }
 
 
 def markdown(said):
@@ -125,6 +148,8 @@ def markdown(said):
             last = held["history"][-1] if held["history"] else {}
             decided = said.get("decisions", {}).get("candidates", {}).get(item, {})
             why = decided.get("reason") or last.get("reason", "")
+            if held.get("measured_earlier"):
+                why += "; measured on a card, not compared in service"
             status = {PASSED: "passed", JUDGED: "judged", FAILED: "not judged"}[held["status"]]
             lines.append(f"| {item} | {held['stage']} | {status} | {held['destination']} | {why} |")
         for item, held in sorted(said["candidates"].items()):

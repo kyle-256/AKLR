@@ -46,6 +46,26 @@ def ranked(context, items):
     return sorted(order, key=place)
 
 
+# the ranking's floor (campaign/rank/rank.py LOW), held against what a candidate could save of a whole request
+FLOOR_OF_REQUEST = 0.001
+
+
+def under_floor(context, items):
+    """{candidate: why} of those of ``items`` that could save less of a whole request than the floor; one whose bound is
+    not known is not among them."""
+    if not items:
+        return {}
+    found = state.read_json(context.output("discover", "candidates"))
+    said = {}
+    for item in items:
+        bound = found[item].get("gain_bound_of_request")
+        if bound is not None and bound < FLOOR_OF_REQUEST:
+            said[item] = (
+                f"it could save at most {bound:.3%} of a request, under the floor of {FLOOR_OF_REQUEST:.1%}"
+            )
+    return said
+
+
 def unbounded(found):
     """The candidates of the lists handed out whose bound of what they could save of a request is not known."""
     return [
