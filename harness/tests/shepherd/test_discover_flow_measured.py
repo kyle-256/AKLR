@@ -109,7 +109,7 @@ class Run:
             runner=runner,
             config={"goal": GOAL, "workload": "a/workload", "concurrency": 4, "gpus": 1},
             rehearsal=True,
-            facts=lambda *_: {},
+            facts=lambda stage, *_: {"gpus": 1} if stage == "preflight" else {},
             items=lambda name: self.tables.get(name, {}),
             output=lambda stage, name, item=None: self.outputs.get(
                 (stage, name), out / "machine/measured" / ITEM
