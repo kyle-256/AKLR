@@ -4,9 +4,11 @@ runner names the machine program (programs.card). It is given a job directory, t
 the machine besides the tree:
 
     job.json                     {"candidates": {candidate: {name: path}}, "sample": {"manifest": path, "plan": path},
-                                  "goal", "workload", "concurrency"}, every path relative to the job directory
-    inputs/<candidate>/...       "patch", "record" (of the review), "triage"; "chain" (from ⑦) and "measured" (from
-                                  ⑥) are directories, of which the files of SENT alone are sent
+                                  "goal", "workload", "concurrency"}, every path relative to the job directory; with a
+                                  candidate that is to be measured also "image_ref" (the image the machine runs, by
+                                  digest) and "sites" {candidate: {contract: "module.Class.method"}}
+    inputs/<candidate>/...       "patch", "record" (of the review), "triage"; "chain" (from ⑦), "measured" and
+                                  "measure_plan" (from ⑥) are directories, of which the files of SENT alone are sent
     inputs/sample/...            the sample's capture/manifest.json and plan.json, and as "server_log" the log of the
                                  server it was taken of (a rehearsal's stand-in sample has none); where the sample is
                                  of a model the runner registers, "registered": registration/registered.yaml, and
@@ -19,13 +21,19 @@ directory:
     card/<candidate>.json    {"patch_sha256", "hit": {"served": bool, "evidence"}, "precision": {"above_native": bool},
                               "vram": {"fits": bool, "steady_gb", "peak_gb", "kv_left_gb", "kv_needed_gb"}, "stand_in"}
     compare/<candidate>.json a results.json of `python3 -m workload measure` with versions A (as sampled) and B (A and
-                             this candidate alone), and "candidate": {"patches": [sha256]}
+                             this candidate alone), and "candidate": {"patches": [sha256], "schemas": {tree path:
+                             sha256}}
     combined.json            the same with every candidate that gained on its own in B, where two or more did
+    measured/<candidate>/    of a candidate with a "measure_plan", which has no patch: the results.json of
+                             supplement/measure.py run and its accepted/. Where a file was accepted,
+                             card/<candidate>.json is as above without "patch_sha256", with "schemas": {tree path:
+                             sha256} of the accepted files, which B holds instead of the tree's
     stopped.json             {"why", "stand_in"}, where the program stopped before its end
 
 Nothing is taken from the machine on its word but these records; this stage and the next judge them.
 """
 
+import hashlib
 import json
 import shutil
 import sys
@@ -45,6 +53,7 @@ CHAIN += ("write/*/verify.json", "write/*/verify_built.json")
 SENT = (
     ("patch", "patch", None),
     ("patch", "measured", ("results.json", "accepted/**/*.json")),
+    ("patch", "measure_plan", ("plan.json", "server.json", "schemas/**/*.json")),
     ("review", "record", None),
     ("triage", "triage", None),
     ("verify", "chain", CHAIN),
@@ -111,6 +120,91 @@ def stopped(machine):
     return str(said.get("why", ""))[:500] if said else ""
 
 
+# why nothing was accepted, the first of these any schema file says: the reason of the candidate
+NOT_ACCEPTED = (
+    ("did_not_run", "measure_did_not_run"),
+    ("error", "precision"),
+    ("speed", "kernel_not_faster"),
+)
+
+
+def measured(plan_dir, returned, schemas):
+    """``(status, reason, detail, facts)`` of what the machine brought back of a measurement. ``plan_dir``: the plan as
+    this run keeps it; ``returned``: the machine's results.json and accepted files; ``schemas``: {tree path: digest} of
+    what its card record says B held. An accepted file has to be the frozen one with new numbers in the rows that were
+    compared and nowhere else, each of them passed. Where no file was accepted the candidate ends here."""
+    results_file = returned / "results.json"
+    if (
+        any(one.is_symlink() for one in (results_file, returned, returned.parent))
+        or not results_file.is_file()
+    ):
+        return FAILED, "no_measurement", "the machine brought back no results of the measurement", {}
+    try:
+        entries = json.loads((plan_dir / "plan.json").read_bytes())["entries"]
+        results = json.loads(results_file.read_bytes())
+        by_schema = {one["schema"]: one for one in results}
+        if len(by_schema) != len(results) or set(by_schema) - {one["schema"] for one in entries}:
+            raise ValueError("the results are not of the plan's schema files")
+        said = [
+            {name: one.get(name) for name in ("contract", "rows", "suggested", "failed", "why")}
+            for one in results
+        ]
+        accepted = {name: one["accepted"] for name, one in by_schema.items() if one.get("accepted")}
+        faults = [
+            fault
+            for entry in entries
+            if entry["schema"] in accepted
+            for fault in accepted_faults(plan_dir, returned, entry, accepted[entry["schema"]])
+        ]
+        digests = {name: one["sha256"] for name, one in accepted.items()}
+        failed = {one.get("failed") for one in results}
+        whys = "; ".join(str(one.get("why", "")) for one in results)[:2000]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+        return FAILED, "measurement_record", f"{type(error).__name__}: {error}", {}
+    facts = {"measure": said}
+    if faults:
+        return FAILED, "measurement_record", "; ".join(faults)[:2000], facts
+    if digests:
+        if schemas != digests:
+            why = "the card record does not say B held exactly the accepted files"
+            return FAILED, "measurement_record", why, facts
+        return PASSED, "", "", facts | {"schemas": digests}
+    if len(results) != len(entries):
+        return FAILED, "measure_did_not_run", "not every schema file has a result", facts
+    reason = next((reason for name, reason in NOT_ACCEPTED if name in failed), None)
+    if reason is None:
+        if failed != {"baseline"}:
+            return FAILED, "measurement_record", "a result does not say why it is not accepted", facts
+        reason = "baseline_not_same"
+    return (FAILED if reason == "measure_did_not_run" else JUDGED), reason, whys, facts
+
+
+def accepted_faults(plan_dir, returned, entry, said):
+    """What keeps one accepted file from being taken."""
+    from discover.card.plan import frozen_of
+
+    name = entry["schema"]
+    # the names are the plan's own: nothing a machine wrote is taken as a path
+    if said.get("file") != name or said.get("tree") != name:
+        return [f"{name}: the accepted file is not named as the frozen one is"]
+    path = returned / "accepted" / name
+    within = [path, *path.parents[: len(path.relative_to(returned).parts)]]
+    if any(one.is_symlink() for one in within) or not path.is_file():
+        return [f"{name}: the accepted file is a link, below one, or not there"]
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != said.get("sha256"):
+        return [f"{name}: the accepted file is not the one the result names"]
+    if faults := frozen_of(plan_dir, name, data)[1]:
+        return faults
+    before = json.loads((plan_dir / "schemas" / name).read_bytes())["workloads"]
+    for old, new in zip(before, json.loads(data)["workloads"], strict=True):
+        if old["axes"] not in entry["rows"] and old != new:
+            return [f"{name}: a row whose errors were not compared changes at {old['axes']}"]
+        if old["axes"] in entry["rows"] and new.get("accuracy") != "passed":
+            return [f"{name}: a compared row is not passed at {old['axes']}"]
+    return []
+
+
 class Card(ItemStage):
     name, label, needs = "card", "⑧", ("sample",)
 
@@ -161,6 +255,9 @@ class Card(ItemStage):
                     bring(context.output(stage, name, item), directory / candidates[item][name], files)
         said = {"candidates": candidates, "sample": sample, "goal": context.config["goal"]}
         said |= {name: context.config[name] for name in ("workload", "concurrency")}
+        if measuring := [item for item, sent in candidates.items() if "measure_plan" in sent]:
+            said["image_ref"] = context.runner["check"]["image_ref"]
+            said["sites"] = {item: context.items("patch")[item]["facts"]["sites"] for item in measuring}
         state.write_json(directory / "job.json", said)
         return directory
 
@@ -214,6 +311,26 @@ class Card(ItemStage):
             return Outcome(FAILED, "no_card_record", "the card check", stopped(machine), facts=facts)
         if said.get("stand_in") and not context.rehearsal:
             return Outcome(FAILED, "stand_in", "the card check", "a stand-in's record", facts=facts)
+        if "measure_plan" in context.items("patch")[item]["outputs"]:
+            plan_dir = context.output("patch", "measure_plan", item)
+            status, reason, detail, found = measured(
+                plan_dir, machine / "measured" / item, said.get("schemas")
+            )
+            facts |= found
+            if status == FAILED:
+                return Outcome(FAILED, reason, "reading the measurement", detail, facts=facts)
+            outputs["measured"] = f"machine/measured/{item}"
+            if status == JUDGED:
+                destination = "cannot_judge" if reason == "baseline_not_same" else "rolled_back"
+                return Outcome(
+                    JUDGED,
+                    reason,
+                    "the measurement",
+                    detail,
+                    destination=destination,
+                    outputs=outputs,
+                    facts=facts,
+                )
         patch = context.items("patch")[item]["outputs"].get("patch")
         if patch and said.get("patch_sha256") != patch["sha256"]:
             return Outcome(

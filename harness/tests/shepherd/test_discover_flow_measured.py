@@ -1,0 +1,324 @@
+"""⑧ to ⑩ of a candidate that is to be measured: what the card's machine brings back is taken only where it is the
+frozen schema file with new numbers in the compared rows, and what was measured in B is what is kept. The machine is the
+stand-in of discover.fake_machine; nothing here needs a card or imports AKLR."""
+
+import contextlib
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from discover.flow import report  # noqa: E402
+from discover.flow.interface import FAILED, JUDGED, PASSED  # noqa: E402
+from discover.flow.stages.card import Card  # noqa: E402
+from discover.flow.stages.compare import judge  # noqa: E402
+from discover.flow.stages.decide import Decide  # noqa: E402
+
+ITEM = "decode-q1"
+NAME = "aklr/plugins/a_plugin/kernels/abc/h.json"
+SITES = {"a_contract@1.0": "a_module.Class.method"}
+IMAGE = "registry/image@sha256:" + "a" * 64
+GOAL = {"metric": "total_token_throughput", "points": [4], "repeats": 2}
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def text_of(said):
+    return json.dumps(said, indent=2) + "\n"
+
+
+# two sizes, the first of them the one the sample lacks a measurement for
+FROZEN = {"contract_id": "a_contract@1.0", "workloads": [{"axes": {"n": 16}}, {"axes": {"n": 32}}]}
+NUMBERS = {"accuracy": "passed", "speedup": 1.2, "microseconds": 3.0}
+
+MACHINE = """
+import json, sys
+from pathlib import Path
+
+said = json.loads(Path(sys.argv[1]).read_text())
+job, out = Path(sys.argv[2]), Path(sys.argv[3])
+sent = json.loads(job.read_text())
+assert all((job.parent / path).exists() for path in sent["candidates"]["decode-q1"].values())
+
+
+def write(name, text):
+    (out / name).parent.mkdir(parents=True, exist_ok=True)
+    (out / name).write_text(text)
+
+
+write("isolation_check.json", json.dumps({"passed": True, "stand_in": True}))
+for name, text in said["files"].items():
+    write(name, text)
+for name, target in said.get("links", {}).items():
+    (out / name).parent.mkdir(parents=True, exist_ok=True)
+    (out / name).symlink_to(target)
+"""
+
+
+class Run:
+    """What the card stage reads of the stages before it, and a machine that writes what it is told to."""
+
+    def __init__(self, tmp_path):
+        self.at = tmp_path
+        plan = tmp_path / "plan"
+        held = plan / "schemas" / NAME
+        held.parent.mkdir(parents=True)
+        held.write_text(text_of(FROZEN))
+        entry = {
+            "schema": NAME,
+            "sha256": sha(text_of(FROZEN)),
+            "rows": [{"n": 16}],
+            "contract": "a_contract",
+        }
+        (plan / "plan.json").write_text(json.dumps({"entries": [entry]}))
+        (plan / "server.json").write_text("{}")
+        kept = tmp_path / "sample"
+        (kept / "capture").mkdir(parents=True)
+        (kept / "capture/manifest.json").write_text("{}")
+        (kept / "plan.json").write_text("{}")
+        (tmp_path / "entry.json").write_text(json.dumps({"sha256": str(kept / "sample.sha256")}))
+        (tmp_path / "triage.json").write_text("{}")
+        (tmp_path / "machine.py").write_text(MACHINE)
+        self.outputs = {
+            ("sample", "entry"): tmp_path / "entry.json",
+            ("patch", "measure_plan"): plan,
+            ("triage", "triage"): tmp_path / "triage.json",
+        }
+        self.tables = {
+            "triage": {ITEM: {"outputs": {"triage": {}}, "facts": {}}},
+            "patch": {ITEM: {"outputs": {"measure_plan": {}}, "facts": {"sites": SITES}}},
+            "verify": {ITEM: {"outputs": {}, "facts": {}}},
+            "review": {ITEM: {"outputs": {}, "facts": {}}},
+        }
+
+    def context(self, out):
+        program = [sys.executable, str(self.at / "machine.py"), str(self.at / "says.json"), "{job}", "{out}"]
+        runner = {"programs": {"card": program}, "provider": "fake", "limits_s": {}, "tree": str(self.at)}
+        runner |= {"provider_settings": {"state": str(self.at / "fake")}, "poll_s": 0.05}
+        runner["check"] = {"image_ref": IMAGE}
+        return SimpleNamespace(
+            runner=runner,
+            config={"goal": GOAL, "workload": "a/workload", "concurrency": 4, "gpus": 1},
+            rehearsal=True,
+            facts=lambda *_: {},
+            items=lambda name: self.tables.get(name, {}),
+            output=lambda stage, name, item=None: self.outputs.get(
+                (stage, name), out / "machine/measured" / ITEM
+            ),
+            machine=lambda *_: contextlib.nullcontext(),
+            log=print,
+        )
+
+    def card(self, files, links=None):
+        """⑧ with a machine that writes ``files``; (the job it was given, the outcome)."""
+        (self.at / "says.json").write_text(json.dumps({"files": files, "links": links or {}}))
+        out = self.at / "out"
+        out.mkdir()
+        outcome = Card().run(self.context(out), out, [ITEM])[ITEM]
+        return json.loads((out / "job/job.json").read_text()), outcome
+
+
+def measured_file(rows=((0, NUMBERS),), **top):
+    said = json.loads(json.dumps(FROZEN)) | top
+    for index, numbers in rows:
+        said["workloads"][index] |= numbers
+    return text_of(said)
+
+
+def brought(accepted=None, failed="", says=None, result=None, record=None):
+    """The files of a machine that measured the plan's one schema file: ``accepted`` its new text, or None with
+    ``failed`` saying why there is none; ``says``, ``result`` and ``record`` what differs from an honest record."""
+    one = {"contract": "a_contract", "schema": NAME, "rows": [{"n": 16}], "suggested": accepted is not None}
+    one |= {"failed": failed, "why": "the numbers" if failed else ""}
+    held = {"stand_in": True}
+    files = {}
+    if accepted is not None:
+        one["accepted"] = {"file": NAME, "tree": NAME, "sha256": sha(accepted)} | (says or {})
+        files[f"measured/{ITEM}/accepted/{NAME}"] = accepted
+        held |= {
+            "schemas": {NAME: sha(accepted)},
+            "hit": {"served": True},
+            "precision": {"above_native": False},
+        }
+        held["vram"] = {"fits": True}
+        files[f"compare/{ITEM}.json"] = "{}"
+    files[f"measured/{ITEM}/results.json"] = json.dumps([one | (result or {})])
+    files[f"card/{ITEM}.json"] = json.dumps(held | (record or {}))
+    return files
+
+
+def test_an_accepted_file_goes_on_and_the_machine_is_told_what_to_measure(tmp_path):
+    job, outcome = Run(tmp_path).card(brought(measured_file()))
+    assert job["image_ref"] == IMAGE and job["sites"] == {ITEM: SITES}
+    assert job["candidates"][ITEM]["measure_plan"] == f"inputs/{ITEM}/measure_plan"
+    sent = tmp_path / "out/job/inputs" / ITEM / "measure_plan"
+    assert sorted(p.relative_to(sent).as_posix() for p in sent.rglob("*.json")) == [
+        "plan.json",
+        f"schemas/{NAME}",
+        "server.json",
+    ]
+    assert outcome.status == PASSED, outcome
+    assert outcome.facts["schemas"] == {NAME: sha(measured_file())}
+    assert outcome.facts["rules"] == {"hit": True, "precision": True, "vram": True}
+    assert outcome.outputs["measured"] == f"machine/measured/{ITEM}"
+
+
+@pytest.mark.parametrize(
+    "files, said",
+    [
+        (brought(measured_file(rows=((0, NUMBERS), (1, NUMBERS)))), "were not compared"),
+        (brought(measured_file(rows=((0, NUMBERS | {"accuracy": "failed"}),))), "not passed"),
+        (brought(measured_file(contract_id="another@1.0")), "more than the numbers measured"),
+        (brought(measured_file(), says={"sha256": "0" * 64}), "not the one the result names"),
+        (brought(measured_file(), says={"tree": "aklr/core/other.json"}), "not named as the frozen one"),
+        (brought(measured_file(), says={"file": "../" + NAME}), "not named as the frozen one"),
+        (brought(measured_file(), record={"schemas": {NAME: "0" * 64}}), "exactly the accepted files"),
+        (brought(measured_file(), result={"schema": "aklr/plugins/other.json"}), "not of the plan's"),
+    ],
+)
+def test_a_returned_file_that_is_more_than_the_compared_numbers_is_not_taken(tmp_path, files, said):
+    _, outcome = Run(tmp_path).card(files)
+    assert (outcome.status, outcome.reason) == (FAILED, "measurement_record"), outcome
+    assert said in outcome.error
+
+
+def test_an_accepted_file_that_is_a_link_is_not_read(tmp_path):
+    (tmp_path / "elsewhere.json").write_text(measured_file())
+    files = brought(measured_file())
+    del files[f"measured/{ITEM}/accepted/{NAME}"]
+    links = {f"measured/{ITEM}/accepted/{NAME}": str(tmp_path / "elsewhere.json")}
+    _, outcome = Run(tmp_path).card(files, links)
+    assert (outcome.status, outcome.reason) == (FAILED, "measurement_record") and "link" in outcome.error
+
+
+@pytest.mark.parametrize(
+    "failed, status, reason, destination",
+    [
+        ("error", JUDGED, "precision", "rolled_back"),
+        ("speed", JUDGED, "kernel_not_faster", "rolled_back"),
+        ("baseline", JUDGED, "baseline_not_same", "cannot_judge"),
+        ("did_not_run", FAILED, "measure_did_not_run", ""),
+        ("", FAILED, "measurement_record", ""),
+    ],
+)
+def test_why_nothing_was_accepted_says_where_the_candidate_goes(
+    tmp_path, failed, status, reason, destination
+):
+    _, outcome = Run(tmp_path).card(brought(failed=failed))
+    assert (outcome.status, outcome.reason, outcome.destination) == (status, reason, destination), outcome
+    assert outcome.facts["measure"][0]["failed"] == failed
+
+
+def test_a_machine_that_brought_back_no_results_measured_nothing(tmp_path):
+    files = brought(measured_file())
+    del files[f"measured/{ITEM}/results.json"]
+    _, outcome = Run(tmp_path).card(files)
+    assert (outcome.status, outcome.reason) == (FAILED, "no_measurement")
+
+
+def results(patches=(), schemas=None):
+    def point(rate):
+        raw = {"total_token_throughput": rate, "p90_ttft_ms": 500.0, "p90_tpot_ms": 20.0}
+        return {"conc": 4, "raw": raw, "error": None}
+
+    repetitions = [
+        {"version": v, "error": None, "points": [point(rate)]}
+        for v, rate in (("A", 100.0), ("B", 120.0), ("B", 121.0), ("A", 101.0))
+    ]
+    candidate = {"patches": list(patches)} | ({} if schemas is None else {"schemas": schemas})
+    return {"outcome": "measured", "candidate": candidate, "repetitions": repetitions}
+
+
+@pytest.mark.parametrize(
+    "held, patches, schemas, status",
+    [
+        (results(schemas={NAME: "1"}), [], {NAME: "1"}, PASSED),
+        (results(["p"], {NAME: "1"}), ["p"], {NAME: "1"}, PASSED),
+        (results(schemas={NAME: "2"}), [], {NAME: "1"}, FAILED),
+        (results(), [], {NAME: "1"}, FAILED),
+        (results(schemas={NAME: "1"}), ["p"], {NAME: "1"}, FAILED),
+        (results(["p"], {NAME: "1"}), ["p"], None, FAILED),
+        (results(), [], None, FAILED),
+    ],
+)
+def test_b_has_to_differ_from_a_by_exactly_the_patches_and_files(held, patches, schemas, status):
+    said = judge(held, GOAL, patches, False, schemas)
+    assert said[0] == status, said
+
+
+def test_a_measured_candidate_is_kept_as_the_files_it_was_measured_with(tmp_path):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@localhost"]
+    for command in (["init", "-q"], ["commit", "-qm", "base", "--allow-empty"]):
+        subprocess.run([*git, *command], check=True)
+    passed = {"status": PASSED, "reason": "", "destination": "", "outputs": {}}
+    card = passed | {"facts": {"rules": {"hit": True, "precision": True, "vram": True}, "machine_gone": True}}
+    card["facts"]["schemas"] = {NAME: "1"}
+    tables = {
+        "card": {ITEM: card},
+        "compare": {ITEM: passed | {"facts": {"4": {"gain": 0.2, "noise": 0.01}}}},
+    }
+    tables |= {name: {ITEM: passed | {"facts": {}}} for name in ("triage", "patch", "verify", "review")}
+    context = SimpleNamespace(
+        items=lambda name: tables[name],
+        record=lambda _: ({"candidates": [ITEM]}, None),
+        output=lambda stage, name, item: tmp_path / "run/08-card/attempt-1/machine/measured" / item,
+        out=tmp_path / "run",
+        runner={"tree": str(tree)},
+        config={"goal": GOAL},
+        fixed={"tree": "abc"},
+        rehearsal=True,
+    )
+    out = tmp_path / "decide"
+    out.mkdir()
+    Decide().run(context, out)
+    kept = json.loads((out / "kept.json").read_text())["kept"]
+    accepted = f"08-card/attempt-1/machine/measured/{ITEM}/accepted"
+    assert kept == [{"candidate": ITEM, "schemas": {NAME: "1"}, "accepted": accepted}]
+
+
+def test_the_report_names_the_frozen_schema_files_and_the_measured_ones(tmp_path):
+    entry = {"status": PASSED, "reason": "", "step": "", "error": "", "destination": "", "attempt": 2}
+    outputs = {"patch": {"measure_plan": {"path": f"measure/{ITEM}/plan"}}}
+    outputs["card"] = {"measured": {"path": f"machine/measured/{ITEM}"}}
+    stages = [SimpleNamespace(name=name, label="-") for name in ("patch", "card", "decide")]
+    record = {
+        "status": PASSED,
+        "attempt": 1,
+        "seconds": 0,
+        "level": "",
+        "reason": "",
+        "step": "",
+        "error": "",
+    }
+    record |= {"label": "-", "programs": "p"}
+    decided = {"candidates": {ITEM: {"destination": "kept", "reason": "", "rules": {"hit": "yes"}}}}
+
+    def latest(index, stage):
+        said = record | {"stage": stage.name}
+        if stage.name == "decide":
+            said["facts"] = decided
+        else:
+            said |= {"table": True, "items": {ITEM: entry | {"outputs": outputs[stage.name]}}}
+        return said, tmp_path / f"run/0{index}-{stage.name}/attempt-1"
+
+    used = {"machine_starts": 1, "card_hours": 0.1}
+    run = {"used": used, "log": [{"programs": "p"}]}
+    records = SimpleNamespace(run=lambda: run, latest=latest, out=tmp_path / "run")
+    said = report.collect(records, stages, 0, len(stages))
+    held = said["candidates"][ITEM]
+    assert held["schema_files_frozen"] == f"00-patch/attempt-2/measure/{ITEM}/plan"
+    assert held["schema_files_measured"] == f"01-card/attempt-2/machine/measured/{ITEM}"
+    written = report.markdown(said)
+    assert f"- schema files frozen: {held['schema_files_frozen']}" in written
+    assert f"- schema files measured: {held['schema_files_measured']}" in written

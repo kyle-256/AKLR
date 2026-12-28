@@ -1,5 +1,5 @@
 """⑩ What is kept, what is rolled back and why, for every candidate, from the records alone. Nothing is applied to the
-runner's tree: what is kept is written as a list of patches the next round starts on.
+runner's tree: what is kept is written as a list of patches and schema files the next round starts on.
 
 A candidate is kept only where all five hold: it was served by the new path, no error is above the engine's, the memory
 holds the load, the workload is faster end to end by more than the spread, and that was measured in service, not on a
@@ -82,6 +82,10 @@ class Decide(Stage):
             if "patch" in tables["patch"][item]["outputs"]:
                 held["patch"] = str(context.output("patch", "patch", item).relative_to(context.out))
                 held["sha256"] = tables["patch"][item]["outputs"]["patch"]["sha256"]
+            if schemas := tables["card"][item]["facts"].get("schemas"):
+                # as the card's machine wrote them, copied over the tree's files of the same paths
+                accepted = context.output("card", "measured", item) / "accepted"
+                held |= {"schemas": schemas, "accepted": str(accepted.relative_to(context.out))}
             kept.append(held)
         state.write_json(out / "decision.json", decisions)
         state.write_json(out / "kept.json", {"on": context.fixed["tree"], "kept": kept})
@@ -95,9 +99,14 @@ class Decide(Stage):
         kept = [item for item, decision in decisions.items() if decision["destination"] == "kept"]
         if len(kept) < 2:
             return
-        patches = [context.items("patch")[item]["outputs"]["patch"]["sha256"] for item in kept]
+        made = [context.items("patch")[item]["outputs"] for item in kept]
+        patches = [outputs["patch"]["sha256"] for outputs in made if "patch" in outputs]
+        schemas = {}
+        for item in kept:
+            # where two change one file, the run of them together cannot hold both and is not of these candidates
+            schemas |= context.items("card")[item]["facts"].get("schemas") or {}
         results = read(context.output("card", "combined", kept[0]))
-        status, reason, _, facts = judge(results, context.config["goal"], patches, context.rehearsal)
+        status, reason, _, facts = judge(results, context.config["goal"], patches, context.rehearsal, schemas)
         points = [str(point) for point in context.config["goal"]["points"]]
         gains = {
             item: min(context.items("compare")[item]["facts"][p]["gain"] for p in points) for item in kept

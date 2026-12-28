@@ -4,6 +4,11 @@ from discover.flow import state
 from discover.flow.interface import FAILED, JUDGED, PASSED
 
 ENDED = {0: "complete", 1: "stopped", 3: "complete, with something not confirmed"}
+# (stage, output, key of a candidate) of the directories that hold its schema files
+SCHEMA_FILES = (
+    ("patch", "measure_plan", "schema_files_frozen"),
+    ("card", "measured", "schema_files_measured"),
+)
 
 
 def collect(records, stages, ended, reached):
@@ -36,6 +41,13 @@ def collect(records, stages, ended, reached):
                 | {"stage": stage.name}
             )
             held |= {"stage": stage.name, "status": entry["status"]}
+            # both versions of a measured schema file are kept: the one frozen before the card, and the machine's
+            for of_stage, output, key in SCHEMA_FILES:
+                if stage.name == of_stage and output in entry.get("outputs", {}):
+                    place = (
+                        directory.parent / f"attempt-{entry['attempt']}" / entry["outputs"][output]["path"]
+                    )
+                    held[key] = str(place.relative_to(records.out))
             if entry["destination"]:
                 held["destination"] = entry["destination"]
     last, _ = records.latest(len(stages) - 1, stages[-1])
@@ -83,6 +95,9 @@ def markdown(said):
         if decision["reason"]:
             lines.append(f"Why: {decision['reason']}.")
         lines += [f"- {name}: {value}" for name, value in decision["rules"].items()]
+        for _, _, key in SCHEMA_FILES:
+            if place := said["candidates"].get(item, {}).get(key):
+                lines.append(f"- {key.replace('_', ' ')}: {place}")
     if said["interventions"]:
         lines += ["", "## What a person did", ""]
         for entry in said["interventions"]:

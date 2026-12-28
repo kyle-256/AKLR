@@ -10,8 +10,9 @@ from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome
 from discover.flow.stages.card import read
 
 
-def judge(results, goal, patches, rehearsal):
-    """``(status, reason, detail, facts)`` of one comparison; ``patches``: the digests B has to differ by."""
+def judge(results, goal, patches, rehearsal, schemas=None):
+    """``(status, reason, detail, facts)`` of one comparison. B has to differ by exactly ``patches``, their digests,
+    and ``schemas``, {path in the tree: digest} of the schema files put there."""
     if top := repository.found():  # else the caller has put the benchmarks of its own tree on the path
         sys.path.insert(0, str(top / "benchmarks"))
     from workload.measure import compare
@@ -20,7 +21,9 @@ def judge(results, goal, patches, rehearsal):
         return FAILED, "no_comparison", "there is no readable record", {}
     if results.get("stand_in") and not rehearsal:
         return FAILED, "stand_in", "a stand-in's record", {}
-    if sorted(results.get("candidate", {}).get("patches", [])) != sorted(patches):
+    said = results.get("candidate", {})
+    same = sorted(said.get("patches", [])) == sorted(patches) and said.get("schemas", {}) == (schemas or {})
+    if not same or not (patches or schemas):
         return FAILED, "other_patch", "B does not differ from A by exactly this candidate", {}
     if results.get("outcome") == "invalid":
         return JUDGED, "not_hit", str(results.get("error"))[:500], {}
@@ -61,8 +64,13 @@ class Compare(ItemStage):
         for item in items:
             results = read(context.output("card", "compare", item))
             patch = context.items("patch")[item]["outputs"].get("patch")
+            schemas = context.items("card")[item]["facts"].get("schemas")
             status, reason, detail, facts = judge(
-                results, context.config["goal"], [patch["sha256"]] if patch else [], context.rehearsal
+                results,
+                context.config["goal"],
+                [patch["sha256"]] if patch else [],
+                context.rehearsal,
+                schemas,
             )
             destination = "rolled_back" if status == JUDGED else ""
             outcomes[item] = Outcome(
