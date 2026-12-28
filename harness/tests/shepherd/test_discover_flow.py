@@ -75,6 +75,17 @@ def test_the_whole_chain_keeps_one_candidate_and_rolls_one_back(done):
         "kernel_target",
         "waits_for_person",
     }
+    # the machine is sent one directory, which names everything in it by relative paths
+    sent = done / "run/08-card/attempt-1/job"
+    job = json.loads((sent / "job.json").read_text())
+    named = [
+        *job["sample"].values(),
+        *(path for files in job["candidates"].values() for path in files.values()),
+    ]
+    assert len(job["candidates"]) == 2 and all(
+        path.startswith("inputs/") and (sent / path).is_file() for path in named
+    )
+    assert str(done) not in (sent / "job.json").read_text()
     kept = json.loads((done / "run/10-decide/attempt-1/kept.json").read_text())["kept"]
     assert [held["candidate"] for held in kept] == [KEPT] and (done / "run" / kept[0]["patch"]).is_file()
 

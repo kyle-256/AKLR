@@ -74,13 +74,20 @@ def compared(conc, patches, scale):
 def card(fault, argv):
     """A candidate with an odd number gains 8 %, one with an even number less than the spread of its repetitions: what
     one gains does not depend on which others came along."""
-    job, out = json.loads(Path(argv[0]).read_text()), Path(argv[1])
+    job, out, sent = json.loads(Path(argv[0]).read_text()), Path(argv[1]), Path(argv[0]).parent
+    named = [
+        *job["sample"].values(),
+        *(path for files in job["candidates"].values() for path in files.values()),
+    ]
+    if missing := [path for path in named if Path(path).is_absolute() or not (sent / path).exists()]:
+        print(f"the job directory does not hold {missing}", file=sys.stderr)
+        return 2
     checks = {"stand_in": "no server is started"}
     passed = fault.get("card") != "isolation"
     write(out / "isolation_check.json", {"passed": passed, "checks": checks, "stand_in": True})
     conc, gained = job["concurrency"], []
     for index, (item, files) in enumerate(sorted(job["candidates"].items())):
-        digest = hashlib.sha256(Path(files["patch"]).read_bytes()).hexdigest()
+        digest = hashlib.sha256((sent / files["patch"]).read_bytes()).hexdigest()
         broken = fault.get("card") if index == 0 else None
         vram = {"fits": broken != "memory", "steady_gb": 100.0, "peak_gb": 104.0}
         vram |= {"kv_left_gb": 10.0 if broken == "memory" else 60.0, "kv_needed_gb": 40.0}

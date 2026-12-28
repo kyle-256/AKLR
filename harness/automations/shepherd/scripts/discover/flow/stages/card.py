@@ -1,6 +1,15 @@
 """⑧ The candidates that passed, on one machine and in one install: the card check of each (does it hit, are its errors
 no larger than the engine's, does the memory still hold the load) and then the same workload with and without it. The
-runner names the machine program (programs.card); it gets a job file and writes below its out directory:
+runner names the machine program (programs.card). It is given a job directory, the only thing of the run that goes to
+the machine besides the tree:
+
+    job.json                     {"candidates": {candidate: {name: path}}, "sample": {"manifest": path, "plan": path},
+                                  "goal", "workload", "concurrency"}, every path relative to the job directory
+    inputs/<candidate>/...       "patch", "record" (of the review), "triage", "chain" (the chain's directory, from ⑦)
+    inputs/sample/...            the sample's capture/manifest.json and plan.json
+
+A provider of machines also finds "job_dir", "tree" and "gpus" in the job it starts. The program writes below its out
+directory:
 
     isolation_check.json     {"passed": bool, "checks": {...}, "stand_in": bool}, before any server is started
     card/<candidate>.json    {"patch_sha256", "hit": {"served": bool, "evidence"}, "precision": {"above_native": bool},
@@ -13,14 +22,34 @@ Nothing is taken from the machine on its word but these records; this stage and 
 """
 
 import json
+import shutil
 import sys
 import time
+from pathlib import Path
 
 from discover import provider
 from discover.flow import state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
 
 SECONDS = {"start": 1800, "card": 14400}
+# what a candidate's earlier stages left that the machine is sent, by stage and output
+SENT = (("patch", "patch"), ("review", "record"), ("triage", "triage"), ("verify", "chain"))
+COLLECTING = "collecting the card job's inputs"
+
+
+def bring(source, target):
+    """``source``, a file or a directory of the run, copied into what the machine is sent. Links are refused: what one
+    points at is not part of the run."""
+    source = Path(source)
+    if source.is_symlink() or (source.is_dir() and any(path.is_symlink() for path in source.rglob("*"))):
+        raise Stop("link_in_inputs", COLLECTING, f"{source} is or holds a link")
+    if not source.exists():
+        raise Stop("missing_input", COLLECTING, f"{source} is not there")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        shutil.copytree(source, target)
+    else:
+        shutil.copyfile(source, target)
 
 
 def read(path):
@@ -41,15 +70,9 @@ class Card(ItemStage):
         command = context.runner["programs"].get("card")
         if not command:
             raise Stop("not_connected", "card", "the runner's configuration names no card program")
-        candidates = {}
-        for item in items:
-            candidates[item] = {
-                name: str(context.output(stage, name, item))
-                for stage, name in (("patch", "patch"), ("review", "record"), ("triage", "triage"))
-                if name in context.items(stage)[item]["outputs"]
-            }
+        job = self._collect(context, out / "job", items)
         machine = out / "machine"
-        record = self._on_a_machine(context, out, machine, command, candidates)
+        record = self._on_a_machine(context, out, machine, command, job)
         if record is None:
             said = "the machine failed twice"
             return {item: Outcome(FAILED, "machine", "the card job", said) for item in items}
@@ -61,17 +84,33 @@ class Card(ItemStage):
             raise Stop("stand_in", "the machine's isolation check", "a stand-in's record in a real run")
         return {item: self._judge(context, machine, item, record) for item in items}
 
-    def _on_a_machine(self, context, out, machine, command, candidates):
+    def _collect(self, context, directory, items):
+        """Make the job directory and return it."""
+        kept = Path(state.read_json(context.output("sample", "entry"))["sha256"]).parent
+        sample = {}
+        for name, source in (("manifest", kept / "capture/manifest.json"), ("plan", kept / "plan.json")):
+            sample[name] = f"inputs/sample/{name}.json"
+            bring(source, directory / sample[name])
+        candidates = {}
+        for item in items:
+            candidates[item] = {}
+            for stage, name in SENT:
+                if name in context.items(stage)[item]["outputs"]:
+                    candidates[item][name] = f"inputs/{item}/{name}"
+                    bring(context.output(stage, name, item), directory / candidates[item][name])
+        said = {"candidates": candidates, "sample": sample, "goal": context.config["goal"]}
+        said |= {name: context.config[name] for name in ("workload", "concurrency")}
+        state.write_json(directory / "job.json", said)
+        return directory
+
+    def _on_a_machine(self, context, out, machine, command, job_dir):
         plan = context.facts("preflight")
         limits = SECONDS | context.runner["limits_s"]
         for go in (1, 2):
             if machine.exists():
                 machine.rename(out / f"machine-failed-{go - 1}")
             machine.mkdir()
-            job_file = out / f"job-{go}.json"
-            said = {"candidates": candidates, "goal": context.config["goal"], "tree": context.runner["tree"]}
-            said |= {name: context.config[name] for name in ("workload", "concurrency")}
-            state.write_json(job_file, said)
+            job_file = job_dir / "job.json"
             words = {"python": sys.executable, "job": str(job_file), "out": str(machine)}
             words["tree"] = context.runner["tree"]
             gpus = plan.get("gpus", context.config["gpus"])  # a kept sample's preflight says no number
@@ -80,6 +119,9 @@ class Card(ItemStage):
                 "command": [word.format(**words) for word in command],
                 "out": str(machine),
                 "plan": str(job_file),
+                "job_dir": str(job_dir),
+                "tree": context.runner["tree"],
+                "gpus": gpus,
                 "deadline": time.time() + limits["card"],
             }
             record = {"provider": context.runner["provider"], "stand_in": context.rehearsal}
