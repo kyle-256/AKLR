@@ -75,6 +75,8 @@ A kernel refused by one of these three still has its errors at every size and it
 how far off it is. `RUN/results.json` holds, for every size, both kernels' errors pooled over the seeds, which is what
 is judged, and under `by_seed` those of each seed alone. Each result that is not suggested names which way under
 `failed`: `error`, `speed`, `baseline` (the card does not find the Baseline the same) or `did_not_run` (a step gave no
-numbers). `RUN/note.md` says errors and speed apart. The schema files
+numbers). The validation measures every row of a file again, so a file under `RUN/accepted` is the frozen one with the
+new numbers in the rows whose errors were compared and in no other: what the other rows serve does not change.
+`RUN/note.md` says errors and speed apart. The schema files
 under `RUN/accepted` go into a change of their own, and a comparison of the service with and without them is still to be
 run.

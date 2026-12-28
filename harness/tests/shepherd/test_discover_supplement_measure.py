@@ -139,7 +139,9 @@ def listed(tmp_path, schemas=(SCHEMA,)):
     for schema in schemas:
         held = tmp_path / "schemas" / schema
         held.parent.mkdir(parents=True, exist_ok=True)
-        held.write_text("{}\n")
+        held.write_text(
+            json.dumps({"workloads": [{"axes": {"n_tokens": 8}}, {"axes": {"n_tokens": 16}}]}) + "\n"
+        )
         rows.append(
             {
                 "contract": "x@1.0",
@@ -313,6 +315,17 @@ def test_an_entry_says_which_way_it_did_not_pass(tmp_path, steps, failed):
     [result] = measure.run(tmp_path / "plan", out, card, 1.0)
     assert (result["failed"], result["suggested"]) == (failed, not failed)
     assert (out / "accepted" / schema).exists() is (not failed)
+
+
+def test_only_the_rows_whose_errors_were_compared_change_in_the_accepted_file(tmp_path):
+    rows = [{"axes": {"n_tokens": n}, "scalars": {"epsilon": 1e-05}} for n in (4, 8)]
+    rows[0] |= {"accuracy": "passed", "speedup": 1.4, "microseconds": 2.0}
+    frozen, written = tmp_path / "frozen.json", tmp_path / "written.json"
+    frozen.write_text(json.dumps({"name": "k", "workloads": rows}))
+    again = [w | {"accuracy": "failed", "speedup": 0.5, "microseconds": 9.0} for w in rows]
+    written.write_text(json.dumps({"name": "other", "kernel": {}, "workloads": again[::-1]}))
+    said = json.loads(measure.of_these_rows(frozen, written, [{"n_tokens": 8}]))
+    assert said == {"name": "k", "workloads": [rows[0], again[1]]}
 
 
 def test_an_entry_that_is_not_the_same_on_the_card_says_so_as_its_way(tmp_path):

@@ -52,6 +52,8 @@ SEEDS = [0, 1, 2, 3, 4]
 # why an entry is not suggested: a number above the native kernel's, or not faster by enough, or the Baseline is not what
 # the sample ran, or a step did not give its numbers
 FAILED = ("error", "speed", "baseline", "did_not_run")
+# what a validation writes into a row of a schema file
+MEASURED = ("accuracy", "speedup", "microseconds")
 RULES = [
     "an entry is measured only where the Baseline check says same of its contract at every size, without a card and "
     "again on it",
@@ -313,6 +315,22 @@ def described(entry, native):
     }
 
 
+def of_these_rows(frozen, written, rows):
+    """The text of the frozen schema file with what the validation measured of ``rows``, and of no other row. The
+    validation measures every row of a file again: a row whose errors were not compared here is not to change what it
+    serves."""
+    held, measured = json.loads(frozen.read_text()), json.loads(written.read_text())
+    said = {json.dumps([w["axes"], w.get("scalars")], sort_keys=True): w for w in measured["workloads"]}
+    for workload in held["workloads"]:
+        if workload["axes"] not in rows:
+            continue
+        found = said[json.dumps([workload["axes"], workload.get("scalars")], sort_keys=True)]
+        for name in MEASURED:
+            workload.pop(name, None)
+        workload |= {name: found[name] for name in MEASURED if name in found}
+    return json.dumps(held, indent=2, ensure_ascii=False) + "\n"
+
+
 def judge(entry, index, steps, least, native):
     """One entry's result: what each step said, and why it is not suggested where it is not: in words under "why", and
     as one of FAILED under "failed"."""
@@ -458,7 +476,8 @@ def run(plan_dir, out, steps, least):
         if written is not None:
             accepted = out / "accepted" / entry["schema"]
             accepted.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(written, accepted)
+            frozen = plan_dir / "schemas" / entry["schema"]
+            accepted.write_text(of_these_rows(frozen, written, entry["rows"]), encoding="utf-8")
         # written after every entry: a job that is cut off keeps what it judged
         (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
         (out / "note.md").write_text(note(results))
