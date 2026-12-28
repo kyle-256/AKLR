@@ -114,11 +114,12 @@ def cannot_of(values):
 
 
 # the only reasons of the check's environment for which a change it did not decide may still go on a card (card/plan.py)
-CAUSES = ("missing_module", "aiter_version", "too_large_here", "no_reference")
+CAUSES = ("missing_module", "aiter_version", "too_large_here", "no_reference", "config_unpublished")
 # how a module that the image holds no build of shows: AITER tries to compile it on its first call, which fails here
 NOT_BUILT = ("failed jit build", "raise_build_error", "] build [module_")
-# verify_in_image.TOO_BIG, which this process does not import
+# verify_in_image.TOO_BIG and the words of publish_server, which this process does not import
 TOO_BIG = "the sampled shapes are too large to run here"
+NO_COMMAND = "the case names no start command"
 
 
 def cause_of(result):
@@ -127,6 +128,10 @@ def cause_of(result):
     numbers = result.get("numbers") or {}
     if result.get("verdict") != "undecided" or numbers.get("status") == "differ":
         return None
+    if (result.get("raised") or {}).get("unpublished"):
+        # without a start command there is no server to put on a card either: that is not excused
+        config = result.get("server_config") or {}
+        return None if config.get("why") == NO_COMMAND else "config_unpublished"
     aiter = result.get("aiter") or {}
     if aiter and aiter.get("from") is None:
         return "aiter_version"  # the sample's AITER could not be put there
@@ -168,6 +173,9 @@ def judge(case, facts, touched):
         said = (
             f"{raised.get('type')} at {raised.get('at') or 'a place outside the tree'}: {raised.get('said')}"
         )
+        if raised.get("unpublished"):
+            why = (facts.get("server_config") or {}).get("why") or "the part it reads is not among them"
+            return undecided(f"the check did not publish the engine's config ({why}): {said}", facts)
         if raised.get("at") and raised.get("broken") and "returned" in native:
             return not_taken(f"the route raises {said}", facts)
         return undecided(f"the call raised {said}", facts)

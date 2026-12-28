@@ -516,6 +516,13 @@ def place(filename, line):
     return f"{os.path.relpath(os.path.realpath(filename), TREE)}:{line}"
 
 
+def unpublished(error):
+    """Whether ``error`` is the engine refusing to read a part of its runtime config that was not published."""
+    frames = traceback.extract_tb(error.__traceback__)
+    refused = isinstance(error, ValueError) and "not published" in str(error)
+    return refused and bool(frames) and frames[-1].filename.endswith("sglang/srt/runtime_context.py")
+
+
 def publish_server(server):
     """Publish the engine's runtime config as its own parser reads the recipe's start command: a route reads it when
     it is called. No model is read, so a value the engine would take from one stays as given."""
@@ -831,7 +838,8 @@ def main():
     except SystemExit as e:
         say({"verdict": "not_taken", "why": f"the plugin cannot start: {e}"[:400], "target": target})
     except Exception as e:  # noqa: BLE001
-        undecided(f"the plugin did not start here: {type(e).__name__}: {e}"[:300])
+        read = {"raised": {"unpublished": unpublished(e)}, "server_config": server_config}
+        undecided(f"the plugin did not start here: {type(e).__name__}: {e}"[:300], **read)
 
     installed = hook.sglang_version()
     on_target = [r for r in hook.routes() if r.target == target]
@@ -1029,6 +1037,7 @@ def main():
             "said": patched.get("said"),
             "at": at,
             "broken": broken,
+            "unpublished": unpublished(error),
         }
     say(facts)
 

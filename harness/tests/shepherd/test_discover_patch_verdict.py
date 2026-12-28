@@ -1,8 +1,10 @@
 """The verdict of a card-less check is reached outside the sandbox: only that program says "taken", and it decides
 nothing from facts that are incomplete, speak of another call or name code the patch did not touch."""
 
+import ast
 import json
 import sys
+import traceback
 from pathlib import Path
 
 import pytest
@@ -264,3 +266,52 @@ def test_the_cause_codes_are_the_ones_the_card_takes():
     assert f'TOO_BIG = "{verdict.TOO_BIG}"' in check
     plan = (Path(verdict.__file__).parents[1] / "card/plan.py").read_text()
     assert f"ENVIRONMENT = {verdict.CAUSES}".replace("'", '"') in plan
+
+
+UNPUBLISHED = {"type": "ValueError", "said": "config namespace 'exec' not published", "at": f"{ROUTE}:9"}
+UNPUBLISHED |= {"broken": True, "unpublished": True}
+
+
+@pytest.mark.parametrize(
+    ("config", "cause"),
+    [
+        ({"published": False, "why": "SystemExit: 2"}, "config_unpublished"),
+        ({"published": True, "resolved": False}, "config_unpublished"),
+        # nothing says how the server is started, so no card can serve it either
+        ({"published": False, "why": verdict.NO_COMMAND}, None),
+    ],
+)
+def test_a_read_of_config_that_the_check_did_not_publish_is_not_the_patch_s_fault(config, cause):
+    result = verdict.judge(CASE, facts(raised=UNPUBLISHED, server_config=config), TOUCHED)
+    assert result["verdict"] == "undecided" and "did not publish" in result["why"]
+    assert verdict.cause_of(result) == cause
+    # the same words raised by the route itself are its own fault
+    own = facts(raised=UNPUBLISHED | {"unpublished": False}, server_config=config)
+    own = verdict.judge(CASE, own, TOUCHED)
+    assert own["verdict"] == "not_taken" and verdict.cause_of(own) is None
+
+
+def raised_at(filename, text):
+    space = {}
+    exec(compile(f"def read():\n    raise ValueError({text!r})\n", filename, "exec"), space)
+    with pytest.raises(ValueError) as caught:
+        space["read"]()
+    return caught.value
+
+
+def of_the_check(*names):
+    """Functions of verify_in_image.py, which is a program and cannot be imported."""
+    source = ast.parse((Path(verdict.__file__).parent / "verify_in_image.py").read_text())
+    picked = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    space = {"traceback": traceback}
+    exec(compile(ast.Module(picked, []), "verify_in_image", "exec"), space)
+    return [space[name] for name in names]
+
+
+def test_only_the_engine_s_own_refusal_counts_as_unpublished_config():
+    unpublished, publish_server = of_the_check("unpublished", "publish_server")
+    engine, text = "/x/sglang/srt/runtime_context.py", "config namespace 'exec' not published"
+    assert unpublished(raised_at(engine, text))
+    assert not unpublished(raised_at("/x/aklr/plugins/sglang/route.py", text))
+    assert not unpublished(raised_at(engine, "unknown config leaf"))
+    assert publish_server(None) == {"published": False, "why": verdict.NO_COMMAND}

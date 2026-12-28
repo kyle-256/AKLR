@@ -21,7 +21,13 @@ from discover import agents, endpoint, sandbox
 
 ALLOWED, REFUSED = "isolated_run_ok", "refused"
 # the causes, as the check without a card codes them, that are the environment's and not the change's
-ENVIRONMENT_CAUSES = ("missing_module", "aiter_version", "too_large_here", "no_reference")
+ENVIRONMENT_CAUSES = (
+    "missing_module",
+    "aiter_version",
+    "too_large_here",
+    "no_reference",
+    "config_unpublished",
+)
 # what a change may newly import, call or reach; anything else of these kinds is refused without asking
 IMPORTS = frozenset(
     "__future__ aiter aklr collections contextlib contextvars dataclasses enum flydsl functools importlib inspect "

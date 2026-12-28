@@ -85,7 +85,7 @@ JSON file a record passed with `--review-record FILE`, may stand for it:
 | `conclusion` | Who says it | What else is needed |
 | --- | --- | --- |
 | `verify_on_card` | a person who read the patch and why the check decided nothing | nothing |
-| `isolated_run_ok` | the automatic review (`discover/flow`), which says only that the patch may be run on an isolated machine | the check's own `cause_code` in `verify.json` (or `verify_built.json`) is one of `missing_module`, `aiter_version`, `too_large_here` or `no_reference`; that the check ran another AITER than the sample, or does not say which, `plan.py` sees itself and counts as `aiter_version` |
+| `isolated_run_ok` | the automatic review (`discover/flow`), which says only that the patch may be run on an isolated machine | the check's own `cause_code` in `verify.json` (or `verify_built.json`) is one of `missing_module`, `aiter_version`, `too_large_here`, `no_reference` or `config_unpublished`; that the check ran another AITER than the sample, or does not say which, `plan.py` sees itself and counts as `aiter_version` |
 
 All five are needed. Any other conclusion or cause keeps the patch off the card, and so does a record of another sha256:
 a patch changed by a byte is reviewed again. A record is a permission to try and nothing more: whether the patch is
