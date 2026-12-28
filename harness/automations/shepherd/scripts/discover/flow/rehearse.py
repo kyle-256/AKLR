@@ -158,9 +158,9 @@ def verify(context, out, items):
 def _chain_directory(directory, item):
     """A stand-in for what patch/chain.py leaves: the two files a card check reads of it, beside what an agent was told
     and the ledger of one request, which stay here."""
-    state.write_json(directory / "summary.json", {"rows": [], "stand_in": True})
     written = directory / "write" / item
     written.mkdir(parents=True)
+    state.write_json(directory / "summary.json", {"rows": [], "stand_in": True})
     state.provider.put(written / "plugin.patch", "a stand-in\n")
     state.provider.put(written / "agent.log", "a stand-in's transcript\n")
     state.provider.put(written / LEDGER, json.dumps({"requests": 1}) + "\n")
