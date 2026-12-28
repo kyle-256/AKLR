@@ -247,6 +247,22 @@ def test_the_step_before_the_change_of_user_tells_the_number_it_joined(number, s
     assert (done.returncode, done.stdout) == (0, said), done.stderr
 
 
+def test_no_exit_status_is_lost_however_short_the_command():
+    """A command may have ended before the reaper asks: nothing but its own wait may collect it."""
+    command = [
+        sys.executable,
+        "-I",
+        str(SCRIPTS / "discover/reaper.py"),
+        str(os.getpid()),
+        "sh",
+        "-c",
+        "exit 3",
+    ]
+    with ThreadPoolExecutor(48) as pool:
+        codes = list(pool.map(lambda _: subprocess.run(command).returncode, range(800)))
+    assert {code: codes.count(code) for code in set(codes)} == {3: 800}
+
+
 def test_the_step_before_the_change_of_user_says_why_it_stopped():
     done = before_the_change_of_user(
         "def full(libc):\n    raise OSError(errno.EDQUOT, 'no new session keyring could be joined')\n"

@@ -41,7 +41,10 @@ def main(job, *command):
             raise OSError(ctypes.get_errno(), "the sandbox's processes could not be taken over")
     if os.getppid() != int(job):  # it died before its death could be asked for: nothing is started
         return 1
-    child = subprocess.Popen(command, start_new_session=True).pid
+    # kept until the end: a Popen that is let go collects its child itself where that has ended already, and then the
+    # status of a short command is lost
+    process = subprocess.Popen(command, start_new_session=True)
+    child = process.pid
     group.append(child)
     if told:  # told to end while the command was being started
         end()
@@ -56,7 +59,7 @@ def main(job, *command):
             group.clear()
         status = os.waitpid(ended, 0)[1]
         if ended == child:
-            code = os.waitstatus_to_exitcode(status)
+            code = process.returncode = os.waitstatus_to_exitcode(status)
     if code < 0:
         if -code != signal.SIGKILL:
             signal.signal(-code, signal.SIG_DFL)
