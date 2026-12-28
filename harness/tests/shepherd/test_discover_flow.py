@@ -518,3 +518,21 @@ def test_what_a_resumed_run_refuses(done, tmp_path):
     config.write_text(json.dumps(json.loads(config.read_text()) | {"concurrency": 16}))
     ran = flow("--rehearse", "--out", place / "run", "--setup", tmp_path / "other/setup", "--resume")
     assert ran.returncode == 2 and "start a new run" in ran.stderr, ran.stderr[-2000:]
+
+
+def test_a_question_the_ranking_does_not_list_is_a_candidate_too(tmp_path):
+    from discover.flow.stages.analyse import candidates_of
+
+    sites = [{"id": "Q1", "verdict": "route_missing", "file": "a.py", "function": "f"}]
+    sites += [
+        {"id": "Q6", "verdict": "copy_only", "file": name, "function": "g"} for name in ("b.py", "c.py")
+    ]
+    (tmp_path / "decode/rank").mkdir(parents=True)
+    ranked = {"kernel": [{"id": "Q1", "contract": "c@1"}], "said_of": sites}
+    (tmp_path / "decode/rank/ranked.json").write_text(json.dumps(ranked))
+    found = candidates_of(tmp_path)
+    assert {item: row["section"] for item, row in found.items()} == {
+        "decode-Q1": "kernel",
+        "decode-Q6": "said",
+    }
+    assert [site["file"] for site in found["decode-Q6"]["call_sites"]] == ["b.py", "c.py"]

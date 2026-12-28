@@ -7,7 +7,8 @@ from discover import job
 from discover.flow import rehearse, state
 from discover.flow.interface import Done, Stage, Stop
 
-SECTIONS = ("reuse", "kernel", "check", "hold", "low")
+# the lists of ranked.json, in the order candidates are taken up; "said": concluded by the diagnosis and in none of them
+SECTIONS = ("reuse", "kernel", "check", "hold", "low", "said")
 
 
 def candidates_of(run_directory):
@@ -19,6 +20,11 @@ def candidates_of(run_directory):
         for section in SECTIONS:
             for row in ranked.get(section, []):
                 found[f"{phase}-{row['id']}"] = row | {"phase": phase, "section": section}
+        for said in ranked.get("said_of", []):  # every question has to go somewhere, listed or not
+            row = {"id": said["id"], "verdict": said["verdict"], "phase": phase, "section": "said"}
+            row = found.setdefault(f"{phase}-{said['id']}", row)
+            if row["section"] == "said":
+                row.setdefault("call_sites", []).append({name: said[name] for name in ("file", "function")})
     return found
 
 
