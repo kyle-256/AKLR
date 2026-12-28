@@ -83,9 +83,13 @@ def test_the_whole_chain_keeps_one_candidate_and_rolls_one_back(done):
         *(path for files in job["candidates"].values() for path in files.values()),
     ]
     assert len(job["candidates"]) == 2 and all(
-        path.startswith("inputs/") and (sent / path).is_file() for path in named
+        path.startswith("inputs/") and (sent / path).exists() for path in named
     )
     assert str(done) not in (sent / "job.json").read_text()
+    for item, files in job["candidates"].items():  # of a directory, what a card check reads and nothing else
+        chain = sent / files["chain"]
+        carried = sorted(path.relative_to(chain).as_posix() for path in chain.rglob("*") if path.is_file())
+        assert carried == ["summary.json", f"write/{item}/plugin.patch"]
     kept = json.loads((done / "run/10-decide/attempt-1/kept.json").read_text())["kept"]
     assert [held["candidate"] for held in kept] == [KEPT] and (done / "run" / kept[0]["patch"]).is_file()
 
@@ -276,6 +280,40 @@ def test_the_model_s_limit_stops_before_anyone_asks(done, tmp_path):
     rows = stages(place)
     assert (rows["discover"]["reason"], rows["discover"]["level"]) == ("limit_model_use", "chain")
     assert "output_tokens" in rows["discover"]["error"]
+
+
+def test_what_a_stage_asked_of_the_model_is_counted_once(done):
+    """A candidate's chain directory holds the ledger of what writing it asked for. ⑧ sends the directory on, and
+    after it the run's count is still what the stages' own ledgers say."""
+    from discover import endpoint
+
+    run = done / "run"
+    ledgers = {path.relative_to(run): endpoint.spent_by(path) for path in run.rglob("model_use.jsonl")}
+    assert not [path for path in ledgers if path.parts[0] == "08-card"]
+    written = [said for path, said in ledgers.items() if path.parts[0] == "06-verify"]
+    assert len(written) == 2
+    counted = json.loads((run / "report.json").read_text())["used"]["model"]["requests"]
+    assert counted == sum(said.get("requests", 0) for said in ledgers.values()) >= len(written)
+
+
+def test_only_the_listed_files_of_a_directory_are_sent(tmp_path):
+    from discover.flow.interface import Stop
+    from discover.flow.stages import card
+
+    chain = tmp_path / "chain"
+    (chain / "write/q").mkdir(parents=True)
+    for name in ("summary.json", "write/q/plugin.patch", "write/q/agent.log", "write/q/model_use.jsonl"):
+        (chain / name).write_text("{}")
+    card.bring(chain, tmp_path / "sent", card.CHAIN)
+    sent = sorted(p.relative_to(tmp_path / "sent").as_posix() for p in (tmp_path / "sent").rglob("*.*"))
+    assert sent == ["summary.json", "write/q/plugin.patch"]
+    (chain / "write/linked").symlink_to(chain / "write/q")  # the pattern follows it: it is refused
+    with pytest.raises(Stop, match="link_in_inputs"):
+        card.bring(chain, tmp_path / "again", card.CHAIN)
+    (chain / "write/linked").unlink()
+    (chain / "summary.json").unlink()
+    with pytest.raises(Stop, match="missing_input"):
+        card.bring(chain, tmp_path / "again", card.CHAIN)
 
 
 def test_what_was_asked_of_the_model_is_read_from_the_ledgers(tmp_path):

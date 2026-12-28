@@ -5,7 +5,8 @@ the machine besides the tree:
 
     job.json                     {"candidates": {candidate: {name: path}}, "sample": {"manifest": path, "plan": path},
                                   "goal", "workload", "concurrency"}, every path relative to the job directory
-    inputs/<candidate>/...       "patch", "record" (of the review), "triage", "chain" (the chain's directory, from ⑦)
+    inputs/<candidate>/...       "patch", "record" (of the review), "triage"; "chain" (from ⑦) and "measured" (from
+                                  ⑥) are directories, of which the files of SENT alone are sent
     inputs/sample/...            the sample's capture/manifest.json and plan.json
 
 A provider of machines also finds "job_dir", "tree" and "gpus" in the job it starts. The program writes below its out
@@ -32,24 +33,40 @@ from discover.flow import state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
 
 SECONDS = {"start": 1800, "card": 14400}
-# what a candidate's earlier stages left that the machine is sent, by stage and output
-SENT = (("patch", "patch"), ("review", "record"), ("triage", "triage"), ("verify", "chain"))
+# What a candidate's earlier stages left that the machine is sent: (stage, output, files). None: the output is one file.
+# A directory is never sent whole, it also holds what agents said and were told, logs and the ledgers the run's model
+# use is counted from: only what card/plan.py reads of it goes, and the first of its files has to be there.
+CHAIN = ("summary.json", "handoff/*/index.json", "handoff/*/*/case.json", "write/*/plugin.patch")
+CHAIN += ("write/*/verify.json", "write/*/verify_built.json")
+SENT = (
+    ("patch", "patch", None),
+    ("patch", "measured", ("results.json", "accepted/**/*.json")),
+    ("review", "record", None),
+    ("triage", "triage", None),
+    ("verify", "chain", CHAIN),
+)
 COLLECTING = "collecting the card job's inputs"
 
 
-def bring(source, target):
-    """``source``, a file or a directory of the run, copied into what the machine is sent. Links are refused: what one
-    points at is not part of the run."""
+def bring(source, target, files=None):
+    """``source``, a file of the run, or of a directory of it the ``files`` named by their patterns, copied into what
+    the machine is sent. Links are refused: what one points at is not part of the run."""
     source = Path(source)
-    if source.is_symlink() or (source.is_dir() and any(path.is_symlink() for path in source.rglob("*"))):
-        raise Stop("link_in_inputs", COLLECTING, f"{source} is or holds a link")
-    if not source.exists():
+    if not source.exists() and not source.is_symlink():
         raise Stop("missing_input", COLLECTING, f"{source} is not there")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if source.is_dir():
-        shutil.copytree(source, target)
+    if files is None:
+        found = [(source, target)]
     else:
-        shutil.copyfile(source, target)
+        if not (source / files[0]).is_file():
+            raise Stop("missing_input", COLLECTING, f"{source / files[0]} is not there")
+        matched = sorted({path for pattern in files for path in source.glob(pattern)})
+        found = [(path, target / path.relative_to(source)) for path in matched]
+    for path, place in found:
+        within = [path, *path.parents[: len(path.relative_to(source).parts)]]
+        if any(one.is_symlink() for one in within) or not path.is_file():
+            raise Stop("link_in_inputs", COLLECTING, f"{path} is a link, below one, or no file")
+        place.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, place)
 
 
 def read(path):
@@ -94,10 +111,10 @@ class Card(ItemStage):
         candidates = {}
         for item in items:
             candidates[item] = {}
-            for stage, name in SENT:
+            for stage, name, files in SENT:
                 if name in context.items(stage)[item]["outputs"]:
                     candidates[item][name] = f"inputs/{item}/{name}"
-                    bring(context.output(stage, name, item), directory / candidates[item][name])
+                    bring(context.output(stage, name, item), directory / candidates[item][name], files)
         said = {"candidates": candidates, "sample": sample, "goal": context.config["goal"]}
         said |= {name: context.config[name] for name in ("workload", "concurrency")}
         state.write_json(directory / "job.json", said)

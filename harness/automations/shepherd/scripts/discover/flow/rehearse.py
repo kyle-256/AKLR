@@ -13,6 +13,7 @@ from pathlib import Path
 from discover import endpoint, job
 from discover.demo import answers
 from discover.flow import state
+from discover.flow.engine import LEDGER
 from discover.flow.interface import JUDGED, PASSED, Outcome, Stop
 
 SCRIPTS = Path(__file__).resolve().parents[2]
@@ -149,8 +150,21 @@ def verify(context, out, items):
             continue
         said = {"wiring": "taken", "numbers": "match", "cause": "", "stand_in": True}
         state.write_json(out / f"{item}.json", said)
-        outcomes[item] = Outcome(PASSED, outputs={"verdict": f"{item}.json"}, facts=said)
+        outputs = {"verdict": f"{item}.json", "chain": _chain_directory(out / f"{item}-chain", item)}
+        outcomes[item] = Outcome(PASSED, outputs=outputs, facts=said)
     return outcomes
+
+
+def _chain_directory(directory, item):
+    """A stand-in for what patch/chain.py leaves: the two files a card check reads of it, beside what an agent was told
+    and the ledger of one request, which stay here."""
+    state.write_json(directory / "summary.json", {"rows": [], "stand_in": True})
+    written = directory / "write" / item
+    written.mkdir(parents=True)
+    state.provider.put(written / "plugin.patch", "a stand-in\n")
+    state.provider.put(written / "agent.log", "a stand-in's transcript\n")
+    state.provider.put(written / LEDGER, json.dumps({"requests": 1}) + "\n")
+    return directory.name
 
 
 def shown_by(stage, record, reason):
