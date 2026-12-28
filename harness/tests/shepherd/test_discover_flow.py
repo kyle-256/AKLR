@@ -369,6 +369,42 @@ def test_only_the_listed_files_of_a_directory_are_sent(tmp_path):
         card.bring(chain, tmp_path / "again", card.CHAIN)
 
 
+def test_the_registration_of_a_registered_model_goes_with_its_sample(tmp_path):
+    from types import SimpleNamespace
+
+    from discover.flow.interface import Stop
+    from discover.flow.stages import card
+
+    kept, entry, runners = tmp_path / "sample", tmp_path / "entry.json", tmp_path / "runners"
+    (kept / "capture").mkdir(parents=True)
+    (kept / "capture/manifest.json").write_text(json.dumps({"registered": {"sha256": "0"}}))
+    (kept / "plan.json").write_text("{}")
+    entry.write_text(json.dumps({"sha256": str(kept / "SHA256SUMS")}))
+    (runners / "recipes").mkdir(parents=True)
+    (runners / "recipes/serving.json").write_text('{"gpus": 8}')
+    registration = runners / "models.yaml"
+
+    def names(recipe):
+        registration.write_text(f"models:\n  m:\n    recipes:\n      t/f: {{file: {recipe}}}\n")
+
+    names("recipes/serving.json")
+    config = {"goal": {}, "workload": "w", "concurrency": 1}
+    context = SimpleNamespace(
+        output=lambda *a: entry, items=lambda stage: {}, config=config, runner={}, rehearsal=True
+    )
+    with pytest.raises(Stop, match="missing_input"):
+        card.Card()._collect(context, tmp_path / "without", [])
+    context.runner["registered"] = str(registration)
+    sent = card.Card()._collect(context, tmp_path / "job", [])
+    named = sent / json.loads((sent / "job.json").read_text())["sample"]["registered"]
+    assert named.read_text() == registration.read_text()
+    assert (named.parent / "recipes/serving.json").read_text() == '{"gpus": 8}'
+    for outside in (str(runners / "recipes/serving.json"), "../sample/plan.json"):
+        names(outside)
+        with pytest.raises(Stop, match="bad_registration"):
+            card.Card()._collect(context, tmp_path / f"job-{len(outside)}", [])
+
+
 def test_what_was_asked_of_the_model_is_read_from_the_ledgers(tmp_path):
     from discover.flow import engine, state
 

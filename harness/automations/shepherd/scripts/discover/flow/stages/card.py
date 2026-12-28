@@ -8,7 +8,9 @@ the machine besides the tree:
     inputs/<candidate>/...       "patch", "record" (of the review), "triage"; "chain" (from ⑦) and "measured" (from
                                   ⑥) are directories, of which the files of SENT alone are sent
     inputs/sample/...            the sample's capture/manifest.json and plan.json, and as "server_log" the log of the
-                                 server it was taken of (a rehearsal's stand-in sample has none)
+                                 server it was taken of (a rehearsal's stand-in sample has none); where the sample is
+                                 of a model the runner registers, "registered": registration/registered.yaml, and
+                                 below it the recipe files it names, where it names them
 
 A provider of machines also finds "job_dir", "tree" and "gpus" in the job it starts. The program writes below its out
 directory:
@@ -71,6 +73,27 @@ def bring(source, target, files=None):
         shutil.copyfile(path, place)
 
 
+def bring_registration(source, target):
+    """The registration file, and the recipe files it names, which are read from beside it: below ``target``'s
+    directory they stand where they stood below ``source``'s."""
+    import yaml  # the benchmarks' own dependency, asked for only where a model is registered
+
+    bring(source, target)
+    try:
+        said = yaml.safe_load(target.read_text())
+        named = [
+            Path(recipe["file"]) for model in said["models"].values() for recipe in model["recipes"].values()
+        ]
+    except (yaml.YAMLError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Stop("bad_registration", COLLECTING, f"{source}: {type(error).__name__}: {error}") from error
+    for name in named:
+        found = source.parent / name
+        if name.is_absolute() or ".." in name.parts or found.resolve() != source.parent.resolve() / name:
+            said = f"{source} names the recipe {name}, which is not a file of its own directory, so it cannot be sent"
+            raise Stop("bad_registration", COLLECTING, said)
+        bring(found, target.parent / name)
+
+
 def read(path):
     """A record the machine wrote, or None."""
     if not path.is_file() or path.is_symlink():
@@ -122,6 +145,13 @@ class Card(ItemStage):
         if log.is_file() or not context.rehearsal:
             sample["server_log"] = "inputs/sample/server.log"
             bring(log, directory / sample["server_log"])
+        if state.read_json(kept / "capture/manifest.json").get("registered"):
+            # the sample holds what was taken of the registration, the machine resolves the workload from the file
+            if not (registration := context.runner.get("registered")):
+                said = "the sample is of a registered model, and the runner's configuration names no registration"
+                raise Stop("missing_input", COLLECTING, said)
+            sample["registered"] = "inputs/sample/registration/registered.yaml"
+            bring_registration(Path(registration), directory / sample["registered"])
         candidates = {}
         for item in items:
             candidates[item] = {}
