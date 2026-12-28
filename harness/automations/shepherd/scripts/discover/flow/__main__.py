@@ -38,6 +38,12 @@ def arguments(argv):
     )
     parser.add_argument("--redo", action="append", default=[], metavar="STAGE[:ITEM]")
     parser.add_argument("--until", metavar="STAGE", help="end after this stage; --resume goes on")
+    parser.add_argument(
+        "--add-limits",
+        type=Path,
+        metavar="RECORD",
+        help='with --resume: a record {"add": {...}, "by", "why"} that raises what this run may spend',
+    )
     parser.add_argument("--rehearse", action="store_true", help="no GPU, no model: stand-ins throughout")
     parser.add_argument(
         "--tree",
@@ -157,6 +163,7 @@ def main(argv=None):
             allow_new_programs=args.allow_new_programs,
             redo=args.redo,
             until=args.until,
+            add_limits=args.add_limits,
         )
     except (engine.Refused, rounds.Refused) as refused:
         print(f"refused: {refused}", file=sys.stderr)

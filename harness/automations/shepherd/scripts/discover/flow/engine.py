@@ -1,12 +1,14 @@
 """Runs the stages in order, keeps their records and decides what a resumed run does again.
 
 A resumed run is held to what it was started on: the configuration, the runner's file and the commit of its tree. A
-change of any of them is another run. A change of this repository's programs is not: it is how a fault of ours is
+change of any of them is another run. What it may spend is raised by a record a person hands to a resume (grant), and
+by nothing else; the record stays in the run's. A change of this repository's programs is not: it is how a fault of ours is
 fixed. It has to be allowed by name, what earlier programs left stays unless its stage says they can no longer be read,
 and the report says which stages those were. Nothing is taken over that changed since it was written.
 """
 
 import contextlib
+import json
 import subprocess
 import time
 import traceback
@@ -16,6 +18,8 @@ from discover import endpoint
 from discover.flow import report, rounds, state
 from discover.flow.interface import DESTINATIONS, FAILED, JUDGED, PASSED, Outcome, Stop
 
+# what a record can raise: what a run spends. Each of model's counts is raised by its own number
+RAISED = ("machine_starts", "card_hours", "model")
 # how a run ended, for whoever called: to the end with everything confirmed; stopped by a stage; not started; to the end
 # with something left unconfirmed (a candidate no stage could judge, a restore nothing shows)
 COMPLETE, STOPPED, REFUSED, UNFINISHED = 0, 1, 2, 3
@@ -72,6 +76,17 @@ class Context:
         record, _ = self.record(name)
         return record["items"] if record else {}
 
+    def limits(self):
+        """The configuration's limits with what was added to them for this run."""
+        limits = self.config["limits"]
+        for granted in self.records.run().get("grants", []):
+            add = granted["add"]
+            limits = limits | {name: limits[name] + add[name] for name in add if name != "model"}
+            if "model" in add:
+                raised = {name: held + add["model"].get(name, 0) for name, held in limits["model"].items()}
+                limits = limits | {"model": raised}
+        return limits
+
     def model_used(self):
         """What the run, and the rounds before it, have asked of the model, from the ledgers that whoever asked left
         below the run: one that was killed is counted too."""
@@ -90,7 +105,7 @@ class Context:
         """Write in ``directory`` a budget.json of what the run's limit leaves, for the program of a stage that asks a
         model, and return its path. Stop where nothing is left."""
         used = self.model_used()
-        left = {name: limit - used[name] for name, limit in self.config["limits"]["model"].items()}
+        left = {name: limit - used[name] for name, limit in self.limits()["model"].items()}
         if spent := sorted(name for name, value in left.items() if value <= 0):
             said = f"the run's limit is used up: {', '.join(spent)}"
             raise Stop("limit_model_use", "asking a model", said)
@@ -103,7 +118,7 @@ class Context:
         """One start of a machine of ``gpus`` cards for at most ``seconds``, counted against the run's limits. The most
         it may take is counted before it starts, so a run that dies keeps it, and what it took after."""
         run = self.records.run()
-        limits, used = self.config["limits"], run["used"]
+        limits, used = self.limits(), run["used"]
         most = gpus * seconds / 3600
         if used["machine_starts"] + 1 > limits["machine_starts"]:
             said = f"{used['machine_starts']} of {limits['machine_starts']} starts used"
@@ -355,7 +370,37 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
     return attempt.record
 
 
-def _start(context, stages, fixed, resume, allow_new_programs, redo, programs):
+def _grant(path, run, model):
+    """The record at ``path`` that raises limits of ``run``: {"add": {limit: how much}, "by", "why"}. Refused where it
+    says anything else, or was counted before."""
+    how = '{"add": {"machine_starts": 1, "card_hours": 5.5}, "by": "<who>", "why": "<why>"}'
+    path = Path(path)
+    try:
+        if path.is_symlink():
+            raise ValueError("it is a link")
+        data = path.read_bytes()
+        said = json.loads(data)
+        add = said["add"]
+        if set(said) != {"add", "by", "why"} or not all(str(said[name]).strip() for name in ("by", "why")):
+            raise ValueError("it holds add, by and why, and nothing else")
+        counts = add.get("model", {})
+        if not add or set(add) - set(RAISED) or set(counts) - set(model):
+            raise ValueError(f"it adds to {', '.join(RAISED)}, and of model to {', '.join(model)}")
+        numbers = [(name, value) for name, value in add.items() if name != "model"] + list(counts.items())
+        if not numbers or any(
+            type(value) not in ((int, float) if name == "card_hours" else (int,)) or not value > 0
+            for name, value in numbers
+        ):
+            raise ValueError("it adds numbers above nothing, whole ones but for card_hours")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Refused(f"{path} raises no limit ({type(error).__name__}: {error}); one reads {how}") from error
+    digest = state.digest_bytes(data)
+    if held := next((one for one in run.get("grants", []) if one["sha256"] == digest), None):
+        raise Refused(f"{path} was counted at {held['at']}: resume without it, or write another")
+    return said | {"sha256": digest}
+
+
+def _start(context, stages, fixed, resume, allow_new_programs, redo, programs, add_limits):
     records = context.records
     if records.run_file.exists():
         if not resume:
@@ -386,6 +431,12 @@ def _start(context, stages, fixed, resume, allow_new_programs, redo, programs):
             run |= {"round": context.after["round"], "carried": before}
             run["after"] = {name: context.after[name] for name in ("previous", "raised", "kind")}
     said = {"at": state.now(), "what": "resume" if resume else "start", "programs": programs}
+    if add_limits:
+        if not resume:
+            raise Refused("limits are added to a run there is: give --resume with the record")
+        granted = _grant(add_limits, run, context.config["limits"]["model"]) | {"at": said["at"]}
+        run.setdefault("grants", []).append(granted)
+        said |= {"limits_added": granted["add"], "by": granted["by"], "why": granted["why"]}
     if redo:
         said["redo"] = sorted(redo)
     if allow_new_programs:
@@ -394,7 +445,7 @@ def _start(context, stages, fixed, resume, allow_new_programs, redo, programs):
     records.save_run(run)
 
 
-def run(stages, context, fixed, resume=False, allow_new_programs=False, redo=(), until=None):
+def run(stages, context, fixed, resume=False, allow_new_programs=False, redo=(), until=None, add_limits=None):
     """Runs or goes on with a run, up to the stage ``until`` where one is named; returns how it ended. Raises Refused
     before anything ran."""
     context.places = {stage.name: (index, stage) for index, stage in enumerate(stages)}
@@ -402,7 +453,7 @@ def run(stages, context, fixed, resume=False, allow_new_programs=False, redo=(),
     if unknown := {name.split(":")[0] for name in [*redo, *filter(None, [until])]} - set(context.places):
         raise Refused(f"there is no stage {', '.join(sorted(unknown))}")
     programs = state.programs_digest()
-    _start(context, stages, fixed, resume, allow_new_programs, redo, programs)
+    _start(context, stages, fixed, resume, allow_new_programs, redo, programs, add_limits)
     candidates, earlier, ended = [], [], COMPLETE
     for index, stage in enumerate(stages):
         if stage.per_item:

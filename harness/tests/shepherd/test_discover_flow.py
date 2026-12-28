@@ -741,6 +741,41 @@ def test_what_a_measurement_accepted_is_in_the_commit_of_what_was_kept(tmp_path)
         rounds._commit(context, out / "next", [changed])
 
 
+def test_a_person_s_record_adds_to_what_a_stopped_run_may_spend(tmp_path):
+    from discover.flow import rehearse as rehearsal
+
+    config = rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
+    said = json.loads(config.read_text())
+    config.write_text(json.dumps(said | {"limits": said["limits"] | {"machine_starts": 1}}))
+    rehearse(tmp_path, ends=1)  # the sample takes the one start
+    assert stages(tmp_path)["card"]["reason"] == "limit_machine_starts"
+    record = tmp_path / "more.json"
+    record.write_text(json.dumps({"add": {"machine_starts": 1}, "by": "a person", "why": "one card run"}))
+    ran = flow("--rehearse", "--out", tmp_path / "new", "--setup", tmp_path / "setup", "--add-limits", record)
+    assert ran.returncode == 2 and "a run there is" in ran.stderr, ran.stderr[-2000:]
+    for wrong in (
+        {"add": {"candidates": 1}, "by": "a", "why": "b"},
+        {"add": {"machine_starts": -1}, "by": "a", "why": "b"},
+        {"add": {"machine_starts": True}, "by": "a", "why": "b"},
+        {"add": {"machine_starts": 1}, "by": "a", "why": " "},
+        {"add": {"machine_starts": 1}, "by": "a", "why": "b", "set": {}},
+    ):
+        other = tmp_path / "wrong.json"
+        other.write_text(json.dumps(wrong))
+        ran = rehearse(tmp_path, "--resume", "--add-limits", other, ends=2)
+        assert "raises no limit" in ran.stderr, ran.stderr[-2000:]
+    rehearse(tmp_path, "--resume", ends=1)  # without the record nothing is raised
+    rehearse(tmp_path, "--resume", "--add-limits", record)
+    last = report(tmp_path)["interventions"][-1]
+    assert (last["limits_added"], last["by"], last["why"]) == (
+        {"machine_starts": 1},
+        "a person",
+        "one card run",
+    )
+    ran = rehearse(tmp_path, "--resume", "--add-limits", record, ends=2)
+    assert "was counted at" in ran.stderr
+
+
 def test_what_was_kept_may_only_change_plugins_and_tests(tmp_path):
     from discover.flow import rounds
 
