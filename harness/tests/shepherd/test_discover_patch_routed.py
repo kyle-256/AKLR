@@ -237,3 +237,11 @@ def test_a_pass_that_stopped_is_said_where_the_other_saw_everything(check):
     said = check(handoff.native_of([record(0, 0, "aten::mm")]), branches=[], stops=True)
     assert said["status"] == "same", said
     assert "no ROCm-capable device" in said["stopped"]
+
+
+def test_inside_a_routed_operator_nothing_is_compared_where_a_pass_stopped(check):
+    """The pass that ran says what the sample did, but the one that stopped may have gone deeper."""
+    said = check(sampled("aiter::per_token"), stops=True)
+    assert said["status"] == "unchecked", said
+    assert f"what ran inside {ROUTED} cannot be compared" in said["why"]
+    assert "no ROCm-capable device" in said["why"]

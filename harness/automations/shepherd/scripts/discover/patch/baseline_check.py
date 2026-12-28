@@ -8,7 +8,8 @@ imported, has these run as plain functions while a check is on. What launched in
 sides, its name alone says nothing, and a check in which one ran whole is unchecked.
 
 The Baseline is run without and with AITER's Python bodies. A pass that stops is said ("stopped"), and then nothing is
-concluded from what was not seen: the check is unchecked where it would have said the two differ."""
+concluded from what was not seen: the check is unchecked where it would have said the two differ, and wherever a routed
+op's insides were to be compared, since the pass that went deepest may be the one that stopped."""
 
 import functools
 import importlib.abc
@@ -188,6 +189,9 @@ def baseline_check(contract, call_args, sample):
     opened = {name for _, inside in every for name in inside}
     if opened:
         said["baseline_routed"] = sorted(opened)
+    if failed and (inside_both := sorted(set(within) & opened)):
+        why = f"a pass stopped with {said['stopped']}; what ran inside {', '.join(inside_both)} cannot be compared"
+        return said | {"status": "unchecked", "why": why[:600]}
     wrong = []
     missing = sorted(set(wanted) - set(said["baseline_ops"]))
     if missing:
