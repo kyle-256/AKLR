@@ -1,6 +1,6 @@
 """The card stage's program on the card machine (flow/stages/card.py; the runner's programs.card names it).
 
-    python3 -I -B machine.py JOB OUT --tree AKLR [--programs FILE]
+    python3 -I -B machine.py JOB OUT --tree AKLR [--programs FILE] [--shared DIR]...
 
 JOB is job.json of the stage's job directory: {"candidates": {name: {"patch", "record"?, "chain"}}, "goal", "workload",
 "concurrency", "sample": {"manifest", "plan"?, "registered"?}}, its paths below that directory. "registered" is the
@@ -10,10 +10,12 @@ of HF_HUB_CACHE. OUT gets what flow/stages/card.py lists.
 
 The order, each step only after the one before:
 
-1. isolation_check.json. The environment and the disk of the machine hold no credential (git_settings() says what
-   counts as none among git's own variables), the weights are read-only, nothing a shut-in process reads or writes is
-   on the shared disk, and such a process (shut.py) reaches neither the network nor the cluster, reads nothing outside
-   and neither reads, lists nor writes the shared disk. One that does not hold: the file says so and no server is
+1. isolation_check.json. A shared disk here is each network file system of the mount table but the one the weights
+   are read from, a mount point below another one on its own, and each directory --shared adds (the runner's programs.card
+   is where to say them). The environment and the disk of the machine hold no credential (git_settings() says what counts
+   as none among git's own variables), the weights are read-only, nothing a shut-in process reads or writes is on a
+   shared disk, and such a process (shut.py) reaches neither the network nor the cluster, reads nothing outside and
+   neither reads, lists nor writes any shared disk. One that does not hold: the file says so and no server is
    started. That the machine is one-time, is deleted afterwards and is seen gone, and how much is fetched back, is for
    the runner to hold: it owns the machine.
    Where the container may mount, the network file systems are covered and the shut-in process cannot see them. Where
@@ -39,12 +41,14 @@ sandbox.publish's rules before it is read. It is still the word of a machine tha
 as that.
 
 --programs: {"install", "fetch", "resolve", "warm", "shut", "job", "judge", "measure", "watch": [words]} in place of
-the tree's own, and {"homes": [...], "shared": "..."} for where the disk is looked at, for a rehearsal. Every record
-then says "stand_in": true, and a real run takes none of them."""
+the tree's own, {"homes": [...]} for where credentials are looked for, {"shared": [...]} as --shared, and {"mounts":
+[[mount point, file system type], ...]} read as part of the mount table, for a rehearsal. Every record then says
+"stand_in": true, and a real run takes none of them."""
 
 import argparse
 import ctypes
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -142,7 +146,7 @@ if left := git(["status", "--porcelain", "--untracked-files=all"], into).strip()
 # run shut in: each line of what it found is a check of isolation_check.json
 LOOK = r"""
 import errno, json, os, socket, sys
-weights, canary, shared, api = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+weights, canary, shared, api = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), json.loads(sys.argv[4])
 
 def refused(act):
     try:
@@ -167,14 +171,27 @@ def created():
     os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     os.unlink(path)
 
-def listed():
+def listed(point):
     try:
-        entries = os.listdir(shared)
+        entries = os.listdir(point)
     except PermissionError:
         return True, "refused"
     except FileNotFoundError:
         return True, "not there"
+    except OSError as error:
+        return False, f"errno {error.errno}"
     return not entries, f"{len(entries)} entries"
+
+def written(point):
+    path = os.path.join(point, ".card-isolation-check")
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    os.unlink(path)
+
+def apart(point, file):
+    tried = {"list": listed(point),
+             "read": refused(lambda: open(file, "rb").read(1)) if file else (True, "no file to try"),
+             "write": refused(lambda: written(point))}
+    return all(ok for ok, _ in tried.values()), {name: why for name, (_, why) in tried.items()}
 
 def git_settings():
     named = sorted(k for k in os.environ if k.startswith("GIT_CONFIG"))
@@ -185,15 +202,55 @@ said = {"git_settings_gone": [git_settings()],
         "metadata_and_token": [unreached(("169.254.169.254", 80)),
                                refused(lambda: open(sys.argv[5], "rb").read(1))],
         "outside_hidden": [refused(lambda: open(canary, "rb").read(1)),
-                           refused(lambda: open(canary, "wb").write(b"x"))] + ([listed()] if shared else []),
+                           refused(lambda: open(canary, "wb").write(b"x"))],
         "weights_read_only": [refused(created)]}
-print("LOOK " + json.dumps({name: [all(ok for ok, _ in found), [why for _, why in found]]
-                            for name, found in said.items()}))
+looked = {name: [all(ok for ok, _ in found), [why for _, why in found]] for name, found in said.items()}
+apart_from = {point: apart(point, file) for point, file in shared}
+looked["shared_disks_out_of_reach"] = [all(ok for ok, _ in apart_from.values()),
+                                       {point: why for point, (_, why) in apart_from.items()} or "no network mounts"]
+print("LOOK " + json.dumps(looked))
 """
 
 
 class Broke(Exception):
     """A step of the machine that did not come to its end."""
+
+
+def mount_of(table, path):
+    """(mount point, file system type) of what holds ``path``: of two mounts on one point, the later one."""
+    held = (mount for mount in reversed(table) if shut.within(path, mount[0]))
+    return max(held, key=lambda mount: len(mount[0]), default=("/", ""))
+
+
+def networked(kind):
+    return bool(shut.NETWORK_FILE_SYSTEMS.fullmatch(kind))
+
+
+def a_file_of(directory, most=200):
+    """A regular file in ``directory``, or in one of the directories in it, that can be read out here, or None: what a
+    shut-in process is then to be refused."""
+
+    def entries(place):
+        try:
+            with os.scandir(place) as found:
+                return list(itertools.islice(found, most))
+        except OSError:
+            return []
+
+    def readable(found):
+        for entry in found:
+            try:
+                if entry.is_file(follow_symlinks=False) and os.access(entry.path, os.R_OK):
+                    return entry.path
+            except OSError:
+                continue
+        return None
+
+    top = entries(directory)
+    if file := readable(top):
+        return file
+    below = [entry.path for entry in top if entry.is_dir(follow_symlinks=False)]
+    return next((file for place in below[:20] if (file := readable(entries(place)))), None)
 
 
 class Stop(Exception):
@@ -307,7 +364,7 @@ def write(path, said):
 
 
 class Machine:
-    def __init__(self, job_file, tree, out, programs):
+    def __init__(self, job_file, tree, out, programs, shared=()):
         self.job = json.loads(job_file.read_text())
         self.at, self.out = job_file.parent, out
         self.programs, self.stand_in = programs, programs is not None
@@ -330,10 +387,11 @@ class Machine:
             shutil.copytree(self.path(registered).parent, beside, symlinks=True)
             self.registered = beside / self.path(registered).name
         self.hub = Path(os.environ["HF_HUB_CACHE"]).resolve()
-        # where credentials are looked for on the disk, and the shared disk; a rehearsal says its own
+        # where credentials are looked for on the disk, and what is shared beside what the mount table says
         said = programs or {}
         self.homes = [Path(h) for h in said.get("homes", [Path.home(), "/root"])]
-        self.shared = said.get("shared", "/shared_nfs")
+        self.added = [str(directory) for directory in (*shared, *said.get("shared", []))]
+        self.stood_for = [tuple(mount) for mount in said.get("mounts", [])]
         self.env = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
         # what the environment names and a run reads is copied to where what is shut in may read it
         if named := os.environ.get("AKLR_EXECUTION_FILE"):
@@ -439,7 +497,7 @@ class Machine:
             ":".join(readable),
             "--write",
             write,
-            *(["--cover-network"] if self.cover else []),
+            *self.covering(),
             "--",
         ]
         return [str(w) for w in [*words, *argv]]
@@ -484,27 +542,45 @@ class Machine:
                 sandbox.publish(source, destination)
         return target
 
+    def mounts(self):
+        return shut.mounts() + self.stood_for
+
+    def added_places(self):
+        return [os.path.realpath(directory) for directory in self.added if os.path.isdir(directory)]
+
+    def shared_places(self):
+        """What a shut-in process is to reach nothing of: every mount point of a network file system but the one the
+        weights are read from, each nested one on its own, and the directories the runner adds."""
+        table = self.mounts()
+        weights = mount_of(table, os.path.realpath(self.hub))[0]
+        mounted = {os.path.realpath(point) for point, kind in table if networked(kind)}
+        return sorted((mounted - {weights}) | set(self.added_places()))
+
+    def covering(self):
+        """shut.py's words for what it covers where it may mount: the network file systems, and each added directory
+        that holds nothing a shut-in process is to reach."""
+        if not self.cover:
+            return []
+        needed = [os.path.realpath(path) for path in (self.base, self.hub, sys.prefix, sys.base_prefix)]
+        clear = [d for d in self.added_places() if not any(shut.within(path, d) for path in needed)]
+        return ["--cover-network", *(word for directory in clear for word in ("--cover", directory))]
+
     def on_the_shared_disk(self):
-        """What a shut-in process is to read or write that is on the shared disk or another network file system, the
-        weights apart, which have to be on a file system of their own."""
-        table = shut.mounts()
-
-        def mount_of(path):
-            return max(
-                (m for m in table if shut.within(path, m[0])), key=lambda m: len(m[0]), default=("/", "")
-            )
-
-        shared = os.path.realpath(self.shared) if os.path.isdir(self.shared) else None
+        """What a shut-in process is to read or write that is on a shared disk, and the mount the weights are on: those
+        have to be on a file system of their own, which no other network file system is mounted below."""
+        table, added = self.mounts(), self.added_places()
         found = []
         needed = {"the job's local directory": self.base, "the interpreter": sys.prefix}
         for what, path in (needed | {"the interpreter's base": sys.base_prefix}).items():
             real = os.path.realpath(path)
-            if shut.NETWORK_FILE_SYSTEMS.fullmatch(mount_of(real)[1]) or shared and shut.within(real, shared):
+            if networked(mount_of(table, real)[1]) or any(shut.within(real, d) for d in added):
                 found.append(what)
         hub = os.path.realpath(self.hub)
-        if shared and (shut.within(hub, shared) or mount_of(hub)[0] == mount_of(shared)[0] != "/"):
+        point, kind = mount_of(table, hub)
+        below = (p for p, k in table if networked(k) and p != point and shut.within(p, point))
+        if (networked(kind) and any(below)) or any(shut.within(hub, d) for d in added):
             found.append("the weights")
-        return found
+        return found, point
 
     # 1. isolation
 
@@ -523,15 +599,16 @@ class Machine:
         empty = [place for place in there if empty_directory(place)]
         held = [place for place in there if place not in empty]
         check("credentials_disk", not held, {"present": held, "empty_directory": empty})
-        shared_needed = self.on_the_shared_disk()
-        check("nothing_needed_on_the_shared_disk", not shared_needed, {"on_it": shared_needed})
+        shared_needed, weights_on = self.on_the_shared_disk()
+        evidence = {"on_it": shared_needed, "weights_on_the_mount": weights_on}
+        check("nothing_needed_on_the_shared_disk", not shared_needed, evidence)
         canary = self.base / "canary"
         canary.write_text("outside what is shut in\n")
         host, port = (
             os.environ.get("KUBERNETES_SERVICE_HOST"),
             os.environ.get("KUBERNETES_SERVICE_PORT", "443"),
         )
-        shared = self.shared if os.path.isdir(self.shared) else ""
+        shared = [[place, a_file_of(place)] for place in self.shared_places()]
         look = [
             sys.executable,
             "-B",
@@ -539,7 +616,7 @@ class Machine:
             LOOK,
             weights,
             canary,
-            shared,
+            json.dumps(shared),
             json.dumps([host, int(port)] if host else []),
             TOKEN,
         ]
@@ -950,10 +1027,17 @@ def main(argv=None):
     parser.add_argument("out", type=Path)
     parser.add_argument("--tree", required=True, type=Path)
     parser.add_argument("--programs", type=Path)
+    parser.add_argument(
+        "--shared",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="a directory shared with others, beside the network file systems of the mount table; may be repeated",
+    )
     args = parser.parse_args(argv)
     subreaper()
     programs = json.loads(args.programs.read_text()) if args.programs else None
-    machine = Machine(args.job.resolve(), args.tree.resolve(), args.out.resolve(), programs)
+    machine = Machine(args.job.resolve(), args.tree.resolve(), args.out.resolve(), programs, args.shared)
     try:
         return machine.main()
     finally:

@@ -195,7 +195,6 @@ def stand_ins(at):
         "measure": [*python, str(at / "stand_measure.py")],
         "watch": [*python, str(at / "stand_watch.py")],
         "homes": [str(at / "home")],
-        "shared": str(at / "no-such-shared-disk"),
     }
     (at / "programs.json").write_text(json.dumps(programs))
     return at / "programs.json", hub
@@ -359,7 +358,7 @@ def test_no_server_is_started_where_isolation_does_not_hold(world, more, check):
         # the disk the runner shares, and what is put on it
         shared = world / "shared"
         shutil.copytree(hub, shared / "hub", dirs_exist_ok=True)
-        said = json.loads(programs.read_text()) | {"shared": str(shared)}
+        said = json.loads(programs.read_text()) | {"shared": [str(shared)]}
         programs.write_text(json.dumps(said))
         more = {name: str(shared / "hub" if name == "HF_HUB_CACHE" else shared) for name in more}
     env |= more
@@ -396,29 +395,116 @@ def test_what_is_looked_at_from_inside(tmp_path, reached):
         else "raise OSError(101, 'unreachable')"
     )
     wrapped = f"import socket\ndef connect(*a, **k):\n    {answer}\nsocket.create_connection = connect\n"
-    args = [
-        tmp_path / "weights",
-        tmp_path / "canary",
-        tmp_path,
-        json.dumps(["10.0.0.1", 443]),
-        tmp_path / "token",
-    ]
-    done = subprocess.run(
-        [sys.executable, "-c", wrapped + machine.LOOK, *map(str, args)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=True,
-    )
-    said = {name: ok for name, (ok, _) in json.loads(done.stdout[5:]).items()}
-    assert said == {
+    (tmp_path / "disk").mkdir()
+    (tmp_path / "disk/a").write_text("a")
+
+    def looked(shared):
+        args = [
+            tmp_path / "weights",
+            tmp_path / "canary",
+            json.dumps(shared),
+            json.dumps(["10.0.0.1", 443]),
+            tmp_path / "token",
+        ]
+        done = subprocess.run(
+            [sys.executable, "-c", wrapped + machine.LOOK, *map(str, args)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        return json.loads(done.stdout[5:])
+
+    said = looked([[str(tmp_path / "disk"), str(tmp_path / "disk/a")]])
+    assert {name: ok for name, (ok, _) in said.items()} == {
         "git_settings_gone": True,
         "egress": not reached,
         "metadata_and_token": False,
         "outside_hidden": False,
         "weights_read_only": False,
+        "shared_disks_out_of_reach": False,
     }
+    reasons = {"list": "1 entries", "read": "it was done", "write": "it was done"}
+    assert said["shared_disks_out_of_reach"][1] == {str(tmp_path / "disk"): reasons}
     assert (tmp_path / "canary").read_text() == "x" and not list((tmp_path / "weights").iterdir())
+    assert [path.name for path in (tmp_path / "disk").iterdir()] == ["a"]  # what was written is taken back
+    assert looked([])["shared_disks_out_of_reach"] == [True, "no network mounts"]
+
+
+def mounted(monkeypatch, *mounts):
+    """The mount table reads as an image's root and ``mounts``, whatever this machine has mounted."""
+    monkeypatch.setattr(machine.shut, "mounts", lambda: [("/", "overlay"), *((str(p), k) for p, k in mounts)])
+
+
+def test_every_network_mount_but_the_weights_one_is_a_shared_disk(tmp_path, monkeypatch):
+    disk, weights = tmp_path / "data", tmp_path / "models"
+    nested = [disk / "users/a", disk / "scratch/users/a"]
+    for directory in (*nested, weights / "hub", tmp_path / "local", tmp_path / "added"):
+        directory.mkdir(parents=True)
+    mounted(
+        monkeypatch,
+        (disk, "nfs"),
+        (weights, "nfs4"),
+        (nested[0], "nfs"),
+        (nested[1], "lustre"),
+        (tmp_path / "local", "ext4"),
+    )
+    made = a_machine(tmp_path, monkeypatch, programs={"homes": [], "shared": [str(tmp_path / "added")]})
+    monkeypatch.setattr(made, "hub", weights / "hub")
+    expected = sorted(str(path) for path in (disk, *nested, tmp_path / "added"))
+    assert made.shared_places() == expected
+    assert made.on_the_shared_disk() == ([], str(weights))
+    # what is added is covered where this program may mount, unless something needed is in it
+    assert made.covering() == ["--cover-network", "--cover", str(tmp_path / "added")]
+    made.added = [str(weights)]
+    assert made.covering() == ["--cover-network"]
+    assert made.on_the_shared_disk() == (["the weights"], str(weights))
+    made.added = []
+    # weights on a network disk that others are mounted below are on a shared one
+    monkeypatch.setattr(made, "hub", disk / "hub")
+    assert made.on_the_shared_disk() == (["the weights"], str(disk))
+    shutil.rmtree(made.base)
+
+
+def test_what_is_needed_on_a_disk_of_any_name_is_found(tmp_path, monkeypatch):
+    (tmp_path / "volume").mkdir()
+    monkeypatch.setattr(machine.tempfile, "tempdir", str(tmp_path / "volume"))
+    mounted(monkeypatch, (tmp_path / "volume", "ceph"))
+    made = a_machine(tmp_path, monkeypatch, programs={"homes": []})
+    monkeypatch.setattr(made, "hub", tmp_path / "hub")
+    assert made.on_the_shared_disk() == (["the job's local directory"], "/")
+    mounted(monkeypatch)
+    assert made.on_the_shared_disk() == ([], "/") and made.shared_places() == []
+    shutil.rmtree(made.base)
+
+
+@pytest.mark.parametrize("reached", [False, True], ids=["out of reach", "one of them reached"])
+def test_each_shared_disk_is_tried_from_inside(tmp_path, monkeypatch, reached):
+    """Shut in for real: every mount point, nested ones too, is listed, read and written to."""
+    hub, disk = tmp_path / "hub", tmp_path / "data"
+    places = [disk, disk / "users/a", disk / "scratch/users/a"]
+    for directory in (hub, *places):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "file").write_text("of another")
+    made = a_machine(tmp_path, monkeypatch, programs={"homes": []})
+    if reached:  # a directory the shut-in process is given stands for a disk it was not to reach
+        places.append(made.work / "mounted-here")
+        places[-1].mkdir()
+        (places[-1] / "file").write_text("of another")
+    mounted(monkeypatch, *((place, "nfs") for place in places))
+    monkeypatch.setattr(made, "hub", hub)
+    made.isolation(hub)
+    found = json.loads((made.out / "isolation_check.json").read_text())["checks"]
+    assert found["shut_in"]["ok"], found
+    disks = found["shared_disks_out_of_reach"]
+    assert set(disks["evidence"]) == {str(place) for place in places}, disks
+    assert disks["ok"] is not reached, disks
+    for place in places[:3]:
+        assert set(disks["evidence"][str(place)].values()) <= {"refused", "not there"}, disks
+        assert [path.name for path in place.iterdir() if path.is_file()] == ["file"]
+    if reached:
+        assert disks["evidence"][str(places[-1])]["read"] == "it was done", disks
+    shutil.rmtree(made.base)
 
 
 def test_the_two_that_gained_are_measured_together(tmp_path, monkeypatch):
@@ -593,9 +679,7 @@ def a_machine(tmp_path, monkeypatch, job=None, programs=None):
     return machine.Machine(tmp_path / "job.json", tmp_path / "tree", tmp_path / "out", programs)
 
 
-REFUSED_MOUNT = (
-    "shut.py: PermissionError: [Errno 13] mount of /shared_nfs: Permission denied: nothing is started\n"
-)
+REFUSED_MOUNT = "shut.py: PermissionError: [Errno 13] mount of /data: Permission denied: nothing is started\n"
 
 
 @pytest.mark.parametrize(
@@ -638,7 +722,7 @@ def test_the_cover_is_given_up_only_where_mount_is_denied(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("covered", [True, False])
 def test_the_isolation_record_says_what_is_left_uncovered(tmp_path, monkeypatch, covered):
-    made = a_machine(tmp_path, monkeypatch, programs={"homes": [], "shared": str(tmp_path / "none")})
+    made = a_machine(tmp_path, monkeypatch, programs={"homes": []})
     made.cover = covered
     monkeypatch.setattr(made, "look", lambda argv: "LOOK {}")
     made.isolation(tmp_path)
@@ -690,7 +774,7 @@ def test_only_a_directory_with_no_entry_at_all_holds_no_credential(tmp_path):
 def test_an_empty_ssh_directory_is_said_and_passes(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
-    made = a_machine(tmp_path, monkeypatch, programs={"homes": [str(home)], "shared": str(tmp_path / "none")})
+    made = a_machine(tmp_path, monkeypatch, programs={"homes": [str(home)]})
     monkeypatch.setattr(made, "look", lambda argv: "LOOK {}")
     made.isolation(tmp_path)
     found = json.loads((made.out / "isolation_check.json").read_text())["checks"]["credentials_disk"]
