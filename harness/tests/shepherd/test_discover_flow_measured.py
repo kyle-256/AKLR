@@ -5,6 +5,7 @@ stand-in of discover.fake_machine; nothing here needs a card or imports AKLR."""
 import contextlib
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,10 +16,10 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from discover.flow import report  # noqa: E402
-from discover.flow.interface import FAILED, JUDGED, PASSED  # noqa: E402
+from discover.flow import engine, report, state  # noqa: E402
+from discover.flow.interface import FAILED, JUDGED, PASSED, Done, ItemStage, Outcome, Stage  # noqa: E402
 from discover.flow.stages.card import Card  # noqa: E402
-from discover.flow.stages.compare import judge  # noqa: E402
+from discover.flow.stages.compare import Compare, judge  # noqa: E402
 from discover.flow.stages.decide import Decide  # noqa: E402
 
 ITEM = "decode-q1"
@@ -363,3 +364,93 @@ def test_the_report_names_the_frozen_schema_files_and_the_measured_ones(tmp_path
     assert f"{ITEM}, points that still need a kernel: a_contract [64]." in written
     assert f"- schema files frozen: {held['schema_files_frozen']}" in written
     assert f"- schema files measured: {held['schema_files_measured']}" in written
+
+
+class Whole(Stage):
+    """A stage before the card that only leaves what ⑧ and the later ones read of it."""
+
+    def __init__(self, name, done):
+        self.name, self.label, self.done = name, name, done
+
+    def run(self, context, out):
+        return self.done(out)
+
+
+class Each(ItemStage):
+    def __init__(self, name, outcome):
+        self.name, self.label, self.outcome = name, name, outcome
+
+    def run(self, context, out, items):
+        return {item: self.outcome(out) for item in items}
+
+
+def test_the_next_round_s_change_holds_the_schema_file_of_a_kept_measurement(tmp_path, monkeypatch):
+    """One run of the engine with ⑧, ⑨, ⑩ and what comes after them as they are, over a measured candidate."""
+    prepared = Run(tmp_path)
+    accepted = measured_file()
+    files = brought(accepted)
+    files[f"compare/{ITEM}.json"] = json.dumps(results(schemas={NAME: sha(accepted)}))
+    (tmp_path / "says.json").write_text(json.dumps({"files": files}))
+    tree = tmp_path / "tree"
+    (tree / NAME).parent.mkdir(parents=True)
+    (tree / NAME).write_text(text_of(FROZEN))
+    git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@localhost"]
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        subprocess.run([*git, *command], check=True)
+    commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout
+    monkeypatch.setenv("DISCOVER_BASE_COMMIT", commit.strip())
+
+    def left(name, text, **more):
+        def done(out):
+            (out / name).write_text(text)
+            return Done({Path(name).stem: name}, **more)
+
+        return done
+
+    def passed(name, said, **more):
+        def outcome(out):
+            (out / name).write_text(said)
+            return Outcome(PASSED, outputs={Path(name).stem: name}, **more)
+
+        return outcome
+
+    def planned(out):
+        shutil.copytree(prepared.outputs["patch", "measure_plan"], out / "plan")
+        return Outcome(PASSED, outputs={"measure_plan": "plan"}, facts={"sites": SITES})
+
+    row = {"section": "kernel", "phase": "decode", "contract": "a_contract"}
+    row["call_site"] = {"file": "a.py", "function": "f"}
+    listed = {ITEM: row}
+    stages = [
+        Whole("preflight", lambda out: Done(facts={"gpus": 1})),
+        Whole(
+            "sample",
+            left("entry.json", prepared.outputs["sample", "entry"].read_text(), facts={"sample": "s"}),
+        ),
+        Whole("discover", left("candidates.json", json.dumps(listed), items=[ITEM])),
+        Each("triage", passed("triage.json", "{}")),
+        Each("patch", planned),
+        Each("verify", lambda out: Outcome(PASSED)),
+        Each("review", lambda out: Outcome(PASSED)),
+        Card(),
+        Compare(),
+        Decide(),
+    ]
+    runner = prepared.context(tmp_path).runner | {"rehearsal": True, "tree": str(tree)}
+    runner["limits_s"] = {"start": 30, "card": 600}
+    state.write_json(tmp_path / "runner.json", runner)
+    limits = {"machine_starts": 1, "card_hours": 1, "candidates": 4, "rounds": 2}
+    limits["model"] = dict.fromkeys(("requests", "input_tokens", "output_tokens", "weighted_input_tokens"), 9)
+    config = {"goal": GOAL, "workload": "a/workload", "concurrency": 4, "limits": limits, "again": False}
+    fixed = {"config": "c", "runner": "r", "tree": commit.strip()}
+    out = tmp_path / "run"
+    context = engine.Context(
+        state.Records(out), config, runner, tmp_path / "runner.json", "samples.json", fixed
+    )
+    ended = engine.run(stages, context, fixed)
+    assert ended == engine.COMPLETE, (out / "report.md").read_text()
+    assert [held["candidate"] for held in json.loads((out / "next/next.json").read_text())["measured"]] == [
+        ITEM
+    ]
+    change = (out / "next/next.diff").read_text()
+    assert f"+++ b/{NAME}" in change and '"speedup": 1.2' in change
