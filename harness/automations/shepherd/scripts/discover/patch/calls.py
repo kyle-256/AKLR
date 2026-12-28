@@ -1,0 +1,193 @@
+"""A sandboxed agent per question writes the outer arguments of a sampled call, seeing neither the patch nor AKLR.
+
+    VENV/bin/python calls.py --repo REPO --base REV --engine-source DIR --targets HANDOFF_DIR --image IMAGE
+        --out OUT --only ID ... [--tries 3] [--minutes N] [--sandbox-uid UID]
+
+A profiler records the tensors the operators got, not the arguments of the Python function a route hangs on. What an
+agent builds here is believed only by built_call.py's check, run in the serving image with no plugin hooked: the
+engine's own function, run on it, reproduces the record along the sampled path. What was wrong goes back to a fresh
+agent.
+"""
+
+import argparse
+import concurrent.futures
+import functools
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from discover import agents, endpoint, sandbox
+from discover.patch import built_call, verify, write
+
+FILE_LIMIT = 1 << 18
+ENGINE = ("sglang/", "aiter/")
+
+PROMPT = """You are reconstructing one call inside a serving engine from a profiler's record, so that a program can
+run the engine's own function again. Work only below {OUT}. The engine's installed source is {IN}/engine (the sglang
+package); read it, do not change it.
+
+```json
+__CALL__
+```
+
+`function` was running when the profiler recorded the tensors of `recorded`: each is an argument the named operator
+received inside it (`kernel_shapes::` and `launcher_shapes::` name a kernel launch instead of an operator). `stack`
+is the sampled Python stack, innermost first; the function and what it called there is the path your call must take.
+`values_at_this_call`, where given, are values of the function's state in the sample: build what you build so.
+The server was started as `server` says, and its configuration is published to sglang.srt.runtime_context before
+your code runs.
+
+Write {OUT}/build.py:
+
+    def build(torch, device):
+        ...
+        return [(args, kwargs), ...]  # called as function(*args, **kwargs); usually one entry
+
+Tensors are fake ones (shape, dtype and stride, no values) made with torch on `device`: there is no GPU and there
+are no weights, and kernels run nothing, so nothing may depend on a value. Build only what the function reads:
+`object.__new__(cls)` (with `torch.nn.Module.__init__` for a module) and the attributes it uses, or
+types.SimpleNamespace. Take sizes from the record and from how the server is configured (what one rank holds, not
+the whole model). Change nothing of the engine's modules or classes, and do not compute anything the function
+should compute.
+
+It is accepted only if the function itself, run on what you built, issues every recorded operator with the recorded
+shapes, dtypes and strides, through the same functions as the sampled stack. You cannot run the engine here. If an
+earlier attempt is in {OUT}/previous_build.py, {OUT}/problem.json says why it was not accepted: fix that.
+
+When done, write {OUT}/report.json: {"built": true or false, "summary": "..."}. If it cannot be built, say why
+instead of faking it.
+"""
+
+
+def asked(case):
+    """What the agent is told: the record and the server, nothing of AKLR, the diagnosis's proposal or any patch."""
+    site = case["call_site"]
+    module = site["file"].removesuffix(".py").replace("/", ".")
+    received = [(a["name"], built_call.as_received(a["seen"])) for a in case["args"] if a.get("seen")]
+    recorded = [
+        {"name": name, **{k: seen[k] for k in ("op", "position", "shape", "dtype", "stride")}}
+        for name, seen in received
+    ]
+    served = case.get("server") or {}
+    # which plugins the server loaded is no part of the engine's call
+    env = {k: v for k, v in (served.get("env") or {}).items() if k != "SGLANG_PLUGINS"}
+    return {
+        "function": f"{module}.{site['function']}",
+        "file": site["file"],
+        "line": site["line"],
+        "recorded": recorded,
+        "operators": (case.get("native") or {}).get("ops") or [],
+        "stack": [f for f in case.get("stack") or [] if str(f.get("rel")).startswith(ENGINE)],
+        "server": {"command": served.get("command"), "env": env},
+    } | ({"values_at_this_call": case["declined"]["values"]} if case.get("declined") else {})
+
+
+def judged(args, stage, records, cases, out, attempt, item):
+    """(question, what the try was, the build.py it left, whether that stands) of one agent's ``(name, question)``."""
+    name, i = item
+    record, here = records[name], out / i
+    here.mkdir(exist_ok=True)
+    report = (record.pop("answer") or b"").decode(errors="replace")[:2000]
+    tried = write.usage_of(record) | {"report": report}
+    source = agents.left_by(stage.work / name, "build.py")
+    if source is None or len(source) > FILE_LIMIT:
+        return i, tried | {"why": record.get("not_started") or "no build.py was left"}, None, None
+    (here / f"build.try{attempt}.py").write_bytes(source)
+    case = cases[i] | {"builder": source.decode(errors="replace"), "build_only": True}
+    checked = verify.check(args.repo, args.base, case, None, args.image)
+    tried |= {"why": checked.get("why"), "problem": checked.get("build"), "log": checked.get("log")}
+    return i, tried, source, bool(checked.get("built"))
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    for name in ("repo", "base", "engine-source", "targets", "image", "out"):
+        parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--only", nargs="+", required=True)
+    parser.add_argument("--tries", type=int, default=3)
+    parser.add_argument("--minutes", type=int, default=20, help="of one agent")
+    parser.add_argument(
+        "--sandbox-uid", type=int, help="another unprivileged user than nobody for the agents"
+    )
+    parser.add_argument("--parallel", type=int, default=5, help="how many agents at once")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = arguments(argv)
+    if args.sandbox_uid:
+        sandbox.NOBODY = args.sandbox_uid
+    cases = {i: json.loads(Path(args.targets, i, "case.json").read_text()) for i in args.only}
+    out = Path(args.out)
+    out.mkdir(parents=True)
+    os.environ.setdefault("DISCOVER_STAGE_PARENT", "/var/tmp")
+    stage, server = sandbox.Stage(), None
+    rows = {i: {"id": i, "built": False, "tries": []} for i in args.only}
+    try:
+        stage.add_tool(shutil.which("claude"), "claude")
+        stage.add_input(args.engine_source, "engine")
+        if fault := agents.startup_fault(stage, "claude"):
+            raise SystemExit(f"the agents' client does not start in its sandbox: {fault}")
+        url, key, subscription = endpoint.credentials(os.environ)
+        budget = endpoint.Budget.of()
+        budget.keep(out / "model_use.jsonl")
+        socket = stage.root / "model.sock"
+        server = endpoint.start_endpoint(socket, url, key, agents.MODEL, budget, subscription)
+        pending, given, started = list(args.only), {}, time.time()
+        for attempt in range(1, args.tries + 1):
+            if not pending:
+                break
+            names = {f"{i}-try{attempt}": i for i in pending}
+            prompts = {
+                n: PROMPT.replace("__CALL__", json.dumps(asked(cases[i]), indent=1)) for n, i in names.items()
+            }
+            records = agents.run_agents(
+                stage,
+                prompts,
+                socket,
+                out / "logs",
+                "report.json",
+                args.minutes * 60,
+                parallel=args.parallel,
+                given={n: given.get(i, {}) for n, i in names.items()},
+            )
+
+            with concurrent.futures.ThreadPoolExecutor(args.parallel) as pool:
+                judge = functools.partial(judged, args, stage, records, cases, out, attempt)
+                for i, tried, source, built in pool.map(judge, names.items()):
+                    rows[i]["tries"].append(tried)
+                    print(f"try {attempt} {i}: {'built' if built else tried['why']}"[:300], flush=True)
+                    if built:
+                        rows[i]["built"] = True
+                        (out / i / "build.py").write_bytes(source)
+                        pending.remove(i)
+                    elif source is not None:
+                        problem = {k: tried.get(k) for k in ("why", "problem", "log")}
+                        given[i] = {
+                            "previous_build.py": source,
+                            "problem.json": json.dumps(problem, indent=1).encode(),
+                        }
+        summary = {
+            "base": args.base,
+            "model": agents.MODEL,
+            "wall_seconds": round(time.time() - started),
+            "model_use": budget.report(),
+            "rows": list(rows.values()),
+        }
+        (out / "builds.json").write_text(json.dumps(summary, indent=1) + "\n")
+    finally:
+        if server:
+            server.shutdown()
+        stage.remove()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
