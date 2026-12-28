@@ -784,11 +784,16 @@ def arguments(argv):
     )
     parser.add_argument("--resume", type=Path, help="the output of a run that stopped, to go on from")
     parser.add_argument("--replay", type=Path, help="recorded answers to read instead of asking a model")
+    parser.add_argument(
+        "--sandbox-uid", type=int, help="another unprivileged user than nobody for the agents"
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None, client=agents.CLIENT):
     args = arguments(argv)
+    if args.sandbox_uid:
+        sandbox.NOBODY = args.sandbox_uid
     args.tree = args.tree.resolve()
     if not (args.tree / "aklr").is_dir():
         raise SystemExit(f"{args.tree} is no AKLR tree: it has no aklr/")

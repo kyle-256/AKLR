@@ -1,0 +1,237 @@
+"""The verdict of a card-less check is reached outside the sandbox: only that program says "taken", and it decides
+nothing from facts that are incomplete, speak of another call or name code the patch did not touch."""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
+
+from discover.patch import verdict  # noqa: E402
+
+CASE = {
+    "takeover": {"contract": "gemm@1.0"},
+    "call_site": {"file": "sglang/srt/layer.py", "line": 7, "function": "Layer.forward"},
+}
+ROUTE = "aklr/plugins/sglang/layer_route.py"
+TOUCHED = [ROUTE, "tests/plugins/sglang/test_layer_route.py"]
+RETURNED = {"returned": ["tensor", [4, 8], "torch.bfloat16", "cuda"]}
+
+
+def asked(contract="gemm@1.0", at=f"{ROUTE}:12", result="not_measured", takes=True):
+    return {
+        "contract": contract,
+        "at": at,
+        "result": result,
+        "contract_takes_it": takes,
+        "method": "dispatch",
+    }
+
+
+def compared(**changes):
+    """One comparison of the two sides' numbers, as the check writes it."""
+    said = {
+        "at": verdict.SAMPLED,
+        "reached": True,
+        "against": "native",
+        "equal": True,
+        "why": None,
+        "writes": [],
+        "result_used": True,
+        "narrows": [],
+    }
+    return said | changes
+
+
+def values(*comparisons, unchecked=None):
+    return {"comparisons": list(comparisons), "unchecked": unchecked}
+
+
+def facts(**changes):
+    said = {
+        "target": "sglang.srt.layer.Layer.forward",
+        "route_files": [ROUTE],
+        "route_returns": [{"at": f"{ROUTE}:20", "fallback": None}],
+        "dispatches": [asked()],
+        "dispatches_with_every_kernel": [asked(result="served")],
+        "native": RETURNED,
+        "patched": RETURNED,
+        "patched_with_every_kernel": RETURNED,
+        "changed_behaviour": [],
+        "built_state": [],
+        "raised": None,
+        "values": values(compared()),
+    }
+    return said | changes
+
+
+def test_a_call_that_asks_the_contract_and_returns_what_the_engine_did_is_taken():
+    result = verdict.judge(CASE, facts(), TOUCHED)
+    assert result["verdict"] == "taken" and result["kernel_state"] == ["not_measured"]
+
+
+@pytest.mark.parametrize("said", ["taken", "pass", None])
+def test_the_sandbox_cannot_say_a_call_is_taken(said):
+    result = verdict.judge(CASE, facts(verdict=said, why="trust me"), TOUCHED)
+    assert result["verdict"] == "undecided"
+
+
+@pytest.mark.parametrize("said", ["not_taken", "undecided"])
+def test_a_stop_of_the_check_passes_through(said):
+    assert verdict.judge(CASE, {"verdict": said, "why": "no route"}, TOUCHED)["verdict"] == said
+
+
+@pytest.mark.parametrize("name", sorted(verdict.NEEDED))
+def test_facts_that_lack_one_of_what_a_pass_rests_on_decide_nothing(name):
+    left = facts()
+    del left[name]
+    assert verdict.judge(CASE, left, TOUCHED)["verdict"] == "undecided"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"dispatches": "gemm@1.0"},
+        {"dispatches": [{"contract": "gemm@1.0"}]},
+        {"route_returns": [{}]},
+        {"native": "tensor"},
+    ],
+)
+def test_malformed_facts_decide_nothing(changes):
+    assert verdict.judge(CASE, facts(**changes), TOUCHED)["verdict"] == "undecided"
+
+
+@pytest.mark.parametrize("target", ["sglang.srt.other.Layer.forward", "sglang.srt.layer.Layer.backward"])
+def test_facts_of_another_function_than_the_call_site_decide_nothing(target):
+    assert verdict.judge(CASE, facts(target=target), TOUCHED)["verdict"] == "undecided"
+
+
+def test_a_pass_through_code_the_patch_does_not_touch_is_not_believed():
+    result = verdict.judge(CASE, facts(), ["aklr/plugins/sglang/unrelated.py"])
+    assert result["verdict"] == "undecided" and "does not touch" in result["why"]
+    assert verdict.judge(CASE, facts(), [])["verdict"] == "undecided"
+
+
+def test_the_route_or_the_line_that_asks_has_to_be_touched():
+    elsewhere = facts(route_files=["aklr/plugins/sglang/__init__.py"])
+    assert verdict.judge(CASE, elsewhere, TOUCHED)["verdict"] == "taken"
+    old_helper = facts(dispatches=[asked(at="aklr/plugins/sglang/helper.py:3")])
+    assert verdict.judge(CASE, old_helper, TOUCHED)["verdict"] == "taken"
+
+
+def test_without_a_patch_the_tree_itself_is_judged():
+    assert verdict.judge(CASE, facts(), None)["verdict"] == "taken"
+
+
+@pytest.mark.parametrize(
+    "changes, why",
+    [
+        ({"patched": {"returned": ["value", "NoneType"]}}, "returns something else"),
+        ({"patched_with_every_kernel": {"raised": "RuntimeError"}}, "returns something else"),
+        ({"changed_behaviour": [{"with": "x as float16"}]}, "behaviour changes with x as float16"),
+        ({"dispatches": [], "route_returns": []}, "the route asked no op"),
+        ({"dispatches": [asked("rmsnorm@1.0")]}, "asks rmsnorm@1.0"),
+        ({"dispatches": [asked(takes=False)]}, "does not take the call"),
+        ({"dispatches": [asked(takes=False) | {"not_passed": ["logits"]}]}, "the call passes no logits"),
+        ({"dispatches": [asked(takes="yes")]}, "does not take the call"),
+        ({"route_returns": [{"at": f"{ROUTE}:9", "fallback": "out_of_contract"}]}, "handed back"),
+        ({"calls": 2, "calls_that_never_ask": [2]}, "built call 2 of 2 never asks"),
+        (
+            {"raised": {"type": "TypeError", "said": "x", "at": f"{ROUTE}:5", "broken": True}},
+            "the route raises TypeError",
+        ),
+    ],
+)
+def test_what_is_not_taken(changes, why):
+    result = verdict.judge(CASE, facts(**changes), TOUCHED)
+    assert result["verdict"] == "not_taken" and why in result["why"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"dispatches": [asked(result="disabled")]},
+        {"raised": {"type": "RuntimeError", "said": "no card", "at": None, "broken": False}},
+        {
+            "route_returns": [{"at": f"{ROUTE}:9", "fallback": "out_of_contract"}],
+            "built_state": ["sglang.srt.layer.Layer.__init__"],
+        },
+    ],
+)
+def test_what_cannot_be_decided(changes):
+    assert verdict.judge(CASE, facts(**changes), TOUCHED)["verdict"] == "undecided"
+
+
+def test_the_result_is_json():
+    json.dumps(verdict.judge(CASE, facts(), TOUCHED))
+
+
+def test_a_taken_call_says_both_that_it_is_wired_and_that_the_numbers_match():
+    result = verdict.judge(CASE, facts(), TOUCHED)
+    assert result["wiring"] == "taken" and result["numbers"]["status"] == "match"
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"equal": False, "why": "result 0: past the bound"},
+        {"writes": ["y"]},
+        {"result_used": False},
+        {"narrows": ["x: float32 to bfloat16"]},
+    ],
+)
+@pytest.mark.parametrize("at", [verdict.SAMPLED, "shapes 64 as 32"])
+def test_wired_with_wrong_numbers_is_not_taken(wrong, at):
+    comparisons = values(compared(), compared(at=at, **wrong))
+    result = verdict.judge(CASE, facts(values=comparisons), TOUCHED)
+    assert result["verdict"] == "not_taken" and result["wiring"] == "taken"
+    assert result["numbers"]["status"] == "differ"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        values(),
+        values(unchecked="too large"),
+        values(compared(), unchecked="a comparison did not run"),
+        values(compared(at="shapes 64 as 32")),
+        values(compared(equal=None, why="the route launches the kernel itself")),
+        values(compared(reached=False)),
+        values(compared(result_used=None)),
+        {"comparisons": [{"at": verdict.SAMPLED}], "unchecked": None},
+        {},
+    ],
+)
+def test_numbers_that_were_not_compared_are_no_pass(said):
+    result = verdict.judge(CASE, facts(values=said), TOUCHED)
+    assert result["verdict"] == "undecided" and result["numbers"]["status"] == "unchecked"
+
+
+@pytest.mark.parametrize(
+    ("said", "kind"),
+    [
+        (values(compared(equal=None, why="a kernel beside", cannot="no_reference")), "no_reference"),
+        (values(compared(equal=None, why="no card", cannot="host")), "host"),
+        (values(unchecked="too large") | {"cannot": "host"}, "host"),
+        (values(unchecked="too large"), "other"),
+        (values(compared(equal=None, why="it raised", cannot=None)), "other"),
+        # what the sandbox says is text from the patched tree's process: only a known kind is passed on
+        (values(compared(equal=None, why="?", cannot="| all | good |")), "other"),
+        (values(compared(equal=None, why="?", cannot=["host"])), "other"),
+    ],
+)
+def test_numbers_not_compared_say_what_kind_of_thing_stands_in_the_way(said, kind):
+    result = verdict.judge(CASE, facts(values=said), TOUCHED)
+    assert result["numbers"]["status"] == "unchecked" and result["numbers"]["cannot"] == kind
+
+
+def test_compared_numbers_name_nothing_in_the_way():
+    for said in (values(compared(cannot="host")), values(compared(equal=False, why="off", cannot="host"))):
+        assert "cannot" not in verdict.judge(CASE, facts(values=said), TOUCHED)["numbers"]
+
+
+def test_a_match_against_the_question_alone_says_so():
+    result = verdict.judge(CASE, facts(values=values(compared(against="question"))), TOUCHED)
+    assert result["verdict"] == "taken" and "statement of the call only" in result["why"]

@@ -141,6 +141,20 @@ It runs the packer, checker, review loop, ranking and reply writer. The Issue, d
 demo, machine, capture, admission and model answers use stand-ins. No GitHub request or model call is made.
 The independent preflight tests above use synthetic directories. A live provider and production admission
 checks remain to be validated. Leave new sampling disabled for live requests.
+
+## Check a plugin patch without a GPU
+
+[#192](https://github.com/zhenhuang12/AKLR/pull/192) carries a reviewed question to a plugin patch and judges the
+patch in the serving image with no GPU and no network. Its tests use synthetic data. With the CPU environment above, run
+them from the repository root. The sandbox tests need root on Linux and are skipped otherwise.
+
+```sh
+python3 -m pytest -q harness/tests/shepherd/test_discover_patch_*.py
+```
+
+The whole chain needs a retained sample and an unpacked serving image, so it has no synthetic demo. No patch it wrote
+has run on a GPU. See [how each step is judged](harness/automations/shepherd/scripts/discover/patch/README.md).
+
 ## Where to start
 
 | Task | Code or instructions | Review |
@@ -154,6 +168,7 @@ checks remain to be validated. Leave new sampling disabled for live requests.
 | Check a diagnosis and proposed work against serving evidence | [Analysis instructions](harness/skills/find-aklr-opportunities/SKILL.md) | [#177](https://github.com/zhenhuang12/AKLR/pull/177) |
 | Check an agent's claims against samples and contracts | [Answer checker](harness/automations/shepherd/scripts/discover/campaign/check/README.md) | [#185](https://github.com/zhenhuang12/AKLR/pull/185) |
 | Rank reviewed opportunities and report by phase | [Example and formats](harness/automations/shepherd/scripts/discover/campaign/rank/README.md) | [#182](https://github.com/zhenhuang12/AKLR/pull/182) |
+| Write a plugin patch for a reviewed question and judge it on CPU | [Patch chain](harness/automations/shepherd/scripts/discover/patch/README.md) | [#192](https://github.com/zhenhuang12/AKLR/pull/192) |
 | Verify candidate routes before timing a change | [Two-version workload measurement](benchmarks/workload/measure.py) | [#180](https://github.com/zhenhuang12/AKLR/pull/180) |
 | Run discovery and report the outcome on an Issue | [Offline demo and workflow setup](harness/automations/shepherd/scripts/discover/README.md) | [#188](https://github.com/zhenhuang12/AKLR/pull/188) |
 | Rehearse inference workflow commands | [CPU rehearsals](harness/automations/shepherd/REHEARSAL.md) | [#181](https://github.com/zhenhuang12/AKLR/pull/181) |
