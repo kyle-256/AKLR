@@ -88,8 +88,10 @@ class Run:
         (kept / "plan.json").write_text("{}")
         (tmp_path / "entry.json").write_text(json.dumps({"sha256": str(kept / "sample.sha256")}))
         (tmp_path / "triage.json").write_text("{}")
+        (tmp_path / "candidates.json").write_text(json.dumps({ITEM: {"section": "kernel"}}))
         (tmp_path / "machine.py").write_text(MACHINE)
         self.outputs = {
+            ("discover", "candidates"): tmp_path / "candidates.json",
             ("sample", "entry"): tmp_path / "entry.json",
             ("patch", "measure_plan"): plan,
             ("triage", "triage"): tmp_path / "triage.json",
@@ -112,6 +114,7 @@ class Run:
             rehearsal=True,
             facts=lambda stage, *_: {"gpus": 1} if stage == "preflight" else {},
             items=lambda name: self.tables.get(name, {}),
+            record=lambda _: ({"candidates": [ITEM]}, None),
             output=lambda stage, name, item=None: self.outputs.get(
                 (stage, name), out / "machine/measured" / ITEM
             ),
