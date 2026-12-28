@@ -41,7 +41,9 @@ def confine(readable, writable, devices=None, files=()):
     ruleset = syscall(CREATE_RULESET, handled, len(handled), 0)
     allowed = {path: READ for path in readable if os.path.isdir(path)}
     allowed |= {path: READ_FILE for path in files if os.path.isfile(path)}
-    allowed |= dict.fromkeys([writable] if isinstance(writable, (str, os.PathLike)) else writable, EVERY_RIGHT)
+    allowed |= dict.fromkeys(
+        [writable] if isinstance(writable, (str, os.PathLike)) else writable, EVERY_RIGHT
+    )
     allowed |= {"/dev": EVERY_RIGHT} if devices is None else dict.fromkeys(devices, DEVICE)
     for path, rights in allowed.items():
         rule = struct.pack("=Qi", rights, os.open(path, os.O_PATH))

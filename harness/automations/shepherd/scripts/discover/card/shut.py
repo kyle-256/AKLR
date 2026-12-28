@@ -31,7 +31,9 @@ CLONE_NEWNS, CLONE_NEWNET = 0x00020000, 0x40000000
 MS_RDONLY, MS_NOSUID, MS_NODEV = 1, 2, 4
 SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 1
 REFUSED = 97
-NETWORK_FILE_SYSTEMS = re.compile(r"nfs4?|lustre|ceph|cifs|smb3|smbfs|wekafs|glusterfs|beegfs|gpfs|virtiofs|9p|fuse(\..*)?")
+NETWORK_FILE_SYSTEMS = re.compile(
+    r"nfs4?|lustre|ceph|cifs|smb3|smbfs|wekafs|glusterfs|beegfs|gpfs|virtiofs|9p|fuse(\..*)?"
+)
 DEVICES = ("/dev/kfd", "/dev/dri/*", "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random")
 SHARED_MEMORY = "/dev/shm"
 # what the command does not start with: names that carry a credential or a way out of the machine
@@ -147,7 +149,10 @@ def main(words):
         writable = [p for p in (*write, SHARED_MEMORY) if os.path.isdir(p)]
         module.confine(readable, writable, devices, [p for p in read if os.path.isfile(p)])
         env = environment(os.environ)
-        print(f"shut.py: covered {len(covered)} mounts, confined to {len(writable)} writable directories", flush=True)
+        print(
+            f"shut.py: covered {len(covered)} mounts, confined to {len(writable)} writable directories",
+            flush=True,
+        )
         os.execvpe(command[0], command, env)
     except OSError as error:
         refused(f"{type(error).__name__}: {error}")

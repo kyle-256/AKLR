@@ -103,8 +103,12 @@ def pool_of(logs, load_tokens):
     """The KV pool of one version over its servers: the smallest any of them had, against what the load holds."""
     said = [engine_said(log) for log in logs]
     if not said or any(s["kv_tokens"] is None or s["gb_per_token"] is None for s in said):
-        return {"kv_left_gb": None, "kv_needed_gb": None, "free_gb": None,
-                "out_of_memory": any(s["out_of_memory"] for s in said)}
+        return {
+            "kv_left_gb": None,
+            "kv_needed_gb": None,
+            "free_gb": None,
+            "out_of_memory": any(s["out_of_memory"] for s in said),
+        }
     least = min(said, key=lambda s: s["kv_tokens"])
     return {
         "kv_left_gb": round(least["kv_tokens"] * least["gb_per_token"], 2),
@@ -133,7 +137,9 @@ def record(samples, results, logs, load_tokens, without="A", with_it="B"):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     one = sub.add_parser("watch")
     one.add_argument("--tree", required=True, type=Path)

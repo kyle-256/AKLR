@@ -26,8 +26,12 @@ def repetition(version, began, load, ended, status="ok"):
     def at(seconds):
         return f"2026-01-01T00:{seconds // 60:02d}:{seconds % 60:02d}Z"
 
-    return {"version": version, "started_at": at(began), "finished_at": at(ended),
-            "points": [{"status": status, "started_at": at(load)}]}
+    return {
+        "version": version,
+        "started_at": at(began),
+        "finished_at": at(ended),
+        "points": [{"status": status, "started_at": at(load)}],
+    }
 
 
 def looks_of(values):
@@ -38,8 +42,16 @@ def looks_of(values):
 
 # A serves 0..100 with its load from 20; B serves 100..200 with its load from 120
 RESULTS = {"repetitions": [repetition("A", 0, 20, 100), repetition("B", 100, 120, 200)]}
-SAMPLES = looks_of([(0, 50, 10240), (50, 60, 30720), (60, 101, 20480), (101, 150, 10240), (150, 155, 40960),
-                    (155, 201, 22528)])
+SAMPLES = looks_of(
+    [
+        (0, 50, 10240),
+        (50, 60, 30720),
+        (60, 101, 20480),
+        (101, 150, 10240),
+        (150, 155, 40960),
+        (155, 201, 22528),
+    ]
+)
 
 
 def recorded(a=None, b=None, load=48 * 9216, samples=SAMPLES, results=RESULTS):

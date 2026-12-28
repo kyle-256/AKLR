@@ -69,7 +69,17 @@ def can(*command):
     """Whether ``command`` runs as root of user, mount and network namespaces of this machine."""
     if os.getuid() != 0:
         return False
-    words = [sys.executable, "-I", USERNS, "unshare", "--net", "--mount", "--propagation", "unchanged", *command]
+    words = [
+        sys.executable,
+        "-I",
+        USERNS,
+        "unshare",
+        "--net",
+        "--mount",
+        "--propagation",
+        "unchanged",
+        *command,
+    ]
     return subprocess.run([str(w) for w in words], capture_output=True, timeout=60).returncode == 0
 
 
@@ -154,7 +164,10 @@ def test_the_network_mounts_that_hold_nothing_of_the_command_are_covered(tmp_pat
     covers = shut_module().covers
     for name in ("weights/hub/model", "shared/deeper/inner", "other", "local", "asked"):
         (tmp_path / name).mkdir(parents=True)
-    at = {name: str(tmp_path / name) for name in ("weights", "shared", "shared/deeper/inner", "other", "local", "asked")}
+    at = {
+        name: str(tmp_path / name)
+        for name in ("weights", "shared", "shared/deeper/inner", "other", "local", "asked")
+    }
     table = [(at["weights"], "nfs"), (at["shared"], "nfs4"), (at["shared/deeper/inner"], "lustre")]
     table += [(at["other"], "fuse.sshfs"), (at["local"], "ext4")]
     covered = covers(table, [str(tmp_path / "weights/hub/model")], [at["asked"]])
