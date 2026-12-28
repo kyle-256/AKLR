@@ -76,10 +76,12 @@ def answer(served, prompt):
     "sglang/launch_server.py": """
 import argparse
 import ctypes
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -119,6 +121,25 @@ def retitle():
 
 retitle()
 
+patched = importlib.util.find_spec("aklr.plugins.routes.decode_q1")
+if os.environ.get("STAND_IN_UNRECORDED"):  # the probe's record of this process's environment is lost
+    out = json.load(open(os.environ["PS_CARD_PROBE"]))["out"]
+    os.remove(os.path.join(out, f"env-{os.getpid()}.json"))
+if patched and os.environ.get("STAND_IN_SAYS"):
+    print(os.environ["STAND_IN_SAYS"], flush=True)
+late = [1] if os.environ.get("STAND_IN_LATE") else []
+
+
+def idle():
+    # an engine that goes on calling the model with no request to serve
+    while True:
+        model.answer(served, "idle")
+        time.sleep(0.05)
+
+
+if os.environ.get("STAND_IN_BUSY"):
+    threading.Thread(target=idle, daemon=True).start()
+
 
 def told(prompt=""):
     # the prompt of rank 0, on every rank
@@ -147,9 +168,9 @@ if args.rank:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, body):
+    def reply(self, body, status=200):
         data = json.dumps(body).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -161,7 +182,11 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length") or 0)
         said = json.loads(self.rfile.read(size) or "{}")
         if self.path != "/v1/completions":
-            return self.reply({})
+            refused = self.path == "/flush_cache" and os.environ.get("STAND_IN_UNFLUSHED")
+            return self.reply({}, 400 if refused else 200)
+        if late:  # the first request alone
+            late.pop()
+            time.sleep(4)
         if args.tp > 1:
             told(said["prompt"])
         self.reply({"choices": [{"text": " ".join(map(str, model.answer(served, said["prompt"])))}]})
@@ -1111,7 +1136,7 @@ def test_the_ranks_are_waited_for_before_a_server_is_left_to_be_stopped(tmp_path
     done = []
     monkeypatch.setattr(serve, "post", lambda *a, **k: None)
     monkeypatch.setattr(serve, "ask", lambda port, model, prompt, *a: done.append(prompt) or {"status": 200})
-    monkeypatch.setattr(serve, "settle", lambda args, plan: done.append("waited"))
+    monkeypatch.setattr(serve, "settle", lambda args, plan, facts: done.append("waited"))
     plan = {"server": {"command": []}, "passes": 1, "request_s": 1}
     said = {"serial": ["one"], "load": ["two", "three"], "concurrency": 2, "max_tokens": 1}
     serve.drive(argparse.Namespace(arm=arm, out=tmp_path), plan, said, 0, {})
@@ -1154,17 +1179,165 @@ def test_the_environment_is_what_each_process_recorded_and_a_missing_record_does
     server = subprocess.Popen(["sleep", "60"], start_new_session=True)
     try:
 
-        def differs():
-            return serve.env_differs(plan, {"contracts": []}, "P", server, tmp_path)
+        def checked_env():
+            return serve.env_check(plan, {"contracts": []}, "P", server, tmp_path)
 
-        assert differs() == ["a process of the server left no record of its environment"]
+        assert checked_env() == ([], ["a process of the server left no record of its environment"])
         (tmp_path / f"env-{server.pid}.json").write_text(json.dumps({"HF_HUB_OFFLINE": "1"}))
-        assert differs() == []
+        assert checked_env() == ([], [])
         (tmp_path / f"env-{server.pid}.json").write_text(json.dumps({"HF_HUB_OFFLINE": "0"}))
-        assert differs() == ["HF_HUB_OFFLINE"]
+        assert checked_env() == (["HF_HUB_OFFLINE"], [])
     finally:
         server.kill()
         server.wait()
+    assert checked_env() == ([], ["no process of the server could be read"])
+
+
+def test_a_record_that_fails_leaves_the_calls_watched(tmp_path):
+    probe = CARD / "probe"
+    config = tmp_path / "probe.json"
+    config.write_text(json.dumps({"out": str(tmp_path), "env": 5}))  # no list of names: the record fails
+    env = os.environ | {"PYTHONPATH": str(probe), "PS_CARD_PROBE": str(config)}
+    done = subprocess.run(
+        [sys.executable, "-c", "pass"], env=env, capture_output=True, text=True, timeout=600
+    )
+    assert "card probe left no environment" in done.stderr and "not started" not in done.stderr, done.stderr
+    assert list(tmp_path.glob("stacks-*.txt")) and not list(tmp_path.glob("env-*.json"))
+
+
+def test_a_collective_that_raises_is_not_one_a_rank_is_inside(tmp_path):
+    spec = importlib.util.spec_from_file_location("card_probe_raises", CARD / "probe" / "card_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    counted = probe.Recorder({"out": str(tmp_path)}).counting("a.gather", lambda: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        counted()
+    state = json.loads((tmp_path / f"comm-{os.getpid()}.json").read_text())
+    assert state["last"]["state"] == "raised"
+    assert card_serve().incomplete([state]) is None
+
+
+def test_graphs_are_off_however_the_sample_turned_them_on(tmp_path):
+    serve = card_serve()
+    given = ["python", "-m", "x", "--cuda-graph-config", '{"decode":{"backend":"full"}}', "--tp", "1"]
+    given += ["--cuda-graph-config={}", "--cuda-graph-backend-decode=full"]
+    off = ["--cuda-graph-backend-decode", "disabled", "--cuda-graph-backend-prefill", "disabled"]
+    assert serve.command_of(given, "N", "/w", 1, "py") == ["py", "-m", "x", "--tp", "1", *off]
+    assert serve.command_of(given, "P", "/w", 1, "py") == ["py", *given[1:]]
+
+
+def test_a_server_that_leaves_no_record_is_driven_and_nothing_of_it_passes(world, monkeypatch):
+    monkeypatch.setenv("STAND_IN_UNRECORDED", "1")
+    words = ["--capture-manifest", manifest_of(world, LAUNCHED), "--request-seconds", 90]
+    done, plan = planned(world, *chain_of(world, route()), words=words)
+    assert done.returncode == 0, done.stdout + done.stderr
+    code, said, runs = job(world, plan)
+    one = said["decode-q1"]
+    why = "; ".join(one["why"])
+    assert (code, one["outcome"], one["seen"]) == (1, "undecided", "wired_native"), why
+    assert "not checked in arm P: a process of the server left no record" in why, why
+    facts = json.loads((runs / "g0-P/facts.json").read_text())
+    assert facts["env_differs"] == [] and facts["fault"] is None and facts["load"], facts
+    assert arms(runs) == ["g0-F", "g0-N", "g0-P"]
+
+
+def test_no_server_of_its_own_is_started_for_what_could_not_be_checked(real_world, monkeypatch):
+    monkeypatch.setenv("STAND_IN_UNRECORDED", "1")
+    given = chain_of(real_world, real_route(), function="score")
+    words = ["--capture-manifest", manifest_of(real_world, LAUNCHED)]
+    done, plan = planned(real_world, *given, measured=measured(real_world), words=words)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(json.loads((plan / "plan.json").read_text())["groups"]) == 3
+    code, said, runs = job(real_world, plan, paths=[REPO])
+    assert code == 1, said
+    assert {q["outcome"] for q in said.values()} == {"undecided"}, said
+    assert {q["seen"] for q in said.values()} == {"wired_served"}, said
+    assert {name.split("-")[0] for name in arms(runs)} == {"g0"}
+
+
+@pytest.mark.parametrize("trial", [True, False], ids=["a trial", "no trial"])
+def test_a_trial_goes_on_past_what_the_engine_does_not_let_be_seen(world, trial):
+    env = {"STAND_IN_UNFLUSHED": "1", "STAND_IN_BUSY": "1", "STAND_IN_LATE": "1"}
+    words = ["--first-seconds", 2, "--request-seconds", 90] + (["--trial"] if trial else [])
+    done, plan = planned(world, *chain_of(world, route(), env=env), words=words)
+    assert done.returncode == 0, done.stdout + done.stderr
+    code, said, runs = job(world, plan)
+    why = "; ".join(said["decode-q1"]["why"])
+    facts = json.loads((runs / "g0-N/facts.json").read_text())
+    if not trial:
+        assert (code, said["decode-q1"]["outcome"]) == (1, "undecided"), why
+        assert facts["fault"] == "a request did not return within 2 s" and "unchecked" not in facts, facts
+        return
+    assert (code, said["decode-q1"]["outcome"]) == (4, "trial_only"), why
+    assert "seen" not in said["decode-q1"], said  # nothing that reads as a pass
+    assert facts["fault"] is None and len(facts["passes"]) == 2, facts
+    for unseen in (
+        "a first request did not return",
+        "was not seen to be done",
+        "was not flushed before pass 2",
+    ):
+        assert "not checked in arm N: " in why and unseen in why, why
+
+
+def test_outside_a_trial_a_cache_that_is_not_flushed_is_a_fault(world):
+    done, plan = planned(world, *chain_of(world, route(), env={"STAND_IN_UNFLUSHED": "1"}))
+    assert done.returncode == 0, done.stdout + done.stderr
+    _, _, runs = checked(world, plan, arms=("N",))
+    fault = json.loads((runs / "g0-N/facts.json").read_text())["fault"]
+    assert "could not be driven: HTTPError" in fault, fault
+
+
+@pytest.mark.parametrize(
+    ("says", "outcome", "said"),
+    [
+        ("Scheduler hit an exception: Traceback (most recent call last):", "failed", "logs tracebacks"),
+        (
+            "card probe not started: OSError: no",
+            "undecided",
+            "not checked in arm P: a process of the server: card",
+        ),
+    ],
+    ids=["a traceback behind the engine's words", "a probe that did not start"],
+)
+def test_what_the_patched_server_logs_is_read(world, says, outcome, said):
+    done, plan = planned(world, *chain_of(world, route(), env={"STAND_IN_SAYS": says}))
+    assert done.returncode == 0, done.stdout + done.stderr
+    ended, why, _ = checked(world, plan)
+    assert ended == outcome and said in why, why
+
+
+def test_a_dispatcher_that_could_not_be_watched_decides_nothing(world):
+    done, plan = planned(world, *chain_of(world, route()))
+    assert done.returncode == 0, done.stdout + done.stderr
+    outcome, why, runs = checked(world, plan)
+    assert outcome == "wired_native", why
+    for arm in ("P", "F"):
+        for file in (runs / f"g0-{arm}/calls").glob("calls-*.jsonl"):
+            lines = [json.loads(text) for text in file.read_text().splitlines()]
+            for line in lines:
+                if "wrapped" in line:
+                    line["missing"] = {"aklr.core.runtime.dispatch._dispatcher": "ImportError: no"}
+                else:
+                    line["asked"] = []
+            file.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        done = run("judge.py", "--plan", plan, "--runs", runs)
+        one = json.loads((runs / "judge.json").read_text())["decode-q1"]
+        # asked for nothing by what was watched: not a route that never asked
+        assert done.returncode == 0 and one["outcome"] == "undecided", one
+        assert "dispatcher could not be watched" in "; ".join(one["why"]), one
+
+
+def test_a_commit_the_installed_aiter_does_not_name_is_not_checked(world):
+    (world / "image/amd_aiter-0.dist-info/direct_url.json").unlink()
+    done, plan = planned(world, *chain_of(world, route()))
+    assert done.returncode == 0, done.stdout + done.stderr
+    code, said, runs = job(world, plan)
+    one = said["decode-q1"]
+    why = "; ".join(one["why"])
+    assert (code, one["outcome"], one["seen"]) == (1, "undecided", "wired_native"), why
+    assert "not checked: the installed AITER is of no known commit" in why, why
+    assert json.loads((runs / "aiter.json").read_text())["unchecked"]
+    assert arms(runs) == ["g0-F", "g0-N", "g0-P"]
 
 
 def manifest_of(world, env):

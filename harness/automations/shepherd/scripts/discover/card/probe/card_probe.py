@@ -226,9 +226,13 @@ class Recorder:
             }
             self.comm["last"] = last | {"state": "entered", "at": time.time()}
             self.noted()
-            result = function(*args, **kwargs)
-            self.comm["last"] = last | {"state": "returned", "at": time.time()}
-            self.noted()
+            state = "raised"  # one that raises has been left: no rank waits inside it
+            try:
+                result = function(*args, **kwargs)
+                state = "returned"
+            finally:
+                self.comm["last"] = last | {"state": state, "at": time.time()}
+                self.noted()
             return result
 
         return counted
@@ -467,10 +471,14 @@ def keep_environment(config):
 def start(config_file):
     with open(config_file) as given:
         recorder = Recorder(json.load(given))
-    keep_environment(recorder.config)  # before the file below: a process the driver looks at has this record
-    # before anything can hang: the driver signals the processes that left this file, and no other
+    # before anything can hang: the driver signals the processes that left this file, and no other, and looks for the
+    # record below of each of them, so that one whose record failed is seen
     stacks = open(os.path.join(recorder.config["out"], f"stacks-{os.getpid()}.txt"), "a")
     faulthandler.register(signal.SIGUSR2, file=stacks, all_threads=True, chain=False)
+    try:
+        keep_environment(recorder.config)
+    except Exception as error:  # noqa: BLE001  the calls are watched all the same
+        print(f"card probe left no environment: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
     def hooked(module):
         registry = module.HookRegistry

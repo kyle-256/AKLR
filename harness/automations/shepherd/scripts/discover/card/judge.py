@@ -13,6 +13,9 @@ outcome is that of its own, and ``together`` is that of the shared one.
 judge.json also says of each server what each of its ranks did: how often AKLR served and handed back each of the
 question's contracts and how often a collective was entered inside its sampled functions. Where the ranks did not do
 the same, that is said and the question is not passed, whether or not the server answered.
+
+What could not be checked of the machine or of one of the question's servers (aiter.json and facts.json "unchecked") is
+said, and nothing of it passes: what would have been wired ends "undecided", with "seen" saying how it would have ended.
 """
 
 import argparse
@@ -27,6 +30,8 @@ COMM = "comm_incomplete"
 TRIAL = "trial_only"
 TRIAL_WHY = "a trial of the tool: what it found is listed, and it accepts nothing"
 TABLES = ("served", "handed_back", "sampled")
+# as probe/card_probe.py names it where it could not watch it
+DISPATCHER = "aklr.core.runtime.dispatch._dispatcher"
 
 
 class Run:
@@ -92,6 +97,8 @@ def wiring(run, question):
         return UNDECIDED, "not reached: the sampled function was never called"
     if raised := run.raised(target):
         return FAILED, f"the call site raised: {raised}"
+    if DISPATCHER in run.missing:
+        return UNDECIDED, f"AKLR's dispatcher could not be watched: {run.missing[DISPATCHER]}"
     if not (asked := answers(run, target, contract)):
         return FAILED, f"not routed: the function ran and AKLR was never asked for {contract}"
     if any(a == "served" and m in ("dispatch", "serving") for m, a in asked):
@@ -139,7 +146,9 @@ def equality(native, off, target, contract, alone):
             return FAILED, "the answers differ from the unpatched engine's"
         return UNDECIDED, "the answers of this shared server differ: serve its questions apart"
     if not compared:
-        return UNDECIDED, "no call could be compared: no inputs in common, or none written down"
+        lines = [line for run in (native, off) for line in run.calls.get(target, [])]
+        first = next((f"; {line['undigested']}" for line in lines if "undigested" in line), "")
+        return UNDECIDED, f"no call could be compared: no inputs in common, or none written down{first}"
     if not returns_tensors(native, target):
         return UNDECIDED, "the function returns no tensor: only the answers' text was compared"
     return None, f"{compared} calls bit for bit as unpatched, and the same answers"
@@ -317,8 +326,31 @@ def unlike(plan, runs, number):
     return None
 
 
+def unchecked(plan, runs, number):
+    """What could not be checked of the machine or of a server of the group."""
+    found = []
+    file = runs / "aiter.json"
+    if file.is_file() and (why := json.loads(file.read_text()).get("unchecked")):
+        found.append(f"not checked: {why}")
+    for arm in (*arms_of(plan, number), "S"):
+        facts = runs / f"g{number}-{arm}" / "facts.json"
+        if facts.is_file():
+            said = json.loads(facts.read_text()).get("unchecked", [])
+            found += [f"not checked in arm {arm}: {why}" for why in said]
+    return found
+
+
 def of_group(plan, runs, number, name, question):
-    """(outcome, why) of one question by the servers of one group."""
+    """(outcome, why, how it would have ended with everything checked) of one question by the servers of one group."""
+    outcome, why = seen_of(plan, runs, number, name, question)
+    if not (unseen := unchecked(plan, runs, number)):
+        return outcome, why, outcome
+    held = UNDECIDED if outcome in (UNSERVED, UNCHECKED, SERVED) else outcome
+    return held, [*why, *unseen], outcome
+
+
+def seen_of(plan, runs, number, name, question):
+    """(outcome, why) of one question by what the servers of one group were seen to do."""
     if why := stuck(plan, runs, number):
         return COMM, [why]
     if why := unlike(plan, runs, number):
@@ -346,6 +378,10 @@ def of_group(plan, runs, number, name, question):
     found.append(equality(native, off, question["target"], question["contract"], alone))
     contracts = set(plan["groups"][number]["contracts"])
     for arm, run in arms.items():
+        # without it neither what was asked nor that nothing served with the contracts off is known
+        if DISPATCHER in run.missing and arm != "P":
+            why = run.missing[DISPATCHER]
+            found.append((UNDECIDED, f"arm {arm}: AKLR's dispatcher could not be watched: {why}"))
         if size_of(plan, "--tp", "--tp-size", "--tensor-parallel-size") > 1:
             if unseen := sorted(set(plan["collectives"]) & set(run.missing)):
                 found.append(
@@ -365,7 +401,7 @@ def judged(plan, runs, name, question):
     if question["refused"]:
         return {"outcome": REFUSED, "why": question["refused"], "together": None}
     shared = next(k for k, g in enumerate(plan["groups"]) if "alone" not in g and name in g["questions"])
-    outcome, why = of_group(plan, runs, shared, name, question)
+    outcome, why, seen = of_group(plan, runs, shared, name, question)
     contracts = set(plan["groups"][shared]["contracts"])
     counts = {
         arm: ranks_of(runs / f"g{shared}-{arm}", contracts)
@@ -373,6 +409,8 @@ def judged(plan, runs, name, question):
         if (runs / f"g{shared}-{arm}" / "calls").is_dir()
     }
     said = {"outcome": outcome, "why": why, "together": outcome, "ranks": counts}
+    if seen != outcome:
+        said["seen"] = seen
     if differ := {
         arm: found for arm in counts if (found := between(plan, runs / f"g{shared}-{arm}", contracts))
     }:
@@ -384,7 +422,10 @@ def judged(plan, runs, name, question):
         said["why"] = [*why, f"on its own these arms did not run: {', '.join(absent)}"]
         return said
     others = ", ".join(n for n in plan["groups"][shared]["questions"] if n != name)
-    said["outcome"], found = of_group(plan, runs, own, name, question)
+    said["outcome"], found, seen = of_group(plan, runs, own, name, question)
+    said.pop("seen", None)
+    if seen != said["outcome"]:
+        said["seen"] = seen
     said["why"] = [*found, f"together with {others}: {outcome}"]
     return said
 
@@ -410,6 +451,7 @@ def main(argv=None):
             said[name] |= {"review": review, "why": [by, *said[name]["why"]]}
         if plan.get("trial") and said[name]["outcome"] != REFUSED:
             why = [TRIAL_WHY, *said[name]["why"]]
+            said[name].pop("seen", None)  # no outcome, whatever it would have been
             said[name] |= {"outcome": TRIAL, "together": TRIAL, "why": why}
         print(name, said[name]["outcome"], "; ".join(said[name]["why"]))
     (args.runs / "judge.json").write_text(json.dumps(said, indent=1, ensure_ascii=False) + "\n")

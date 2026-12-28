@@ -13,7 +13,9 @@ Where a server's ranks no longer went in step (facts.json "comm"), no further se
 judged, and the machine is free to be given back.
 
 Before any server, the AITER a server of the plan would import is asked its commit (installed.py, in the server's
-environment; NEW_DIR/aiter.json). Where that is not the commit the sample ran, nothing is served.
+environment; NEW_DIR/aiter.json). Where that is not the commit the sample ran, or there is no AITER to import, nothing
+is served. Where the commit cannot be told, the servers run, aiter.json says "unchecked" and judge.py passes nothing.
+A server's own "unchecked" (serve.py) stops nothing either, and no question gets servers of its own for that alone.
 
 NEW_DIR/timing.json says how long each step took.
 
@@ -77,30 +79,46 @@ def came_up(run_directory):
     return file.is_file() and bool(json.loads(file.read_text()).get("ready"))
 
 
-def other_aiter(plan_dir, plan, out):
-    """What keeps this machine from standing for the sample's AITER, or None."""
-    from release import same_commit
+def asked_aiter(plan_dir, plan, out):
+    """What installed.py says in the server's environment; without "path" where it did not say."""
     from serve import server_env
 
-    done = subprocess.run(
-        [sys.executable, str(HERE / "installed.py")],
-        env=server_env(plan_dir, plan),
-        cwd=out,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
     try:
-        found = json.loads(done.stdout.strip().splitlines()[-1])
+        done = subprocess.run(
+            [sys.executable, str(HERE / "installed.py")],
+            env=server_env(plan_dir, plan),
+            cwd=out,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        return {"commit": None, "from": "installed.py did not end within 600 s"}
+    try:
+        return json.loads(done.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        found = {"commit": None, "from": f"installed.py failed: {done.stderr.strip()[-300:]}"}
-    (out / "aiter.json").write_text(json.dumps(found | {"sample": plan.get("aiter")}) + "\n")
-    if same_commit(found.get("commit"), plan.get("aiter")):
-        return None
-    return (
+        return {"commit": None, "from": f"installed.py failed: {done.stderr.strip()[-300:]}"}
+
+
+def other_aiter(plan_dir, plan, out):
+    """(what keeps this machine from standing for the sample's AITER, or None; why that could not be told, or None)."""
+    from release import same_commit
+
+    found = asked_aiter(plan_dir, plan, out)
+    said = (
         f"the installed AITER is {found.get('commit') or 'of no known commit'} ({found.get('from')}) and the sample "
         f"ran {plan.get('aiter') or 'one the plan does not name'}"
     )
+    why = unread = None
+    if not same_commit(found.get("commit"), plan.get("aiter")):
+        # another commit, or nothing to import, is another AITER; a commit nobody can tell is one not checked
+        if plan.get("aiter") and not found.get("commit") and found.get("path", "") is not None:
+            unread = said
+        else:
+            why = said
+    record = found | {"sample": plan.get("aiter"), "unchecked": unread}
+    (out / "aiter.json").write_text(json.dumps(record) + "\n")
+    return why, unread
 
 
 def main(argv=None):
@@ -144,11 +162,13 @@ def checked(args, plan, server_env):
         return code
 
     started = time.monotonic()
-    why = other_aiter(args.plan, plan, args.out)
+    why, unread = other_aiter(args.plan, plan, args.out)
     took("aiter", started, 1 if why else 0)
     if why:
         said(f"{why}: nothing is served")
         return TRIAL_BROKEN if trial else 2
+    if unread:
+        said(f"not checked, and nothing will pass: {unread}")
 
     stopped = []
 
@@ -164,6 +184,8 @@ def checked(args, plan, server_env):
         said(f"group {number} arm {arm}: exit {code}")
         facts = out / "facts.json"
         found = json.loads(facts.read_text()) if facts.is_file() else {}
+        for one in found.get("unchecked", []):
+            said(f"group {number} arm {arm}: not checked: {one}")
         if comm := found.get("comm"):
             said(
                 f"the collective communication did not complete: {comm['why']}; no further server is started"
@@ -214,10 +236,12 @@ def checked(args, plan, server_env):
         return TRIAL_DONE if complete else TRIAL_BROKEN
     own = {group["alone"]: number for number, group in enumerate(plan["groups"]) if "alone" in group}
     apart = []
+    # by what was seen of each: a server of its own does not make up for what could not be checked
+    seen = {name: one.get("seen", one["outcome"]) for name, one in found.items()}
     for number in shared:
         held = plan["groups"][number]["questions"]
-        if any(found[name]["outcome"] not in PASSED for name in held):
-            apart += sorted((n for n in held if n in own), key=lambda n: found[n]["outcome"] in PASSED)
+        if any(seen[name] not in PASSED for name in held):
+            apart += sorted((n for n in held if n in own), key=lambda n: seen[n] in PASSED)
     for name in apart:
         check(own[name])
     if apart and (found := verdicts()) is None:

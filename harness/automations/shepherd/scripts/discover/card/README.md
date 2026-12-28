@@ -27,7 +27,7 @@ Each server runs with the job's cards, the sample's own settings and what `scrip
 launched with, AKLR's switches among it, on top of the job's whole environment, as the sampling's server has it. Once
 ready, what each of its processes recorded as it started is held against that record (the engine names its processes,
 which writes over what `/proc/<pid>/environ` reads): a server that has another environment gets no request, and no
-server is started after it. `--image-env` gives the servers the image's environment in place of the
+server is started after it. What could not be read is not another environment: see below. `--image-env` gives the servers the image's environment in place of the
 job's; without either they get the basic variables of it.
 
 Each step has its own limit: a server `--ready-seconds` (3600) to be ready, the first two requests `--first-seconds`
@@ -61,8 +61,16 @@ A card has to run the AITER the sample ran. Each handed-over question and `--ser
 (`"aiter": {"commit": ...}`); a question without one gets no card. Where the check without a card ran another commit, or
 does not say which, it decided nothing about the patch ("undecided"), and a review record may stand for it (below). On
 the machine, before any server, `job.py` asks the AITER a server would import for its commit (`installed.py`: a
-checkout's HEAD, or what the installed package says), writes it to `aiter.json` and serves nothing where it differs. The requests, the sizes,
-every setting and the thresholds are written into the plan, which is not changed once a server ran.
+checkout's HEAD, or what the installed package says), writes it to `aiter.json` and serves nothing where it differs or
+there is no AITER to import. The requests, the sizes, every setting and the thresholds are written into the plan, which
+is not changed once a server ran.
+
+### What could not be checked
+
+Where the machine's AITER or a server's environment could not be read (a process without a record, a probe that did
+not start, a package that names no commit), nothing is stopped: the servers run and their data is kept. `aiter.json` or
+the server's `facts.json` lists it (`unchecked`), `judge.py` says it, and nothing of it passes: what would have been
+wired ends `undecided`, with `seen` saying how it would have ended.
 
 ### A patch the check without a card decided nothing about
 
@@ -183,7 +191,9 @@ after the op shows there and nowhere else. Then the numbers, against the contrac
 `plan.py --trial` makes a plan that tries the check itself on a machine: does a server start, are the labels and the
 calls what they should be, are the results collected, how long does each step take (`timing.json`). The gate is the same.
 Every group whose graph server got ready also gets its S server and `shadow.py`, even where nothing was served, and then
-says that nothing could be compared. No question gets servers of its own. Whatever was found is listed, every question that got a card ends
+says that nothing could be compared. A cache that was not flushed, a first request past `--first-seconds` and an engine
+that is not seen to be done with a request are listed (`unchecked`) and the server is driven on, unless the collectives
+say a rank is out of step. No question gets servers of its own. Whatever was found is listed, every question that got a card ends
 `trial_only`, and `job.py` exits 4 where the run got to its end and 5 where it broke off on the way: never 0.
 
 ## What `judge.py` says
@@ -194,7 +204,7 @@ says that nothing could be compared. No question gets servers of its own. Whatev
 | `comm_incomplete` | a server's ranks no longer went in step and a request did not return |
 | `trial_only` | a plan made with `--trial`: what was found is listed and nothing is accepted |
 | `failed` | the server did not start or answer, the route raised or never asked its contract, an output differs, or a kernel is less exact |
-| `undecided` | nothing decides it: no call, the engine differs from itself, the new files served nothing, or nothing could be compared |
+| `undecided` | nothing decides it: no call, the engine differs from itself, the new files served nothing, nothing could be compared, or the machine or a server could not be checked |
 | `wired_native` | a patch is wired, and AKLR handed every call back (no kernel there yet) |
 | `wired_numbers_unchecked` | wired, and a kernel served, but arm S did not run |
 | `wired_served` | wired, a kernel served, and no error of it is above the engine's |

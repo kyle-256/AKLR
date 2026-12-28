@@ -12,6 +12,12 @@
     S  as F, but calls of each set of input shapes also run with AKLR serving and are saved for shadow.py; the engine
        goes on with what it computes without AKLR
 
+The server has to be the sample's: what each of its processes was started with is held against what the sample's server
+was launched with (facts.json "env_differs"), and one that differs gets no request. What could not be read is not a
+difference: it is listed in facts.json "unchecked", the server is driven all the same, and judge.py passes nothing of it.
+In a plan made with --trial, so are a cache that was not flushed, a first request past "first_s" and an engine that is
+not seen to be done with a request, where the collectives say no rank is out of step.
+
 Once the server is ready it first gets two requests with "first_s" to answer in. Where one does not return then, or
 the server is not ready in time with a rank inside a collective, every process of the server is asked for its Python
 stacks (calls/stacks-<pid>.txt) before it is stopped, and facts.json says the collectives did not complete, apart from
@@ -38,6 +44,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ARMS = ("P", "N", "F", "S")
 GRAPH_FLAGS = ("--cuda-graph-backend-decode", "--cuda-graph-backend-prefill")
+# the same as JSON, which the engine takes over the flags above
+GRAPH_JSON = "--cuda-graph-config"
+# what sitecustomize.py of the probe says into server.log where the probe could not start
+NOT_STARTED = "card probe not started"
 # of this process's environment, what a server gets where the image's own is not given
 KEPT = ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PYTHONPATH", "ROCM_PATH", "HIP_PATH")
 # how many times the quiet time ranks of a group that are not level are waited for (settled())
@@ -70,7 +80,7 @@ def command_of(command, arm, weights, port, python):
     for word in said:
         if skip:
             skip = False
-        elif word.split("=")[0] in GRAPH_FLAGS:
+        elif word.split("=")[0] in (*GRAPH_FLAGS, GRAPH_JSON):
             skip = "=" not in word
         else:
             kept.append(word)
@@ -111,12 +121,12 @@ def unlike_sample(plan, group, arm, environ):
     return sorted(differs)
 
 
-def env_differs(plan, group, arm, process, calls):
-    """unlike_sample of every process of the server's own group that loaded the probe, the launched one among them, by
-    what each recorded as it started (the probe). Not by /proc/<pid>/environ: the engine names its processes, which
-    writes over what that reads. A process without a record does not stand."""
+def env_check(plan, group, arm, process, calls):
+    """(unlike_sample of every process of the server's own group that loaded the probe, the launched one among them, by
+    what each recorded as it started; what of that could not be read). Not by /proc/<pid>/environ: the engine names its
+    processes, which writes over what that reads."""
     pids = {process.pid} | {int(file.stem.split("-")[1]) for file in calls.glob("stacks-*.txt")}
-    differs, read = set(), 0
+    differs, unread, read = set(), set(), 0
     for pid in sorted(pids):
         try:
             if os.getpgid(pid) != process.pid:
@@ -127,10 +137,12 @@ def env_differs(plan, group, arm, process, calls):
         try:
             environ = json.loads((calls / f"env-{pid}.json").read_text())
         except (OSError, ValueError):
-            differs.add("a process of the server left no record of its environment")
+            unread.add("a process of the server left no record of its environment")
             continue
         differs |= set(unlike_sample(plan, group, arm, environ))
-    return sorted(differs) if read else ["no process of the server could be read"]
+    if not read:
+        unread.add("no process of the server could be read")
+    return sorted(differs), sorted(unread)
 
 
 def environment(args, plan, group, version_path, probe_config):
@@ -358,18 +370,37 @@ def settled(calls, seconds, limit, apart=None):
             before, since = now, time.monotonic()
 
 
-def settle(args, plan):
-    """Before the label changes: every rank has to find the same one at the same call."""
-    if not settled(args.out / "calls", plan["settle_s"], plan["first_s"], args.apart):
-        raise Unanswered(plan["first_s"], "the ranks were not done with a request after")
+def goes_on(args, plan, facts, why):
+    """Whether the server is driven on past a thing the engine did not do as it was waited for: in a trial, where no
+    rank's collectives say that one is out of step. ``why`` is written down then."""
+    if not plan.get("trial") or incomplete(rank_states(args.out / "calls")):
+        return False
+    facts.setdefault("unchecked", []).append(why)
+    return True
 
 
-def first(args, plan, said, port):
+def settle(args, plan, facts):
+    """Before the label changes: every rank has to find the same one at the same call. An engine that a trial has once
+    given up on seeing done is given its quiet time from then on."""
+    if args.unsettled:
+        time.sleep(plan["settle_s"])
+    elif not settled(args.out / "calls", plan["settle_s"], plan["first_s"], args.apart):
+        why = f"the engine was not seen to be done with a request within {plan['first_s']:g} s"
+        if not goes_on(args, plan, facts, f"{why}: calls may be written down under the next request"):
+            raise Unanswered(plan["first_s"], "the ranks were not done with a request after")
+        args.unsettled = True
+
+
+def first(args, plan, said, port, facts):
     """Two requests with little time to answer in, before any that counts: a rank that skips a collective shows here."""
     label(args.out / "window", "first")
     for prompt in said["serial"][:2]:
-        answered(ask(port, model_of(plan), prompt, said["max_tokens"], plan["first_s"]))
-    settle(args, plan)
+        one = ask(port, model_of(plan), prompt, said["max_tokens"], plan["first_s"])
+        late = f"a first request did not return within {plan['first_s']:g} s, no collective left incomplete"
+        if "timed_out" in one and goes_on(args, plan, facts, late):
+            break
+        answered(one)
+    settle(args, plan, facts)
 
 
 def drive(args, plan, said, port, facts):
@@ -383,12 +414,17 @@ def drive(args, plan, said, port, facts):
     facts["passes"] = []
     for number in range(1, (plan["passes"] if args.arm == "N" else 1) + 1):
         label(window, "")
-        post(port, "/flush_cache")
+        try:
+            post(port, "/flush_cache")
+        except urllib.error.HTTPError as error:
+            why = f"the engine's cache was not flushed before pass {number}: HTTP {error.code}"
+            if not goes_on(args, plan, facts, why):
+                raise
         answers = []
         for index, prompt in enumerate(said["serial"]):
             label(window, f"s{number}.{index}")
             answers.append(answered(ask(port, model, prompt, said["max_tokens"], plan["request_s"])))
-            settle(args, plan)
+            settle(args, plan, facts)
         facts["passes"].append(answers)
     if args.arm in ("P", "S"):
         label(window, "load" if args.arm == "P" else "s1.load")
@@ -400,7 +436,7 @@ def drive(args, plan, said, port, facts):
             answered(one)
         # an engine may run a step on after its last answer: a server stopped in the middle of one leaves a rank one
         # collective ahead of the others
-        settle(args, plan)
+        settle(args, plan, facts)
 
 
 def main(argv=None):
@@ -416,6 +452,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.plan, args.tree, args.out = args.plan.resolve(), args.tree.resolve(), args.out.resolve()
     args.apart = []  # settled(): the ranks of a group were found not to do the same
+    args.unsettled = False  # settle(): a trial gave up on seeing the engine done
     plan = json.loads((args.plan / "plan.json").read_text())
     given = (args.plan / "requests.json").read_bytes()
     if hashlib.sha256(given).hexdigest() != plan["requests_sha256"]:
@@ -464,13 +501,15 @@ def main(argv=None):
         if not facts["fault"]:
             facts["ready"], facts["ready_s"] = True, round(time.monotonic() - started)
             if plan.get("sampled_env") is not None:
-                facts["env_differs"] = env_differs(plan, group, args.arm, process, calls)
+                facts["env_differs"], unread = env_check(plan, group, args.arm, process, calls)
+                if unread:
+                    facts["unchecked"] = unread
         if facts.get("env_differs"):
             facts["fault"] = (
                 f"the server's environment is not the sample's: {', '.join(facts['env_differs'])}"
             )
         elif not facts["fault"]:
-            first(args, plan, said, args.port)
+            first(args, plan, said, args.port, facts)
             drive(args, plan, said, args.port, facts)
             facts["requests_s"] = round(time.monotonic() - started) - facts["ready_s"]
             if (code := process.poll()) is not None:
@@ -491,7 +530,10 @@ def main(argv=None):
         stop(process)
         facts["stop_s"] = round(time.monotonic() - stopping)
         lines = (args.out / "server.log").read_text(errors="replace").splitlines()
-        facts["tracebacks"] = sum(line.startswith("Traceback (most recent call last)") for line in lines)
+        # anywhere in a line: the engine logs one behind its own words
+        facts["tracebacks"] = sum("Traceback (most recent call last)" in line for line in lines)
+        if failed := next((line[line.index(NOT_STARTED) :] for line in lines if NOT_STARTED in line), None):
+            facts.setdefault("unchecked", []).append(f"a process of the server: {failed[:300]}")
         facts["log_tail"] = lines[-40:]
         (args.out / "facts.json").write_text(json.dumps(facts, indent=1) + "\n")
     print(args.arm, "ready" if facts["ready"] else "not ready", facts["fault"] or "")
