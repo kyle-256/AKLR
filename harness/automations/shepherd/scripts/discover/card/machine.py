@@ -26,6 +26,10 @@ The order, each step only after the one before:
    with the cards' memory watched from outside.
 4. combined.json, where two or more candidates gained on their own.
 
+With no candidate, step 2 has no run that compiles beforehand, and the workload on the unchanged checkout is run once,
+shut in: whether this machine can do what a candidate's measurement needs. compare/baseline.json holds that run and
+card/baseline.json whether it served, its memory, the engine's tree core and what was compiled inside.
+
 What runs shut in writes below one directory, which is made anew from a copy before each such run, so that one run
 leaves the next nothing: compiled kernels, the load client, a home. What is taken from there is copied by
 sandbox.publish's rules before it is read. It is still the word of a machine that ran the patch, and the runner reads it
@@ -52,7 +56,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent))
 
-from discover import sandbox  # noqa: E402
+from discover import sandbox, warm_cache  # noqa: E402
 from discover.card import memory, shut  # noqa: E402
 from discover.flow.stages.compare import judge as gain_of  # noqa: E402
 
@@ -80,6 +84,8 @@ CREDENTIAL_FILES = (
     ".aws",
     ".config/gcloud",
     ".kube/config",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
 )
 TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # the seconds a step may take; the runner's deadline for the whole job ends it sooner
@@ -203,6 +209,18 @@ def git_settings(env):
     return proven, said | {"ok": True, "names": names, "all_safe_directory": True}
 
 
+def holds_something(path):
+    """A file or a link, or a directory with one below it or that cannot be listed: an image's empty ~/.ssh holds no
+    credential."""
+    if os.path.islink(path) or not os.path.isdir(path):
+        return os.path.lexists(path)
+    unread = []
+    for folder, directories, files in os.walk(path, onerror=unread.append):
+        if files or any(os.path.islink(os.path.join(folder, name)) for name in directories):
+            return True
+    return bool(unread)
+
+
 def write(path, said):
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
@@ -250,7 +268,12 @@ class Machine:
         self.homes = [Path(h) for h in said.get("homes", [Path.home(), "/root"])]
         self.shared = said.get("shared", "/shared_nfs")
         self.env = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
+        # what the environment names and a run reads is copied to where what is shut in may read it
+        if named := os.environ.get("AKLR_EXECUTION_FILE"):
+            shutil.copyfile(named, self.trusted / "execution.json")
+            self.env["AKLR_EXECUTION_FILE"] = str(self.trusted / "execution.json")
         self.cover = True
+        self.toolchain_read = []
 
     def path(self, name):
         return (self.at / name).resolve()
@@ -324,7 +347,14 @@ class Machine:
         """``argv`` as it is started shut in, writing below ``write``."""
         if self.programs and "shut" in self.programs:
             return self.words("shut") + [str(w) for w in argv]
-        readable = [*SYSTEM, str(self.hub), str(self.trusted), sys.prefix, sys.base_prefix]
+        readable = [
+            *SYSTEM,
+            str(self.hub),
+            str(self.trusted),
+            sys.prefix,
+            sys.base_prefix,
+            *self.toolchain_read,
+        ]
         words = [sys.executable, "-I", "-B", self.scripts / "discover/userns.py"]
         words += [sys.executable, "-I", "-B", self.card / "shut.py"]
         words += [
@@ -411,9 +441,8 @@ class Machine:
         named = sorted(k for k in os.environ if shut.CREDENTIAL.search(k) and k not in proven)
         git_holds = git.pop("ok")
         check("credentials_environment", not named and git_holds, {"names": named, "git_settings": git})
-        held = sorted(
-            {str(home / name) for home in self.homes for name in CREDENTIAL_FILES if (home / name).exists()}
-        )
+        places = (home / name for home in self.homes for name in CREDENTIAL_FILES)
+        held = sorted({str(place) for place in places if holds_something(place)})
         check("credentials_disk", not held, {"present": held})
         shared_needed = self.on_the_shared_disk()
         check("nothing_needed_on_the_shared_disk", not shared_needed, {"on_it": shared_needed})
@@ -492,6 +521,19 @@ class Machine:
             for module in packaged.glob("*.so") if packaged else []:
                 shutil.copy2(module, built / module.name)
             self.env["AITER_JIT_DIR"] = str(built)
+
+    def toolchain(self):
+        """SGLang builds its Rust tree core at the install, below HOME, and at a server's start looks for it there and
+        asks cargo and rustc; without either it takes its Python one, which only its log says. What is shut in has a
+        HOME of its own: the built extension is put there, and the toolchain is readable."""
+        home = self.homes[0]
+        built = home / ".cache/sglang/rust_extensions"
+        if built.is_dir():
+            made = self.work / "home/.cache/sglang/rust_extensions"
+            shutil.copytree(built, made, symlinks=True, ignore=shutil.ignore_patterns("targets"))
+        if (home / ".rustup").is_dir():
+            (self.work / "home/.rustup").symlink_to(home / ".rustup")
+            self.toolchain_read = [str(home / ".rustup"), str(home / ".cargo/bin")]
 
     def warm(self):
         """One run of the workload on the unchanged checkout, out here: what it compiles without a candidate is then
@@ -587,9 +629,10 @@ class Machine:
         return verdict | {"contract": contract}
 
     def measure(self, label, b_tree, plan):
-        """The workload on the checkout (A) and on ``b_tree`` (B); (results.json, the memory record)."""
+        """The workload on the checkout (A) and, where there is one, on ``b_tree`` (B); (results.json, the memory
+        record, {version: its servers' logs})."""
         out, versions = self.work / f"compare-{label}", {}
-        for name, tree in (("A", self.tree), ("B", b_tree)):
+        for name, tree in (("A", self.tree), *([("B", b_tree)] if b_tree else [])):
             versions[name] = self.trusted / f"version-{label}-{name}.json"
             write(
                 versions[name],
@@ -623,7 +666,8 @@ class Machine:
             if log.is_file():
                 logs.setdefault(repetition.get("version"), []).append(log.read_text(errors="replace"))
         looked = memory.looks(samples) if samples.is_file() else []
-        return results, memory.record(looked, results, logs, load_tokens(out))
+        with_it = "B" if b_tree else "A"
+        return results, memory.record(looked, results, logs, load_tokens(out), with_it=with_it), logs
 
     def candidate(self, item, files, weights, plan):
         patch = self.path(files["patch"])
@@ -646,11 +690,53 @@ class Machine:
         record["precision"] = {"above_native": outcome != SERVED}
         if outcome == SERVED:
             b_tree = self.tree_with(f"tree-{item}", [patch])
-            results, record["vram"] = self.measure(item, b_tree, plan)
+            results, record["vram"], _ = self.measure(item, b_tree, plan)
             write(self.out / f"compare/{item}.json", results | {"candidate": {"patches": [digest]}})
         record["server_stopped"] = True  # every group was killed by its run
         write(self.out / f"card/{item}.json", record)
         return digest, patch
+
+    # no candidate
+
+    def baseline(self, plan):
+        results, vram, logs = self.measure("baseline", None, plan)
+        write(self.out / "compare/baseline.json", results | {"candidate": {"patches": []}})
+        said = "\n".join(logs.get("A", []))
+        record = {
+            "outcome": results.get("outcome"),
+            "error": results.get("error"),
+            "vram": {name: value for name, value in vram.items() if name not in ("without", "more")},
+            "tree_core": {
+                "took": sorted(set(re.findall(r"Tree Core: (\w+)", said))),
+                "python_because": sorted(set(re.findall(r"Using the Python TreeCore: (.+)", said))),
+            },
+            "compiled": self.compiled(said),
+            "server_stopped": True,
+            "stand_in": self.stand_in,
+        }
+        write(self.out / "card/baseline.json", record)
+
+    def compiled(self, said):
+        """What the last shut-in run compiled that was not there before it, by the compile caches and by AITER's lines
+        in the servers' logs, ``said``."""
+        before, after = self.trusted / "pristine", self.work
+        old, new = (warm_cache.held(root / "cache/install") for root in (before, after))
+        asked = warm_cache.asked_for(after / "cache/install")
+        lines = {"started": "start build", "finished": "finish build", "failed": "failed jit build"}
+        aiter = {
+            what: sorted(set(re.findall(rf"{words} \[([^\]\n]+)\]", said))) for what, words in lines.items()
+        }
+        if jit := self.env.get("AITER_JIT_DIR"):
+            at = Path(jit).relative_to(self.work)
+            aiter["modules"] = sorted(warm_cache.modules(after / at) - warm_cache.modules(before / at))
+        return {
+            "caches": {name: len(new[name] - old[name]) for name in new},
+            # a lock is left of what was asked for; these two name the entry it was to become
+            "asked_and_not_built": {
+                name: sorted(asked[name] - new[name]) for name in ("aklr-kernels/hip", "flydsl-runtime")
+            },
+            "aiter": aiter,
+        }
 
     # 4. together
 
@@ -664,7 +750,7 @@ class Machine:
         if len(gained) < 2:
             return
         b_tree = self.tree_with("tree-combined", [patch for _, patch in gained])
-        results, record = self.measure("combined", b_tree, plan)
+        results, record, _ = self.measure("combined", b_tree, plan)
         write(
             self.out / "combined.json",
             results | {"candidate": {"patches": [digest for digest, _ in gained]}, "vram": record},
@@ -687,9 +773,20 @@ class Machine:
             print("the isolation check did not pass: no server is started", flush=True)
             return 0
         self.install(plan)
-        self.warm()
-        shutil.rmtree(self.work / "warm", ignore_errors=True)
+        self.toolchain()
+        if self.job["candidates"]:
+            self.warm()
+            shutil.rmtree(self.work / "warm", ignore_errors=True)
+            # the client's checkout has to be as fetched for the runs after this one to take it without the network
+            for made in list((self.work / "version/inferencex").rglob("__pycache__")):
+                shutil.rmtree(made)
         shutil.copytree(self.work, self.trusted / "pristine", symlinks=True)
+        if not self.job["candidates"]:
+            try:
+                self.baseline(plan)
+            except (Broke, OSError, ValueError, KeyError) as error:
+                print(f"no baseline record: {type(error).__name__}: {error}", flush=True)
+            return 0
         done = {}
         for item, files in sorted(self.job["candidates"].items()):
             try:

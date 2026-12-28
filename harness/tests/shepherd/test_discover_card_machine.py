@@ -47,15 +47,27 @@ out, repeats = Path(given("--out")[0]), int(given("--repeats")[0])
 versions = [json.loads(Path(p).read_text()) for p in given("--version")]
 assert all(Path(v["checkout"], "aklr").is_dir() for v in versions)
 patched = [(Path(v["checkout"]) / "aklr/plugins/routes/decode_q1.py").is_file() for v in versions]
-assert patched == [False, True], patched
-# what was compiled before anything was shut in is there again, and nothing an earlier shut-in run left
 work = Path(given("--work")[0])
-assert (work / "compiled-before").is_file() and not (work.parent / "left-by-a-run").exists(), list(work.parent.iterdir())
+alone = len(versions) == 1
+assert patched == ([False] if alone else [False, True]), patched
+assert not (work.parent / "left-by-a-run").exists(), list(work.parent.iterdir())
+if alone:
+    # nothing was compiled beforehand; what a first start compiles goes where the install says
+    assert not (work / "compiled-before").exists()
+    cache = work.parent / "cache/install"
+    for name in ("flydsl-runtime/k/x.pkl", "flydsl-runtime/k/x.lock", "flydsl-runtime/k/y.lock",
+                 "aklr-kernels/hip/k/d/built", "aklr-kernels/hip/k/d.lock"):
+        (cache / name).parent.mkdir(parents=True, exist_ok=True)
+        (cache / name).write_text("x")
+else:
+    # what was compiled before anything was shut in is there again, and the client's checkout is as it was fetched
+    assert (work / "compiled-before").is_file()
+    assert not list((work / "inferencex").rglob("__pycache__"))
 (work.parent / "left-by-a-run").write_text("x")
 gain = float(os.environ.get("STAND_IN_GAIN", "0.1"))
 repetitions = []
 for repeat in range(repeats):
-    for label in ("AB" if repeat % 2 == 0 else "BA"):
+    for label in ("A" if alone else "AB" if repeat % 2 == 0 else "BA"):
         n = len(repetitions)
         at = lambda s: f"2026-01-01T{n:02d}:00:{s:02d}Z"
         base = 100.0 + repeat
@@ -67,7 +79,9 @@ for repeat in range(repeats):
         (folder / "w/c4").mkdir(parents=True)
         (folder / "server.log").write_text(
             "KV Cache is allocated. dtype: x, #tokens: 1000000, K size: 50.00 GB, V size: 50.00 GB\\n"
-            "max_total_num_tokens=1000000, chunked_prefill_size=16384, available_gpu_mem=8.0 GB\\n")
+            "max_total_num_tokens=1000000, chunked_prefill_size=16384, available_gpu_mem=8.0 GB\\n"
+            "Init Unified Radix Cache. Components: (x). Tree Core: RustUnifiedTreeCore\\n"
+            "[pid=1] start build [module_a] under /x\\n\\x1b[32mfinish build [module_a], cost 1.0s \\x1b[0m\\n")
         said = {"total_input_tokens": 90000, "total_output_tokens": 10000, "num_prompts": 100, "max_concurrency": 4}
         (folder / "w/c4/result.json").write_text(json.dumps(said))
 (out / "results.json").write_text(json.dumps({"outcome": "measured", "repetitions": repetitions}))
@@ -81,8 +95,9 @@ words = sys.argv[1:]
 given = lambda name: [words[k + 1] for k, word in enumerate(words) if word == name]
 [version] = [json.loads(Path(p).read_text()) for p in given("--version")]
 assert not (Path(version["checkout"]) / "aklr/plugins/routes/decode_q1.py").exists()
-Path(given("--work")[0]).mkdir(parents=True, exist_ok=True)
-(Path(given("--work")[0]) / "compiled-before").write_text("x")
+work = Path(given("--work")[0])
+(work / "inferencex/inferencex-e2e/__pycache__").mkdir(parents=True)
+(work / "compiled-before").write_text("x")
 """
 # job.py, leaving something behind that the next shut-in run must not find
 JOB = """
@@ -216,6 +231,34 @@ def test_a_served_kernel_gets_its_record_the_comparison_and_the_memory(real_worl
     # the next stage's own reading of it
     goal = json.loads(job.read_text())["goal"]
     assert machine.gain_of(compared, goal, [digest], True)[0] == "passed"
+
+
+def test_with_no_candidate_the_unchanged_checkout_is_run_once_shut_in(world):
+    job, _ = job_of(world, cards.route(), function="mlp")
+    goal = {"metric": "total_token_throughput", "repeats": 1, "points": [4]}
+    job.write_text(json.dumps(json.loads(job.read_text()) | {"candidates": {}, "goal": goal}))
+    code, said, out = on_the_machine(world, job)
+    assert code == 0, said
+    assert json.loads((out / "isolation_check.json").read_text())["passed"] is True
+    assert not (out / "logs/warm.log").exists()
+    record = json.loads((out / "card/baseline.json").read_text())
+    assert record["outcome"] == "measured" and record["error"] is None and record["server_stopped"] is True
+    assert (
+        record["vram"]["fits"] is True
+        and record["vram"]["steady_gb"] == 20.0
+        and "more" not in record["vram"]
+    )
+    assert record["tree_core"] == {"took": ["RustUnifiedTreeCore"], "python_because": []}, record
+    compiled = record["compiled"]
+    assert compiled["caches"]["flydsl-runtime"] == 1 and compiled["caches"]["aklr-kernels/hip"] == 1, compiled
+    assert compiled["asked_and_not_built"] == {
+        "aklr-kernels/hip": [],
+        "flydsl-runtime": ["flydsl-runtime/k/y.pkl"],
+    }
+    assert compiled["aiter"] == {"started": ["module_a"], "finished": ["module_a"], "failed": []}
+    compared = json.loads((out / "compare/baseline.json").read_text())
+    assert compared["candidate"] == {"patches": []}
+    assert [one["version"] for one in compared["repetitions"]] == ["A"]
 
 
 def test_a_route_that_hands_back_is_not_hit_and_is_not_measured(world):
@@ -352,7 +395,7 @@ def test_the_two_that_gained_are_measured_together(tmp_path, monkeypatch):
 
     def measure(label, b_tree, plan):
         seen.append((label, (b_tree / "aklr/a.py").read_text(), (b_tree / "aklr/b.py").read_text()))
-        return {"outcome": "measured"}, {"fits": True}
+        return {"outcome": "measured"}, {"fits": True}, {}
 
     monkeypatch.setattr(made, "measure", measure)
     made.combined(done, {})
@@ -548,6 +591,55 @@ def test_what_a_shut_in_run_left_is_taken_without_following_it(tmp_path, monkeyp
     (made.work / "compare-c2").symlink_to(tmp_path / "elsewhere")
     with pytest.raises(machine.Broke):
         made.take(made.work / "compare-c2", "compare-c2")
+    shutil.rmtree(made.base)
+
+
+def test_an_empty_directory_holds_no_credential(tmp_path):
+    ssh = tmp_path / ".ssh"
+    assert not machine.holds_something(ssh)
+    (ssh / "sockets").mkdir(parents=True)
+    assert not machine.holds_something(ssh)
+    (ssh / "sockets/key").write_text("k")
+    assert machine.holds_something(ssh)
+    (ssh / "sockets/key").unlink()
+    for link in ("to-a-directory", "to-nothing"):
+        (ssh / "sockets" / link).symlink_to(tmp_path if link == "to-a-directory" else tmp_path / "none")
+        assert machine.holds_something(ssh), link
+        (ssh / "sockets" / link).unlink()
+    (tmp_path / ".netrc").write_text("")
+    assert machine.holds_something(tmp_path / ".netrc")
+
+
+def test_what_sglang_looks_for_below_home_is_there_where_it_is_shut_in(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    built = ".cache/sglang/rust_extensions"
+    cards.write(
+        home,
+        {
+            f"{built}/core/abc/core.so": "built",
+            f"{built}/targets/t/big": "x",
+            ".rustup/settings.toml": "toolchain",
+            ".cargo/bin/cargo": "x",
+        },
+    )
+    made = a_machine(tmp_path, monkeypatch, programs={"homes": [str(home)]})
+    made.toolchain()
+    copied = made.work / "home" / built
+    assert (copied / "core/abc/core.so").is_file() and not (copied / "targets").exists()
+    assert (made.work / "home/.rustup/settings.toml").read_text() == "toolchain"
+    words = made.shut(["true"], made.work)
+    read = words[words.index("--read") + 1].split(":")
+    assert {str(home / ".rustup"), str(home / ".cargo/bin")} <= set(read)
+    assert str(home) not in read and str(home / ".cargo") not in read
+    shutil.rmtree(made.base)
+
+
+def test_the_file_that_says_the_image_is_read_from_a_copy(tmp_path, monkeypatch):
+    (tmp_path / "execution.json").write_text('{"Id": "x"}')
+    monkeypatch.setenv("AKLR_EXECUTION_FILE", str(tmp_path / "execution.json"))
+    made = a_machine(tmp_path, monkeypatch)
+    assert made.env["AKLR_EXECUTION_FILE"] == str(made.trusted / "execution.json")
+    assert (made.trusted / "execution.json").read_text() == '{"Id": "x"}'
     shutil.rmtree(made.base)
 
 
