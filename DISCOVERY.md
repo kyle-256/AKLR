@@ -152,6 +152,13 @@ them from the repository root. The sandbox tests need root on Linux and are skip
 python3 -m pytest -q harness/tests/shepherd/test_discover_patch_*.py
 ```
 
+[#194](https://github.com/zhenhuang12/AKLR/pull/194) lists the points a sample only lacks a measurement for and compares
+a kernel's errors and speed with the native one's on one GPU. Its tests run on CPU too.
+
+```sh
+python3 -m pytest -q harness/tests/shepherd/test_discover_supplement_*.py
+```
+
 The whole chain needs a retained sample and an unpacked serving image, so it has no synthetic demo. No patch it wrote
 has run on a GPU. See [how each step is judged](harness/automations/shepherd/scripts/discover/patch/README.md).
 
@@ -169,6 +176,7 @@ has run on a GPU. See [how each step is judged](harness/automations/shepherd/scr
 | Check an agent's claims against samples and contracts | [Answer checker](harness/automations/shepherd/scripts/discover/campaign/check/README.md) | [#185](https://github.com/zhenhuang12/AKLR/pull/185) |
 | Rank reviewed opportunities and report by phase | [Example and formats](harness/automations/shepherd/scripts/discover/campaign/rank/README.md) | [#182](https://github.com/zhenhuang12/AKLR/pull/182) |
 | Write a plugin patch for a reviewed question and judge it on CPU | [Patch chain](harness/automations/shepherd/scripts/discover/patch/README.md) | [#192](https://github.com/zhenhuang12/AKLR/pull/192) |
+| Measure points that only lack a measurement | [Supplement](harness/automations/shepherd/scripts/discover/supplement/README.md) | [#194](https://github.com/zhenhuang12/AKLR/pull/194) |
 | Verify candidate routes before timing a change | [Two-version workload measurement](benchmarks/workload/measure.py) | [#180](https://github.com/zhenhuang12/AKLR/pull/180) |
 | Run discovery and report the outcome on an Issue | [Offline demo and workflow setup](harness/automations/shepherd/scripts/discover/README.md) | [#188](https://github.com/zhenhuang12/AKLR/pull/188) |
 | Rehearse inference workflow commands | [CPU rehearsals](harness/automations/shepherd/REHEARSAL.md) | [#181](https://github.com/zhenhuang12/AKLR/pull/181) |
