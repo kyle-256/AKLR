@@ -317,6 +317,8 @@ class Evidence(harness.Sampling):
             shutil.rmtree(folder / "route_attrs")
 
     def _call(self, real, argv, log, env, cwd, seconds):
+        if self._fetches(argv):
+            return 0
         if argv[1:4] != ["-B", "-m", "workload"]:
             return real(argv, log, env, cwd, seconds)
         command, out = argv[4], Path(argv[argv.index("--out") + 1])

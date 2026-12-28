@@ -386,11 +386,17 @@ class Sampling:
         self.plan["aiter_stack"] = "stack"
         self.checked("stack", STACK_COMMIT)
 
+    def _fetches(self, argv):
+        """Whether ``argv`` fetches the load client, which is noted here and not run."""
+        if argv[1:3] != ["-B", "-c"] or argv[3] != capture.FETCH:
+            return False
+        self.fetched.append((argv[4], argv[5], Path(argv[6]), [name for name, *_ in self.ran]))
+        return True
+
     def _call(self, real, argv, log, env, cwd, seconds):
         """The workload commands run here, against the stand-ins, and the load client is not fetched; everything else
         runs as it is."""
-        if argv[1:3] == ["-B", "-c"] and argv[3] == capture.FETCH:
-            self.fetched.append((argv[4], argv[5], Path(argv[6]), [name for name, *_ in self.ran]))
+        if self._fetches(argv):
             return 0
         if argv[1:4] != ["-B", "-m", "workload"]:
             return real(argv, log, env, cwd, seconds)
