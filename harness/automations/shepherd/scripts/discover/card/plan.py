@@ -11,8 +11,9 @@ Two kinds of change go on a card, in one plan or each in its own:
 
 - a patch of the plugins, from ``OUT``, what patch/chain.py wrote. It has to apply, change the plugins and their tests
   alone, have passed its tests with no unheld double and have been found "taken" without a card, on the sample's AITER,
-  with its numbers matching. Where the check without a card decided nothing ("undecided", or on another AITER) a review
-  record of the patch, ``--review-record``, may stand for it. A question held on a small constant gets a card only when
+  with its numbers matching. Where the check without a card decided nothing ("undecided", or on another AITER), it goes
+  on only if the check's own code puts that down to its environment and a review record of the patch,
+  ``--review-record``, says it may be run on an isolated machine. A question held on a small constant gets a card only when
   that hold is released by what was measured on one card, ``--compare``, and where the two sides were read to differ, by
   a person's reading of both sources that a second person confirmed (README.md).
 - schema files with their measurements and no change of code, from ``DIR``, what supplement/measure.py wrote: the files
@@ -57,9 +58,12 @@ WORDS = "model kernel batch token layer weight cache stream shard node graph ten
 IDS = range(100, 30000)
 COLLECTIVES = ("sglang.srt.distributed.parallel_state.GroupCoordinator.all_gather",)
 MOST_SIZES, LARGEST = 8, 65536
-# what a review record says, and what it has to say for a patch the check decided nothing about to get a card
-RECORD = ("patch_sha256", "reviewer", "conclusion", "cause", "why")
-CARRIED = {"conclusion": "verify_on_card", "cause": "check_environment"}
+# A patch the check without a card decided nothing about gets a card only with both: a cause of the check's own
+# environment, which the check writes as cause_code (another AITER is one plan.py sees itself), and a review record of
+# the patch that says it may be run on an isolated machine. The record says nothing of the numbers: the card does.
+RECORD = ("patch_sha256", "reviewer", "conclusion", "why")
+ISOLATED_OK = "isolated_run_ok"
+ENVIRONMENT = ("missing_module", "aiter_version", "too_large_here", "no_reference")
 # what a trial (--trial) also takes: the patch is safe to serve on a machine, hands back what it does not take and
 # passes its tests. It says nothing of the numbers, and a plan that can accept anything never takes it.
 TRIAL_ONLY = "safe_to_trial"
@@ -138,16 +142,19 @@ def verdict_faults(verdict, records, sample, trial=False):
     why = "; ".join(w for w in (said, other) if w) or "no reason given"
     if not records:
         return [f"nothing was decided without a card ({why}) and no review record is of this patch"], None
+    codes = [verdict.get("cause_code")] if found == "undecided" else []
+    codes += ["aiter_version"] if other else []
     for record in records:
         if trial and record["conclusion"] == TRIAL_ONLY:
             continue
-        if record["conclusion"] != CARRIED["conclusion"]:
+        if record["conclusion"] != ISOLATED_OK:
             return [f"a review record of this patch says {record['conclusion']}"], None
-        if record["cause"] != CARRIED["cause"]:
+        if foreign := [code for code in codes if code not in ENVIRONMENT]:
             return [
-                f"a review record puts it down to {record['cause']}, not to the environment of the check"
+                f"the check gives {foreign[0] or 'no cause code'} for what it did not decide ({why}), and only a cause "
+                f"of its environment goes on a card: {', '.join(ENVIRONMENT)}"
             ], None
-    return [], records[0] | {"check_said": why}
+    return [], records[0] | {"check_said": why, "cause_codes": codes}
 
 
 def question_faults(row, handed, verdict):
@@ -517,7 +524,7 @@ def main(argv=None):
     }
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")
     for name, question in questions.items():
-        card = "on a card by a person's review" if question.get("review") else "on a card"
+        card = "on a card by a review record" if question.get("review") else "on a card"
         card = "; ".join([card, *question.get("released", [])])
         print(name, card if not question["refused"] else f"refused: {'; '.join(question['refused'])}")
     shared = sum("alone" not in group for group in groups)

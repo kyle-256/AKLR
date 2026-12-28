@@ -74,23 +74,31 @@ wired ends `undecided`, with `seen` saying how it would have ended.
 
 ### A patch the check without a card decided nothing about
 
-The check can end "undecided" because of where it ran and not because of the patch. A person who read the patch may
-record that, one JSON file a record, and pass it with `--review-record FILE`:
+The check can end "undecided" because of where it ran and not because of the patch. Such a patch goes on a card only
+with both of these:
+
+- the check's own code says so: `cause_code` in `verify.json` (or `verify_built.json`) is one of
+  `missing_module`, `aiter_version`, `too_large_here` or `no_reference`. That the check ran another AITER than
+  the sample, or does not say which, `plan.py` sees itself and counts as `aiter_version`;
+- a reviewer who read the patch says it may be run on an isolated machine, one JSON file a record, passed with
+  `--review-record FILE`:
 
 ```json
-{"patch_sha256": "<sha256 of plugin.patch>", "reviewer": "<who>", "conclusion": "verify_on_card",
- "cause": "check_environment", "why": "<why nothing could be decided without a card>"}
+{"patch_sha256": "<sha256 of plugin.patch>", "reviewer": "<who>", "conclusion": "isolated_run_ok",
+ "why": "<why it may be run there>"}
 ```
 
-All five are needed. Any other conclusion or cause keeps the patch off the card, and so does a record of another sha256:
-a patch changed by a byte is reviewed again. A record stands for the check alone: "not_taken" on the sample's AITER,
-numbers that differ, constants, tests and the reviewer's list count as without it. `plan.json` and `judge.json` carry the record with what the
-check itself said, and the outcome says that the question was undecided without a card and went on one by that review.
+All four are needed. Any other conclusion keeps the patch off the card, and so does a record of another sha256: a patch
+changed by a byte is reviewed again. The record is a permission to try and nothing more: whether the patch is accepted
+is decided by what the card shows. It stands for the check alone: "not_taken" on the sample's AITER, numbers that
+differ, constants, tests and the reviewer's list count as without it. `plan.json` and `judge.json` carry the record with
+what the check itself said, and the outcome says that the question was undecided without a card and went on one by that
+review.
 
-A plan made with `--trial` also takes `"conclusion": "safe_to_trial"`, whatever its `cause` says: the person holds
-that the patch can be served on a machine, hands back what it does not take and passes its tests, and says nothing of
-its numbers. A plan without `--trial` refuses it. The rest is as above: the record is of one sha256, and it stands for a
-check that decided nothing alone.
+A plan made with `--trial` also takes `"conclusion": "safe_to_trial"`, whatever the check's cause code: the reviewer
+holds that the patch can be served on a machine, hands back what it does not take and passes its tests, and says nothing
+of its numbers. A plan without `--trial` refuses it. The rest is as above: the record is of one sha256, and it stands
+for a check that decided nothing alone.
 
 ### A question held on a small constant
 

@@ -1465,13 +1465,12 @@ def test_compared_calls_reach_past_the_first_layers():
 
 
 def review(world, patch_file, **changed):
-    """A person's record of the patch, and the words that give it to plan.py."""
+    """A reviewer's record of the patch, and the words that give it to plan.py."""
     said = {
         "patch_sha256": hashlib.sha256(patch_file.read_bytes()).hexdigest(),
         "reviewer": "a-reviewer",
-        "conclusion": "verify_on_card",
-        "cause": "check_environment",
-        "why": "the check has no such engine to import",
+        "conclusion": "isolated_run_ok",
+        "why": "it changes a route and its test, and calls nothing outside them",
     }
     record = world / "review.json"
     record.write_text(json.dumps({k: v for k, v in (said | changed).items() if v is not None}))
@@ -1481,8 +1480,12 @@ def review(world, patch_file, **changed):
 NOTHING_DECIDED = {
     "verdict": "undecided",
     "why": "the check cannot import the engine here",
+    "cause_code": "missing_module",
     "aiter": SAMPLE_AITER,
 }
+# undecided for a reason of the patch, or with none given in the check's own codes
+OF_THE_PATCH = NOTHING_DECIDED | {"cause_code": "test_failed"}
+WITHOUT_A_CODE = {k: v for k, v in NOTHING_DECIDED.items() if k != "cause_code"}
 
 
 @pytest.mark.parametrize(
@@ -1492,7 +1495,11 @@ NOTHING_DECIDED = {
         ({"patch_sha256": "0" * 64}, {}, "no review record is of this patch"),
         ({"conclusion": "do_not_verify"}, {}, "says do_not_verify"),
         ({"conclusion": "safe_to_trial"}, {}, "says safe_to_trial"),
-        ({"cause": "patch"}, {}, "puts it down to patch"),
+        ({"conclusion": "verify_on_card"}, {}, "says verify_on_card"),
+        ({}, {"checked": OF_THE_PATCH}, "the check gives test_failed"),
+        ({}, {"checked": WITHOUT_A_CODE}, "the check gives no cause code"),
+        # the record cannot name the cause for the check
+        ({"cause": "no_reference", "cause_code": "no_reference"}, {"checked": WITHOUT_A_CODE}, "no cause code"),
         ({"reviewer": None}, {}, "is not a review record"),
         ({}, {"checked": {"verdict": "not_taken", "aiter": SAMPLE_AITER}}, "not found taken: not_taken"),
         ({}, {"checked": NOTHING_DECIDED | {"numbers": {"status": "differ"}}}, "not found taken"),
@@ -1504,7 +1511,10 @@ NOTHING_DECIDED = {
         "another patch",
         "says no",
         "for a trial alone",
+        "a conclusion no longer taken",
         "the patch's fault",
+        "no cause code",
+        "a cause in the record alone",
         "no reviewer",
         "not taken",
         "numbers differ",
@@ -1518,20 +1528,23 @@ def test_a_review_record_stands_for_an_undecided_check_and_nothing_else(world, r
     assert done.returncode != 0 and said in done.stdout + done.stderr, done.stdout + done.stderr
 
 
-OF_A_TRIAL = {"conclusion": "safe_to_trial", "cause": "no_reference_coverage"}
+OF_A_TRIAL = {"conclusion": "safe_to_trial"}
 
 
 @pytest.mark.parametrize(
     ("record", "sample", "said"),
     [
         (OF_A_TRIAL, {}, None),
+        (OF_A_TRIAL, {"checked": WITHOUT_A_CODE}, None),
         ({}, {}, None),
+        ({}, {"checked": OF_THE_PATCH}, "the check gives test_failed"),
         (OF_A_TRIAL | {"patch_sha256": "0" * 64}, {}, "no review record is of this patch"),
         (OF_A_TRIAL, {"checked": NOTHING_DECIDED | {"numbers": {"status": "differ"}}}, "not found taken"),
         (OF_A_TRIAL, {"tests": 1}, "its tests did not pass"),
-        ({"conclusion": "not_verify_on_card"}, {}, "says not_verify_on_card"),
+        ({"conclusion": "do_not_run"}, {}, "says do_not_run"),
     ],
-    ids=["safe to trial", "verify on card", "another patch", "numbers differ", "tests", "says no"],
+    ids=["safe to trial", "trial with no code", "may run", "may run, the patch's fault", "another patch",
+         "numbers differ", "tests", "says no"],
 )
 def test_what_a_trial_takes_of_a_review_record(world, record, sample, said):
     chain, patch = chain_of(world, route(), **{"checked": NOTHING_DECIDED} | sample)
@@ -1541,7 +1554,7 @@ def test_what_a_trial_takes_of_a_review_record(world, record, sample, said):
         return
     assert done.returncode == 0, done.stdout + done.stderr
     carried = json.loads((plan / "plan.json").read_text())["questions"]["decode-q1"]["review"]
-    assert carried["conclusion"] == record.get("conclusion", "verify_on_card")
+    assert carried["conclusion"] == record.get("conclusion", "isolated_run_ok")
 
 
 def test_a_machine_that_has_the_scripts_alone_runs_the_job(world, monkeypatch):
@@ -1572,7 +1585,7 @@ def test_a_trial_on_a_record_of_its_own_says_so_and_passes_nothing(world):
 def test_a_reviewed_patch_goes_on_a_card_and_the_outcome_says_by_whose_review(world):
     chain, patch = chain_of(world, route(), checked=NOTHING_DECIDED)
     done, plan = planned(world, chain, patch, words=review(world, patch))
-    assert done.returncode == 0 and "on a card by a person's review" in done.stdout, done.stdout + done.stderr
+    assert done.returncode == 0 and "on a card by a review record" in done.stdout, done.stdout + done.stderr
     record = json.loads((plan / "plan.json").read_text())["questions"]["decode-q1"]["review"]
     assert record["reviewer"] == "a-reviewer" and record["check_said"] == NOTHING_DECIDED["why"]
     _, why, runs = checked(world, plan)
@@ -1810,7 +1823,7 @@ def test_a_check_on_another_aiter_decided_nothing(world):
     assert done.returncode != 0 and "ran AITER 222" in done.stdout, done.stdout + done.stderr
     shutil.rmtree(world / "plan")
     done, plan = planned(world, chain, patch, words=review(world, patch))
-    assert done.returncode == 0 and "on a card by a person's review" in done.stdout, done.stdout + done.stderr
+    assert done.returncode == 0 and "on a card by a review record" in done.stdout, done.stdout + done.stderr
     assert json.loads((plan / "plan.json").read_text())["aiter"] == SAMPLE_AITER["commit"]
 
 
