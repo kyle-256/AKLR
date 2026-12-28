@@ -18,12 +18,14 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from discover import run
+from discover import run, sandbox
 from discover.flow import measure, rehearse, routing, state
 from discover.flow.interface import JUDGED, PASSED, ItemStage, Outcome, Stop
 from discover.patch import chain
+from discover.trusted_tree import DECLARED
 
-SUPPLEMENT = Path(__file__).resolve().parents[2] / "supplement/candidates.py"
+SCRIPTS = Path(__file__).resolve().parents[3]
+SUPPLEMENT = SCRIPTS / "discover/supplement/candidates.py"
 STEP = "triage"
 
 
@@ -41,16 +43,26 @@ def handed_over(context, out, job, capture):
 
 
 def lacked(context, out, job):
-    """``{(phase, question): [the points supplement/candidates.py lists of it]}``."""
-    command = [sys.executable, "-B", str(SUPPLEMENT), "--tree", context.runner["tree"]]
-    command += ["--out", str(out / "supplement")]
+    """``{(phase, question): [the points supplement/candidates.py lists of it]}``. That program imports the runner's
+    tree, so it runs apart: it reads these programs, the tree and what the diagnosis said, and leaves its listing."""
+    tree = context.runner["tree"]
+    words = [sys.executable, "-B", str(SUPPLEMENT), "--tree", tree]
     if (most := context.runner.get("neighbours")) is not None:
-        command += ["--neighbours", str(int(most))]
+        words += ["--neighbours", str(int(most))]
+    # packages a .pth file or the environment adds from elsewhere, besides the interpreter's own prefix
+    packages = [p for p in sys.path if p.endswith("-packages") and not p.startswith(sandbox.SYSTEM)]
+    reads = [SCRIPTS, *run.checkout_places(tree), *packages]
     for phase, directory in run.phases_of(job / "pack"):
         reviewed = job / "run" / phase / "reviewed.json"
         if reviewed.is_file():
-            command += ["--reviewed", f"{reviewed}={directory / 'evidence'}"]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+            words += ["--reviewed", f"{reviewed}={directory / 'evidence'}"]
+            reads += [reviewed, directory / "evidence"]
+    env = {DECLARED: context.fixed["tree"]}  # the commit the run was started on, and no other
+    try:
+        done = run.run_apart(lambda made: [*words, "--out", str(made)], reads, out / "supplement", 1800, env)
+    except (run.Stopped, subprocess.TimeoutExpired) as error:
+        said = f"{type(error).__name__}: {error}"
+        raise Stop("supplement_failed", "listing the points that lack a measurement", said) from error
     if done.returncode:
         said = (done.stderr or done.stdout)[-2000:]
         raise Stop("supplement_failed", "listing the points that lack a measurement", said)
