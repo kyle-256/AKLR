@@ -863,6 +863,9 @@ class Machine:
     # 4. together
 
     def combined(self, done, plan):
+        # gain_of reads workload.measure, which is of the tree's benchmarks wherever these scripts were unpacked
+        if (place := str(self.tree / "benchmarks")) not in sys.path:
+            sys.path.append(place)
         gained = []
         for item, (digest, patch) in done.items():
             results = read(self.out / f"compare/{item}.json")
