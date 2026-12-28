@@ -249,18 +249,20 @@ def test_a_tree_that_is_not_at_the_pinned_commit_is_not_run(done, tmp_path):
     assert ran.returncode == 2 and "not at base_commit" in ran.stderr, ran.stderr[-2000:]
 
 
-def limited(done, tmp_path, **limits):
-    """The set-up of the finished run with other limits."""
-    shutil.copytree(done / "setup", tmp_path / "setup", symlinks=True)
-    config = tmp_path / "setup/flow.json"
+def limited(tmp_path, **limits):
+    """A set-up of its own with other limits. A set-up names itself to its stand-ins, so a copy of one would go on
+    reading the fault that the tests of the one it was copied from left there."""
+    from discover.flow import rehearse as rehearsal
+
+    config = rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
     said = json.loads(config.read_text())
     said["limits"] |= limits
     config.write_text(json.dumps(said))
     return tmp_path
 
 
-def test_no_more_candidates_than_the_limit_are_taken_up(done, tmp_path):
-    place = limited(done, tmp_path, candidates=1)
+def test_no_more_candidates_than_the_limit_are_taken_up(tmp_path):
+    place = limited(tmp_path, candidates=1)
     rehearse(place)
     assert candidate(place, KEPT) == ("kept", "")
     assert candidate(place, GAINLESS) == ("not_tried", "over_candidate_limit")
@@ -275,7 +277,7 @@ def test_no_more_candidates_than_the_limit_are_taken_up(done, tmp_path):
 
 def test_the_model_s_limit_stops_before_anyone_asks(done, tmp_path):
     held = json.loads((done / "setup/flow.json").read_text())["limits"]["model"]
-    place = limited(done, tmp_path, model=held | {"output_tokens": 0})
+    place = limited(tmp_path, model=held | {"output_tokens": 0})
     rehearse(place, "--until", "discover", ends=1)
     rows = stages(place)
     assert (rows["discover"]["reason"], rows["discover"]["level"]) == ("limit_model_use", "chain")
@@ -354,8 +356,8 @@ def test_what_was_asked_of_the_model_is_read_from_the_ledgers(tmp_path):
         ({"model": {"requests": 1}}, "limits.model"),
     ],
 )
-def test_a_limit_that_cannot_be_held_is_refused(done, tmp_path, limits, said):
-    place = limited(done, tmp_path, **limits)
+def test_a_limit_that_cannot_be_held_is_refused(tmp_path, limits, said):
+    place = limited(tmp_path, **limits)
     ran = flow("--rehearse", "--out", place / "run", "--setup", place / "setup")
     assert ran.returncode == 2 and said in ran.stderr, ran.stderr[-2000:]
 
