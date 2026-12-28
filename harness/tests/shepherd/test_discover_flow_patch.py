@@ -105,12 +105,12 @@ def case_of(directory, function="f"):
 
 def test_a_route_goes_on_with_its_case_and_a_kernel_to_write_with_its_target(tmp_path):
     case_of(tmp_path / "targets/decode-q1")
-    handed = {("decode", "Q1"): ROUTED}
-    outcome = triage.judged(tmp_path, "decode-Q1", ranked(), handed, {})
+    handed, context = {("decode", "Q1"): ROUTED}, None  # read only of a candidate that is to be measured
+    outcome = triage.judged(context, tmp_path, "decode-Q1", ranked(), handed, {})
     assert outcome.status == PASSED
     assert outcome.outputs == {"triage": "decode-Q1.json", "case": "targets/decode-q1"}
     assert outcome.facts == {"class": "route", "handoff": "decode-q1"}
-    outcome = triage.judged(tmp_path, "decode-Q1", short("no_schema"), handed, {})
+    outcome = triage.judged(context, tmp_path, "decode-Q1", short("no_schema"), handed, {})
     assert (outcome.status, outcome.destination) == (JUDGED, "kernel_target")
     assert json.loads((tmp_path / outcome.outputs["target"]).read_text()) == {"id": "decode-q1"}
 

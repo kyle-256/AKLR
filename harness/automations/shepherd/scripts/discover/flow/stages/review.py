@@ -23,13 +23,13 @@ class Review(ItemStage):
     def run(self, context, out, items):
         outcomes, asked = {}, {}
         for item in items:
+            if "patch" not in context.items("patch")[item]["outputs"]:
+                # schema files alone: data, which the card planner holds to what measure.py wrote and ⑦ to being
+                # numbers alone. No record: there is no code to allow, and no check of code to excuse
+                outcomes[item] = Outcome(PASSED, facts={"code": False})
+                continue
             if why := reviewer.not_for_the_card(context.facts("verify", item)):
                 outcomes[item] = Outcome(JUDGED, "not_for_the_card", STEP, why, "cannot_judge")
-                continue
-            if "patch" not in context.items("patch")[item]["outputs"]:
-                # schema files alone: data, which the card planner holds to what measure.py wrote. No record: there
-                # is no code to allow
-                outcomes[item] = Outcome(PASSED, facts={"code": False})
                 continue
             patch = context.output("patch", "patch", item)
             try:

@@ -1,30 +1,33 @@
 """⑥ For each candidate that goes on: the plugin change and its tests, written and checked without a card by the chain
 (patch/chain.py over the run's own pack and diagnosis). A change may touch aklr/plugins/ and tests/ alone; this is held
-here whoever wrote it.
+here whoever wrote it. A candidate that only lacks a measurement gets no change: the plan it is measured by is made
+instead (flow/measure.py).
 
 The runner's "check" says how the check is run: {"gate": words of a command that starts a check program only where the
 files that make its sandbox are a reviewed version, given the scripts directory, the program and its arguments;
 "image": a directory with rootfs/ and config.json of the serving image; "aiter_repo", "target_python", "parallel":
-optional}. Before any agent is asked, the gate has to take those files and the sandbox has to hold on this machine
+optional, and "image_ref", the image of the card's machine as name@sha256:…, without which no point is measured}.
+Before any agent is asked, the gate has to take those files and the sandbox has to hold on this machine
 (flow/boundary.py).
 
 The questions that one change answers are one chain. A chain that ended is kept: a later attempt takes it as it was
 left and asks no model again, unless --redo names this stage or one of its questions.
 
 Outputs of a candidate that passed: "patch" (plugin.patch), "chain" (what the card reads of a chain, for this candidate
-alone) and "boundary" (boundary.json).
+alone) and "boundary" (boundary.json). Of one that is to be measured: "measure_plan".
 """
 
 import concurrent.futures
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from discover import sandbox
-from discover.flow import rehearse, state
+from discover.flow import measure, rehearse, routing, state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
 from discover.flow.stages.analyse import SECTIONS
 from discover.patch import write
@@ -37,6 +40,7 @@ NO_PATCH = ("nothing_written", "does_not_apply", "condition_removed", "reason_un
 CHECKED = ("plugin.patch", "verify.json", "verify_built.json")
 PARALLEL = 3
 CHAIN_SECONDS = 6 * 3600  # of one change: its writer, its builders and every check
+IMAGE_REF = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")  # as supplement/measure.py takes it
 
 
 def scope_faults(tree, patch):
@@ -65,6 +69,9 @@ def check_faults(runner):
             "config.json": Path(image, "config.json").is_file(),
         }
         faults += [f'"image" has no {name}' for name, held in there.items() if not held]
+    ref = check.get("image_ref")
+    if ref and not (isinstance(ref, str) and IMAGE_REF.fullmatch(ref)):
+        faults.append('"image_ref" does not name an image by its digest, as name@sha256:…')
     repo, parallel = check.get("aiter_repo"), check.get("parallel", PARALLEL)
     if repo and not (isinstance(repo, str) and Path(repo).is_dir()):
         faults.append('"aiter_repo" is not a directory')
@@ -101,6 +108,16 @@ def hold_the_sandbox(check, out):
     if done.returncode or not record.is_file() or state.read_json(record).get("passed") is not True:
         said = (done.stdout + done.stderr).strip()[-1500:]
         raise Stop("boundary_failed", "testing the sandbox's boundary", said)
+
+
+def hold_the_measurement(check):
+    """Stop unless the guard list takes the files of the check a measurement plan is made with."""
+    done = subprocess.run(
+        command_of(check, "native_check.py", "--help"), capture_output=True, text=True, timeout=600
+    )
+    if done.returncode:
+        said = (done.stderr or done.stdout).strip()[-1500:]
+        raise Stop("guard_changed", "checking the guard list", said)
 
 
 def files_of(chain):
@@ -290,6 +307,9 @@ class Patch(ItemStage):
             return self.rehearsed(context, out, items)
         check = settings(context)
         hold_the_sandbox(check, out)
+        outcomes, items = self.measured(context, check, out, items)
+        if not items:
+            return outcomes
         ids = {item: context.facts("triage", item)["handoff"] for item in items}
         cases = {hid: context.output("triage", "case", item) for item, hid in ids.items()}
         targets = out / "targets"
@@ -312,7 +332,6 @@ class Patch(ItemStage):
                     stopped = stop
         if stopped:
             raise stopped
-        outcomes = {}
         for item, hid in ids.items():
             chain, why = chains[next(first for first, members in groups.items() if hid in members)]
             if chain is None:
@@ -320,6 +339,18 @@ class Patch(ItemStage):
                 continue
             outcomes[item] = written(context, out, item, hid, chain)
         return outcomes
+
+    def measured(self, context, check, out, items):
+        """``({item: Outcome}, the items left)``: the plans of those that are to be measured."""
+        planned = [i for i in items if context.facts("triage", i).get("class") == routing.MEASURE]
+        if not planned:
+            return {}, items
+        hold_the_measurement(check)
+        found = state.read_json(context.output("discover", "candidates"))
+        outcomes = {
+            item: measure.planned(context, out, item, found[item], check, command_of, ran) for item in planned
+        }
+        return outcomes, [item for item in items if item not in outcomes]
 
     def rehearsed(self, context, out, items):
         outcomes = rehearse.patch(context, out, items)

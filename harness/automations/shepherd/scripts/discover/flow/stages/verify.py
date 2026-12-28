@@ -4,6 +4,9 @@ record, names why a change that was not decided may still go on, and sends the o
 (flow/routing.py). A change that was not decided goes on only where the reason is the environment's, and then only
 with a record of the review stage.
 
+Of a candidate that is to be measured there is no change: its plan is held to being a plan of numbers alone
+(flow/measure.py).
+
 Outputs of every candidate: "verdict" (the check's record) and "chain" (what the card reads of the chain, for this
 candidate alone); of a kernel to write that the chain recorded the calls of, "target". Facts: {"wiring": "taken",
 "undecided" or "not_taken", "numbers": str, "cause": "" or the check's code of why it could not decide}.
@@ -11,7 +14,7 @@ candidate alone); of a kernel to write that the chain recorded the calls of, "ta
 
 import shutil
 
-from discover.flow import rehearse, routing, state
+from discover.flow import measure, rehearse, routing, state
 from discover.flow.interface import JUDGED, PASSED, ItemStage, Outcome, Stop
 
 STEP = "judging the check without a card"
@@ -25,7 +28,22 @@ def record_of(chain, hid):
     raise Stop("no_record", STEP, f"the chain of {hid} holds no record of a check")
 
 
+def of_the_plan(context, out, item):
+    """The outcome of a candidate that is to be measured."""
+    faults = measure.plan_faults(context.runner["tree"], context.output("patch", "measure_plan", item))
+    state.write_json(out / f"{item}.json", {"faults": faults})
+    outputs, facts = {"verdict": f"{item}.json"}, {"kind": "measure"}
+    if faults:
+        said = "; ".join(faults)[:2000]
+        return Outcome(
+            JUDGED, "plan_not_of_numbers", STEP, said, "cannot_judge", outputs=outputs, facts=facts
+        )
+    return Outcome(PASSED, outputs=outputs, facts=facts)
+
+
 def judged(context, out, item):
+    if context.facts("patch", item).get("kind") == "measure":
+        return of_the_plan(context, out, item)
     boundary = state.read_json(context.output("patch", "boundary", item))
     if boundary.get("passed") is not True:
         raise Stop("boundary_failed", STEP, "; ".join(boundary.get("faults") or ["no result"]))
