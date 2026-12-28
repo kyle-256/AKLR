@@ -1,7 +1,7 @@
 """③ The sample: a kept one, or one taken on a machine, held to admission and kept (discover.new_sample.take). A
 machine that failed is asked for once more; a second failure ends the run, and each start counts against the limits."""
 
-from discover import new_sample, registry
+from discover import new_sample, provider, registry
 from discover.flow import state
 from discover.flow.interface import Done, Stage, Stop
 
@@ -31,10 +31,14 @@ class Sample(Stage):
         for go in (1, 2):
             work = out / f"try-{go}"
             work.mkdir()
-            with context.machine(facts["gpus"], facts["machine_seconds"]):
+            record = work / "new/machine.json"
+            with context.machine(facts["gpus"], facts["machine_seconds"], record):
                 try:
                     return new_sample.take(context.target(), context.runner_file, work, context.samples)
                 except new_sample.Stop as stop:
+                    # a refusal is not asked again: nothing about it changes between two requests
+                    if stop.stage == MACHINE and not provider.may_exist(record):
+                        raise Stop("machine_not_made", "asking for a machine", stop.why) from stop
                     if stop.stage != MACHINE or go == 2:
                         step = "taking the sample" if stop.stage != MACHINE else "taking the sample, twice"
                         raise Stop(stop.stage.removeprefix("new sample: "), step, stop.why) from stop

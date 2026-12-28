@@ -250,9 +250,8 @@ class Card(ItemStage):
             raise Stop("not_connected", "card", "the runner's configuration names no card program")
         job = self._collect(context, out / "job", items)
         machine = out / "machine"
-        record = self._on_a_machine(context, out, machine, command, job)
+        record, said = self._on_a_machine(context, out, machine, command, job)
         if record is None:
-            said = "the machine failed twice"
             return {item: Outcome(FAILED, "machine", "the card job", said) for item in items}
         isolation = read(machine / "isolation_check.json")
         if not isolation or isolation.get("passed") is not True:
@@ -308,6 +307,7 @@ class Card(ItemStage):
         if not gpus:
             raise Stop("no_card_count", "asking for a machine", "① recorded no number of cards of the sample")
         limits = SECONDS | context.runner["limits_s"]
+        first = None
         for go in (1, 2):
             if machine.exists():
                 machine.rename(out / f"machine-failed-{go - 1}")
@@ -327,15 +327,21 @@ class Card(ItemStage):
             }
             record = {"provider": context.runner["provider"], "stand_in": context.rehearsal}
             settings = context.runner.get("provider_settings", {})
-            with context.machine(gpus, limits["start"] + limits["card"]):
+            asked = out / f"machine-{go}.json"
+            with context.machine(gpus, limits["start"] + limits["card"], asked):
                 try:
                     machines = provider.load(context.runner["provider"], settings)
                     poll = context.runner.get("poll_s", 5.0)
-                    provider.run_on(machines, job, record, out / f"machine-{go}.json", limits["start"], poll)
-                    return record
+                    provider.run_on(machines, job, record, asked, limits["start"], poll)
+                    return record, ""
                 except provider.MachineError as error:
                     context.log(f"the card machine failed: {error}")
-        return None
+                    if not provider.may_exist(asked):  # a refusal, which asking again would only repeat
+                        if first is None:
+                            raise Stop("machine_not_made", "asking for a machine", str(error)) from error
+                        return None, f"the machine failed ({first}), and no other was made: {error}"
+                    first = str(error)
+        return None, "the machine failed twice"
 
     def _judge(self, context, machine, item, record):
         said = read(machine / f"card/{item}.json")

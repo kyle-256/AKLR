@@ -82,6 +82,16 @@ def keep(path, record):
     put(path, json.dumps(record, indent=1))
 
 
+def may_exist(path):
+    """Whether a machine may have been made for the record run_on wrote at ``path``. None was where there is no record,
+    as start() was not reached, or where start() raised; a start that was interrupted says nothing, so it counts."""
+    try:
+        record = json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        return False
+    return record.get("handle") is not None or record.get("state") != "not made"
+
+
 def release(provider, record, path, between=BETWEEN):
     """Stop the machine of ``record`` and look for it. Nothing that goes wrong here is raised: it is written down, and
     record["gone_verified"] stays None where the machine was not seen to be gone."""

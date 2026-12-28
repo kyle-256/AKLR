@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
-from discover import endpoint
+from discover import endpoint, provider
 from discover.flow import report, rounds, state
 from discover.flow.interface import DESTINATIONS, FAILED, JUDGED, PASSED, Outcome, Stop
 
@@ -115,9 +115,11 @@ class Context:
         return path
 
     @contextlib.contextmanager
-    def machine(self, gpus, seconds):
+    def machine(self, gpus, seconds, record):
         """One start of a machine of ``gpus`` cards for at most ``seconds``, counted against the run's limits. The most
-        it may take is counted before it starts, so a run that dies keeps it, and what it took after."""
+        it may take is counted before it starts, so a run that dies keeps it, and what it took after. ``record`` is the
+        file provider.run_on writes of this machine: where it shows that none was made (a request the provider refused,
+        or one never sent), nothing stays counted."""
         run = self.records.run()
         limits, used = self.limits(), run["used"]
         most = gpus * seconds / 3600
@@ -135,14 +137,12 @@ class Context:
             yield
         finally:
             run = self.records.run()
-            run["used"]["card_hours"] += gpus * min(time.time() - started, seconds) / 3600 - most
+            if provider.may_exist(record):
+                run["used"]["card_hours"] += gpus * min(time.time() - started, seconds) / 3600 - most
+            else:
+                run["used"]["machine_starts"] -= 1
+                run["used"]["card_hours"] -= most
             self.records.save_run(run)
-
-    def no_machine(self):
-        """Gives back the last count of ``machine`` where none was asked for after all (a kept sample was used)."""
-        run = self.records.run()
-        run["used"]["machine_starts"] -= 1
-        self.records.save_run(run)
 
 
 def tree_commit(tree):

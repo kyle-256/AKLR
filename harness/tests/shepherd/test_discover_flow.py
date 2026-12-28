@@ -163,7 +163,7 @@ def test_the_card_stage_asks_for_the_number_of_cards_the_sample_was_taken_with(t
     class Asked(Exception):
         pass
 
-    def machine(gpus, seconds):
+    def machine(gpus, seconds, record):
         asked.append(gpus)
         raise Asked
 
@@ -880,3 +880,70 @@ def test_what_was_kept_may_only_change_plugins_and_tests(tmp_path):
     with pytest.raises(rounds.Refused, match="which a kept change may not"):
         rounds._tree_of(tmp_path, base, [], {"aklr/core/measured.json": b"{}"})
     assert rounds._tree_of(tmp_path, base, [], {"aklr/plugins/a/measured.json": b"{}"})
+
+
+# the rehearsal's provider, refusing the requests whose name starts with ``refused``, as a provider of real machines
+# does one it will not send; the job named ``fails`` gets its machine and fails on it
+REFUSING = """
+from discover.provider import MachineError
+from discover.standins import flow
+
+
+class Provider(flow.Provider):
+    def start(self, job):
+        if job["name"].startswith({refused!r}):
+            raise MachineError("The request for a machine was refused.")
+        if job["name"] == {fails!r}:
+            self.mode = "fails"
+        return super().start(job)
+
+
+def provider(settings):
+    return Provider(**settings)
+"""
+
+
+def refusing(place, refused, fails=""):
+    from discover.flow import rehearse as rehearsal
+
+    rehearsal.set_up(place / "setup", Path(__file__).resolve().parents[3], {})
+    (place / "refusing.py").write_text(REFUSING.format(refused=refused, fails=fails))
+    runner = place / "setup/runner.json"
+    named = json.loads(runner.read_text()) | {"provider": str(place / "refusing.py")}
+    runner.write_text(json.dumps(named))
+
+
+@pytest.mark.parametrize("refused, stage, starts", [("", "sample", 0), ("flow-card", "card", 1)])
+def test_a_request_the_provider_refuses_is_no_start_and_is_not_asked_again(tmp_path, refused, stage, starts):
+    refusing(tmp_path, refused)
+    rehearse(tmp_path, ends=1)
+    row = stages(tmp_path)[stage]
+    assert (row["status"], row["reason"]) == ("failed", "machine_not_made")
+    assert "was refused" in row["error"]
+    used = report(tmp_path)["used"]
+    assert used["machine_starts"] == starts and (starts or used["card_hours"] == 0)
+    records = list((tmp_path / "run").glob(f"*-{stage}/attempt-1/**/machine*.json"))
+    assert [json.loads(path.read_text())["state"] for path in records] == ["not made"]
+
+
+def test_a_second_request_that_is_refused_leaves_the_first_machine_s_failure(tmp_path):
+    refusing(tmp_path, "flow-card-2", fails="flow-card-1")
+    flow("--rehearse", "--out", tmp_path / "run", "--setup", tmp_path / "setup")
+    assert report(tmp_path)["used"]["machine_starts"] == 2  # the sample's and the card job's that failed
+    said = [held["history"][-1] for held in report(tmp_path)["candidates"].values()]
+    said = [one for one in said if one.get("reason") == "machine"]
+    assert said and all("no other was made" in one["error"] for one in said), said
+
+
+def test_a_record_says_whether_a_machine_may_have_been_made(tmp_path):
+    from discover import provider
+
+    path = tmp_path / "machine.json"
+    assert not provider.may_exist(path)  # nothing was sent
+    for said, may in (
+        ({"handle": None, "state": "not made"}, False),
+        ({"handle": None, "state": "asked"}, True),  # interrupted while it was asked for
+        ({"handle": {"id": "x"}, "state": "failed"}, True),
+    ):
+        path.write_text(json.dumps(said))
+        assert provider.may_exist(path) is may
