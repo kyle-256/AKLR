@@ -290,6 +290,25 @@ def test_why_an_entry_is_refused_stays_when_its_speed_cannot_be_taken(tmp_path):
     assert "less exact than native" in result["why"] and "the validation died" in result["why"]
 
 
+def test_a_kernel_that_asserts_did_not_run_and_the_result_says_which_line(tmp_path):
+    schema = sealed(tmp_path)
+
+    def kernel(m):
+        assert m in (64, 128, 256)
+
+    class Bound(Steps):
+        def errors(self, entry, axes):
+            kernel(48)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    [result] = measure.run(tmp_path / "plan", out, Bound(tmp_path), 1.0)
+    assert (result["failed"], result["suggested"]) == ("did_not_run", False)
+    assert "AssertionError at test_discover_supplement_measure.py:" in result["why"]
+    assert "(assert m in (64, 128, 256))" in result["why"]
+    assert not (out / "accepted" / schema).exists()
+
+
 class Timed(Steps):
     """Validation that gives the workloads it is told to."""
 

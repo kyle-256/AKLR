@@ -37,6 +37,7 @@ import re
 import shutil
 import subprocess
 import sys
+import traceback
 from importlib.metadata import distribution
 from pathlib import Path
 
@@ -343,6 +344,14 @@ def of_these_rows(frozen, written, rows):
     return json.dumps(held, indent=2, ensure_ascii=False) + "\n"
 
 
+def raised_at(error):
+    """Where an error was raised, by file name: of a kernel's own assert that line is often all there is to read."""
+    frames = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return ""
+    return f" at {Path(frames[-1].filename).name}:{frames[-1].lineno} ({(frames[-1].line or '')[:200]})"
+
+
 def judge(entry, index, steps, least, native):
     """One entry's result: what each step said, and why it is not suggested where it is not: in words under "why", and
     as one of FAILED under "failed"."""
@@ -365,7 +374,7 @@ def judge(entry, index, steps, least, native):
                 refused.append(f"nothing shows that the kernel reads the finer dtype of {', '.join(unread)}")
         said["speed"], written = steps.validate(entry, index)
     except Exception as error:  # one entry that cannot run does not take the card's other entries with it
-        why = "; ".join([*refused, f"{type(error).__name__}: {str(error)[:400]}"])
+        why = "; ".join([*refused, f"{type(error).__name__}{raised_at(error)}: {str(error)[:400]}"])
         return stop(why, "error" if refused else "did_not_run")
     if refused:
         return stop("; ".join(refused), "error")
