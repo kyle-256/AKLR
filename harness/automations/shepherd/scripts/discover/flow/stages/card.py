@@ -42,9 +42,9 @@ could not decide one of its questions or never compared its numbers, it is not j
 
 import hashlib
 import json
+import math
 import shutil
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -343,20 +343,21 @@ class Card(ItemStage):
                 "job_dir": str(job_dir),
                 "tree": context.runner["tree"],
                 "gpus": gpus,
-                "deadline": time.time() + limits["card"],
+                "run_s": math.ceil(limits["card"]),
             }
             record = {"provider": context.runner["provider"], "stand_in": context.rehearsal}
             settings = context.runner.get("provider_settings", {})
             asked = out / f"machine-{go}.json"
-            with context.machine(gpus, limits["start"] + limits["card"], asked):
+            with context.machine(gpus, job["run_s"], asked):
                 try:
                     machines = provider.load(context.runner["provider"], settings)
                     poll = context.runner.get("poll_s", 5.0)
-                    provider.run_on(machines, job, record, asked, limits["start"], poll)
+                    provider.run_on(machines, job, record, asked, context.queue_s(limits["start"]), poll)
                     return record, ""
                 except provider.MachineError as error:
                     context.log(f"the card machine failed: {error}")
-                    if not provider.may_exist(asked):  # a refusal, which asking again would only repeat
+                    # a request refused, or waited out: asking again at once would only repeat it
+                    if provider.held_s(asked) is None:
                         if first is None:
                             raise Stop("machine_not_made", "asking for a machine", str(error)) from error
                         return None, f"the machine failed ({first}), and no other was made: {error}"

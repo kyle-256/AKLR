@@ -88,6 +88,12 @@ class Context:
                 limits = limits | {"model": raised}
         return limits
 
+    def queue_s(self, configured):
+        """How long the run waits for a machine to run its job: what the last record that says so gave, else
+        ``configured``."""
+        run = self.records.run() if self.records.run_file.is_file() else {}
+        return next((g["queue_s"] for g in reversed(run.get("grants", [])) if "queue_s" in g), configured)
+
     def model_used(self):
         """What the run, and the rounds before it, have asked of the model, from the ledgers that whoever asked left
         below the run: one that was killed is counted too."""
@@ -117,9 +123,10 @@ class Context:
     @contextlib.contextmanager
     def machine(self, gpus, seconds, record):
         """One start of a machine of ``gpus`` cards for at most ``seconds``, counted against the run's limits. The most
-        it may take is counted before it starts, so a run that dies keeps it, and what it took after. ``record`` is the
-        file provider.run_on writes of this machine: where it shows that none was made (a request the provider refused,
-        or one never sent), nothing stays counted."""
+        it may take is counted before it starts, so a run that dies keeps it, and what it held after. ``record`` is the
+        file provider.run_on writes of this machine: where it shows that no machine was had (a request the provider
+        refused, one never sent, or one given back still waiting), nothing stays counted. ``seconds`` is the most it may
+        run the job; waiting for it is not counted."""
         run = self.records.run()
         limits, used = self.limits(), run["used"]
         most = gpus * seconds / 3600
@@ -132,13 +139,12 @@ class Context:
         used["machine_starts"] += 1
         used["card_hours"] += most
         self.records.save_run(run)
-        started = time.time()
         try:
             yield
         finally:
             run = self.records.run()
-            if provider.may_exist(record):
-                run["used"]["card_hours"] += gpus * min(time.time() - started, seconds) / 3600 - most
+            if (held := provider.held_s(record)) is not None:
+                run["used"]["card_hours"] += gpus * min(held, seconds) / 3600 - most
             else:
                 run["used"]["machine_starts"] -= 1
                 run["used"]["card_hours"] -= most
@@ -372,8 +378,9 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
 
 
 def _grant(path, run, model):
-    """The record at ``path`` that raises limits of ``run``: {"add": {limit: how much}, "by", "why"}. Refused where it
-    says anything else, or was counted before."""
+    """The record at ``path`` that raises limits of ``run``: {"add": {limit: how much}, "by", "why"}, and perhaps
+    "queue_s", how long the run waits for a machine from now on. Refused where it says anything else, or was counted
+    before."""
     how = '{"add": {"machine_starts": 1, "card_hours": 5.5}, "by": "<who>", "why": "<why>"}'
     path = Path(path)
     try:
@@ -382,13 +389,17 @@ def _grant(path, run, model):
         data = path.read_bytes()
         said = json.loads(data)
         add = said["add"]
-        if set(said) != {"add", "by", "why"} or not all(str(said[name]).strip() for name in ("by", "why")):
-            raise ValueError("it holds add, by and why, and nothing else")
+        if set(said) - {"queue_s"} != {"add", "by", "why"} or not all(
+            str(said[name]).strip() for name in ("by", "why")
+        ):
+            raise ValueError("it holds add, by and why, perhaps queue_s, and nothing else")
+        if "queue_s" in said and (type(said["queue_s"]) is not int or not said["queue_s"] > 0):
+            raise ValueError("queue_s is a whole number of seconds above nothing")
         counts = add.get("model", {})
-        if not add or set(add) - set(RAISED) or set(counts) - set(model):
+        if not (add or "queue_s" in said) or set(add) - set(RAISED) or set(counts) - set(model):
             raise ValueError(f"it adds to {', '.join(RAISED)}, and of model to {', '.join(model)}")
         numbers = [(name, value) for name, value in add.items() if name != "model"] + list(counts.items())
-        if not numbers or any(
+        if (add and not numbers) or any(
             type(value) not in ((int, float) if name == "card_hours" else (int,)) or not value > 0
             for name, value in numbers
         ):
@@ -438,6 +449,7 @@ def _start(context, stages, fixed, resume, allow_new_programs, redo, programs, a
         granted = _grant(add_limits, run, context.config["limits"]["model"]) | {"at": said["at"]}
         run.setdefault("grants", []).append(granted)
         said |= {"limits_added": granted["add"], "by": granted["by"], "why": granted["why"]}
+        said |= {name: granted[name] for name in ("queue_s",) if name in granted}
     if redo:
         said["redo"] = sorted(redo)
     if allow_new_programs:

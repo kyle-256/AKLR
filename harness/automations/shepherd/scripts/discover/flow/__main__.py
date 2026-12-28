@@ -42,7 +42,8 @@ def arguments(argv):
         "--add-limits",
         type=Path,
         metavar="RECORD",
-        help='with --resume: a record {"add": {...}, "by", "why"} that raises what this run may spend',
+        help='with --resume: a record {"add": {...}, "by", "why"} that raises what this run may spend; "queue_s" in it '
+        "says how long to wait for a machine from then on",
     )
     parser.add_argument("--rehearse", action="store_true", help="no GPU, no model: stand-ins throughout")
     parser.add_argument(

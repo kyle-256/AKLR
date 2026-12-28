@@ -5,10 +5,13 @@ runner's owner names in the runner's configuration, never anything a request nam
 object with:
 
     start(job) -> handle    run job["command"] on a machine of its own, writing below job["out"]. The provider ends that
-                            machine by itself at job["deadline"] (seconds since the epoch), whether or not anyone asks.
-                            It returns as soon as a machine may exist, and raises only where none was made. The handle is
-                            JSON and holds enough for the three calls below, from any process.
+                            machine by itself once it has run the job for job["run_s"] whole seconds, whether or not
+                            anyone asks; time spent waiting for a machine is not of those. It returns as soon as a machine
+                            may exist, and raises only where none was made. The handle is JSON and holds enough for the
+                            three calls below, from any process.
     status(handle) -> {"state": "starting" | "running" | "succeeded" | "failed", "why": str}
+                            "starting" until a machine runs the job. "failed" of a job that no machine ever ran says
+                            "ran": False.
     stop(handle)            end the job and give the machine back; doing it twice is not an error
     gone(handle) -> bool    True only after looking and finding no such machine
 
@@ -17,6 +20,7 @@ Credentials reach a provider through the environment alone: the handle is writte
 
 import importlib.util
 import json
+import math
 import os
 import signal
 import tempfile
@@ -82,14 +86,20 @@ def keep(path, record):
     put(path, json.dumps(record, indent=1))
 
 
-def may_exist(path):
-    """Whether a machine may have been made for the record run_on wrote at ``path``. None was where there is no record,
-    as start() was not reached, or where start() raised; a start that was interrupted says nothing, so it counts."""
+def held_s(path):
+    """The seconds a machine was held for the record run_on wrote at ``path``. None where no machine was had for it: there
+    is no record, as start() was not reached; start() raised; or the job was never seen to run and its request is checked
+    to be gone. math.inf where that cannot be told: a start that was interrupted, or a machine not checked to be gone."""
     try:
         record = json.loads(Path(path).read_text())
     except FileNotFoundError:
-        return False
-    return record.get("handle") is not None or record.get("state") != "not made"
+        return None
+    if record.get("state") == "not made":
+        return None
+    since, gone = record.get("running_since"), record.get("gone_verified")
+    if since is None:
+        return None if record.get("handle") is not None and gone else math.inf
+    return gone - since if gone else math.inf
 
 
 def release(provider, record, path, between=BETWEEN):
@@ -132,16 +142,17 @@ def said_of(record):
     return f"The deletion of the {machine} was not verified: the owner of the runner has to look."
 
 
-def run_on(provider, job, record, path, start_s, poll=1.0, between=BETWEEN):
-    """Run ``job`` on one machine and give the machine back, however this ends. ``record``, written to ``path`` as it
-    changes, says what became of both. Raises MachineError where the job did not succeed."""
+def run_on(provider, job, record, path, queue_s, poll=1.0, between=BETWEEN):
+    """Run ``job`` on one machine and give the machine back, however this ends. It may wait ``queue_s`` for a machine to
+    run it, and then run for job["run_s"]. ``record``, written to ``path`` as it changes, says what became of both. Raises
+    MachineError where the job did not succeed."""
 
     def interrupt(number, frame):
         raise Interrupted(number)
 
     before = {s: signal.signal(s, interrupt) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        record |= {"deadline": job["deadline"], "handle": None, "state": "asked", "gone_verified": None}
+        record |= {"run_s": job["run_s"], "handle": None, "state": "asked", "gone_verified": None}
         keep(path, record)
         began = time.time()
         try:
@@ -156,7 +167,11 @@ def run_on(provider, job, record, path, start_s, poll=1.0, between=BETWEEN):
         keep(path, record)
         while True:
             said = provider.status(record["handle"])
-            if said.get("state") != record["state"]:
+            ran = said.get("state") in ("running", "succeeded", "failed") and said.get("ran") is not False
+            first = ran and "running_since" not in record
+            if first:
+                record["running_since"] = time.time()
+            if said.get("state") != record["state"] or first:
                 record["state"] = said.get("state")
                 keep(path, record)  # a run that is killed leaves what was last seen
             if record["state"] == "succeeded":
@@ -164,9 +179,10 @@ def run_on(provider, job, record, path, start_s, poll=1.0, between=BETWEEN):
             if record["state"] == "failed":
                 record["why"] = str(said.get("why"))[:300]
                 raise MachineError("Sampling failed on the machine; its log is on the runner.")
-            if record["state"] == "starting" and time.time() > began + start_s:
-                raise MachineError("The machine did not come up in time.")
-            if time.time() > job["deadline"]:
+            if "running_since" not in record:
+                if time.time() > began + queue_s:
+                    raise MachineError("The machine did not come up in time.")
+            elif time.time() > record["running_since"] + job["run_s"]:
                 raise MachineError("Sampling passed its time limit.")
             time.sleep(poll)
     finally:

@@ -166,8 +166,9 @@ The run plans from the recipe in the tree and uses a kept sample where there is 
 asks for one machine, samples on it, stops it and looks that it is gone, runs admission, keeps the sample read-only and
 analyses it. A step that does not pass ends the run: nothing is kept of a sample that admission turned down, and no part
 of a result is posted. The reply says where it stopped and whether the machine was seen to be gone; where it was not, it
-says so and does not say "deleted". The job's time limit (`limits_s.total` of the configuration) has to stay below the
-workflow job's.
+says so and does not say "deleted". A machine is waited for at most `limits_s.start`, and the sampling on it may run
+`limits_s.capture` from when it begins. `limits_s.total` bounds the steps without that wait, so the two together have to
+stay below the workflow job's time limit.
 
 **What has to be shown** is listed in `verdicts.py`, and nowhere else. The preflight and admission pass only where the
 program ends with 0 and its document holds all of it; a missing, repeated or unnamed check, an `ok` that is not `true`,
@@ -220,7 +221,7 @@ and the recipe (`capture/registered/`), and a kept sample is used again only for
 taken on such a runner and nowhere else, a document that says `stand_in` passes nowhere else, and neither kind of runner
 is answered with a sample the other kept. Every reply about a rehearsal or about a sample that stand-ins made says so.
 
-A run that was killed could not give its machine back. The provider ends every machine at its own deadline, and
+A run that was killed could not give its machine back. The provider ends every machine once its job has run its time, and
 `python3 -m discover.new_sample reap --config <file> --machine <out>/new/machine.json` stops it and looks for it.
 
 **The sampling program** (`capture.py`, what a runner names as `programs.capture`) runs on the machine, in the recipe's

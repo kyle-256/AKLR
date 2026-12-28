@@ -10,7 +10,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from discover import run
@@ -60,7 +59,7 @@ class Provider:
             command = IDLE
         if self.mode == "fails":
             command = [sys.executable, "-c", "raise SystemExit(1)"]
-        left = max(1.0, job["deadline"] - time.time())
+        left = max(1.0, job["run_s"])
         if self.mode == "stop-fails":
             left += LINGERS
         if self.mode == "hangs":

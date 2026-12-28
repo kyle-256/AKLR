@@ -119,6 +119,7 @@ class Run:
                 (stage, name), out / "machine/measured" / ITEM
             ),
             machine=lambda *_: contextlib.nullcontext(),
+            queue_s=lambda configured: configured,
             log=print,
         )
 

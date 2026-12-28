@@ -54,6 +54,7 @@ gives back the machine of a run that was killed before it could.
 
 import argparse
 import json
+import math
 import os
 import re
 import signal
@@ -424,9 +425,9 @@ def look_stop(failed, record, why):
     return Stop("machine", f"{said} {machine}", why)
 
 
-def sample_on_a_machine(settings, plan, work, deadline, values, look):
-    """Step 4 and 5; ``look``: look for the weights on the machine before sampling. Returns the sentence on what became of
-    the machine."""
+def sample_on_a_machine(settings, plan, work, deadline, values, look, queue_s):
+    """Step 4 and 5; ``look``: look for the weights on the machine before sampling; ``queue_s``: how long to wait for a
+    machine. Returns the sentence on what became of the machine, and the seconds that were waited for it."""
     try:
         machines = provider.load(settings["provider"], settings.get("provider_settings", {}))
     except Exception as error:
@@ -451,11 +452,11 @@ def sample_on_a_machine(settings, plan, work, deadline, values, look):
         "command": command,
         "out": str(work),
         "plan": str(work / "plan.json"),
-        "deadline": min(deadline, time.time() + plan["limits_s"]["capture"]),
+        "run_s": math.ceil(max(1.0, min(deadline - time.time(), plan["limits_s"]["capture"]))),
     }
     record, path = {"provider": settings["provider"], "stand_in": plan["stand_in"]}, work / "machine.json"
     try:
-        provider.run_on(machines, job, record, path, plan["limits_s"]["start"], settings.get("poll_s", 5.0))
+        provider.run_on(machines, job, record, path, queue_s, settings.get("poll_s", 5.0))
     except provider.MachineError as error:
         if failed := failed_look():
             raise look_stop(failed, record, str(error)) from error
@@ -472,10 +473,11 @@ def sample_on_a_machine(settings, plan, work, deadline, values, look):
             f"The weights were not looked for on the machine, so nothing is kept. {provider.said_of(record)}"
         )
         raise Stop("machine", public)
+    waited = record["running_since"] - record["started"]
     if not (work / "capture/manifest.json").is_file():
         public = f"Sampling ended without a sample. {provider.said_of(record)}"
         raise Stop("machine", public)
-    return provider.said_of(record)
+    return provider.said_of(record), waited
 
 
 def prepare(target, config, out, listed):
@@ -574,14 +576,16 @@ def prepare(target, config, out, listed):
     }
 
 
-def take(target, config, out, listed):
+def take(target, config, out, listed, queue_s=None):
     """``(entry of samples.json, how the sample was had)`` for the request ``target``, or Stop."""
     prepared = prepare(target, config, out, listed)
     if prepared["found"]:
         return prepared["found"]
     settings, work, plan, values = (prepared[name] for name in ("settings", "work", "plan", "values"))
     own, deadline, look, passed_over = (prepared[name] for name in ("own", "deadline", "look", "passed_over"))
-    machine = sample_on_a_machine(settings, plan, work, deadline, values, look)
+    queue_s = queue_s or plan["limits_s"]["start"]
+    machine, waited = sample_on_a_machine(settings, plan, work, deadline, values, look, queue_s)
+    deadline += waited  # limits_s.total holds what the steps take, not how long a machine was queued for
 
     for name, data in own.items():
         provider.put(work / name, data)

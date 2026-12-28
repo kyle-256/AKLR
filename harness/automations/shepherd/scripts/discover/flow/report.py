@@ -193,7 +193,7 @@ def markdown(said):
         for entry in said["interventions"]:
             extra = "".join(
                 f", {name} {entry[name]}"
-                for name in ("redo", "allowed_new_programs", "limits_added", "by", "why")
+                for name in ("redo", "allowed_new_programs", "limits_added", "queue_s", "by", "why")
                 if name in entry
             )
             lines.append(f"- {entry['at']}: {entry['what']}{extra}")

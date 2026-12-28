@@ -192,7 +192,7 @@ def test_how_to_sign_in_reaches_the_provider_of_machines_and_no_program(tmp_path
     plan = {"request": "comment-1", "stand_in": False, "limits_s": {"capture": 60, "start": 60}}
 
     with pytest.raises(new_sample.Stop):
-        new_sample.sample_on_a_machine(settings, plan, tmp_path, time.time() + 60, {}, look=False)
+        new_sample.sample_on_a_machine(settings, plan, tmp_path, time.time() + 60, {}, False, 60)
     asked = json.loads((tmp_path / "provider_saw.json").read_text())
     assert {name: asked.get(name) for name in signing_in} == signing_in
 

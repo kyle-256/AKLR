@@ -34,10 +34,12 @@ class Sample(Stage):
             record = work / "new/machine.json"
             with context.machine(facts["gpus"], facts["machine_seconds"], record):
                 try:
-                    return new_sample.take(context.target(), context.runner_file, work, context.samples)
+                    queue_s = context.queue_s(None)
+                    target, runner_file = context.target(), context.runner_file
+                    return new_sample.take(target, runner_file, work, context.samples, queue_s=queue_s)
                 except new_sample.Stop as stop:
-                    # a refusal is not asked again: nothing about it changes between two requests
-                    if stop.stage == MACHINE and not provider.may_exist(record):
+                    # a request refused, or waited out, is not asked again at once: it would only repeat
+                    if stop.stage == MACHINE and provider.held_s(record) is None:
                         raise Stop("machine_not_made", "asking for a machine", stop.why) from stop
                     if stop.stage != MACHINE or go == 2:
                         step = "taking the sample" if stop.stage != MACHINE else "taking the sample, twice"

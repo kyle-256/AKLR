@@ -3,6 +3,7 @@ The preflight, the machine, the sampling and admission are the stand-ins: no GPU
 to a reply with lists is in test_discover_chain.py."""
 
 import json
+import math
 import os
 import shutil
 import signal
@@ -1153,8 +1154,69 @@ def test_a_run_ended_while_the_machine_was_being_made_does_not_say_there_is_none
 
     record = {}
     with pytest.raises(KeyboardInterrupt):
-        provider.run_on(Interrupted(), {"deadline": time.time() + 60}, record, tmp_path / "machine.json", 1)
+        provider.run_on(Interrupted(), {"run_s": 60}, record, tmp_path / "machine.json", 1)
     assert "not known" in provider.said_of(record) and "No machine was made" not in provider.said_of(record)
+
+
+class Queued:
+    """A provider whose states are given in turn, the last one for good."""
+
+    def __init__(self, waits, *then, removed=True):
+        self.until, self.then, self.removed = time.time() + waits, list(then), removed
+
+    def start(self, job):
+        return {"id": "queued"}
+
+    def status(self, handle):
+        if time.time() < self.until:
+            return {"state": "starting"}
+        return self.then.pop(0) if len(self.then) > 1 else self.then[0]
+
+    def stop(self, handle):
+        pass
+
+    def gone(self, handle):
+        return self.removed
+
+
+def ran_on(tmp_path, machines, run_s, queue_s):
+    """What run_on raised, its record, and how long it says a machine was held."""
+    path, record = tmp_path / "machine.json", {}
+    try:
+        provider.run_on(machines, {"run_s": run_s}, record, path, queue_s, poll=0.05, between=0)
+        raised = ""
+    except provider.MachineError as error:
+        raised = str(error)
+    return raised, record, provider.held_s(path)
+
+
+def test_waiting_for_a_machine_is_no_part_of_the_time_its_job_may_run(tmp_path):
+    machines = Queued(1.5, {"state": "running"}, {"state": "succeeded"})
+    raised, record, held = ran_on(tmp_path, machines, run_s=1, queue_s=60)
+    assert not raised and 0 <= held < 1
+    assert record["running_since"] - record["started"] >= 1.4
+
+
+def test_a_job_that_no_machine_came_up_for_held_none(tmp_path):
+    raised, record, held = ran_on(tmp_path, Queued(60, {"state": "running"}), run_s=60, queue_s=0.2)
+    assert "did not come up in time" in raised and "running_since" not in record and held is None
+
+
+def test_a_job_that_no_machine_came_up_for_stays_counted_while_it_may_still_be_given_one(tmp_path):
+    machines = Queued(60, {"state": "running"}, removed=False)
+    raised, _, held = ran_on(tmp_path, machines, run_s=60, queue_s=0.2)
+    assert "did not come up in time" in raised and held == math.inf
+
+
+def test_a_job_that_runs_past_its_time_is_stopped_from_when_it_began_to_run(tmp_path):
+    raised, _, held = ran_on(tmp_path, Queued(0, {"state": "running"}), run_s=1, queue_s=60)
+    assert "passed its time limit" in raised and 1 <= held < 5
+
+
+@pytest.mark.parametrize("said, was_held", [({}, True), ({"ran": True}, True), ({"ran": False}, False)])
+def test_a_failed_job_held_a_machine_unless_the_provider_says_none_ran_it(tmp_path, said, was_held):
+    raised, _, held = ran_on(tmp_path, Queued(0, {"state": "failed"} | said), run_s=60, queue_s=60)
+    assert "failed on the machine" in raised and (held is not None) is was_held
 
 
 def test_a_provider_that_cannot_be_loaded_is_said(tmp_path):

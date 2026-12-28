@@ -2,6 +2,7 @@
 each of the ten stages of the acceptance rules, going on after it, and what a resumed run refuses."""
 
 import json
+import math
 import os
 import re
 import shutil
@@ -893,6 +894,11 @@ def test_a_person_s_record_adds_to_what_a_stopped_run_may_spend(tmp_path):
         {"add": {"machine_starts": True}, "by": "a", "why": "b"},
         {"add": {"machine_starts": 1}, "by": "a", "why": " "},
         {"add": {"machine_starts": 1}, "by": "a", "why": "b", "set": {}},
+        {"add": {}, "by": "a", "why": "b"},
+        {"add": {"model": {}}, "queue_s": 60, "by": "a", "why": "b"},
+        {"add": {}, "queue_s": 0, "by": "a", "why": "b"},
+        {"add": {}, "queue_s": 1.5, "by": "a", "why": "b"},
+        {"add": {}, "queue_s": True, "by": "a", "why": "b"},
     ):
         other = tmp_path / "wrong.json"
         other.write_text(json.dumps(wrong))
@@ -982,15 +988,69 @@ def test_a_second_request_that_is_refused_leaves_the_first_machine_s_failure(tmp
     assert said and all("no other was made" in one["error"] for one in said), said
 
 
-def test_a_record_says_whether_a_machine_may_have_been_made(tmp_path):
+def test_a_record_says_how_long_a_machine_was_held(tmp_path):
     from discover import provider
 
     path = tmp_path / "machine.json"
-    assert not provider.may_exist(path)  # nothing was sent
-    for said, may in (
-        ({"handle": None, "state": "not made"}, False),
-        ({"handle": None, "state": "asked"}, True),  # interrupted while it was asked for
-        ({"handle": {"id": "x"}, "state": "failed"}, True),
+    assert provider.held_s(path) is None  # nothing was sent
+    for said, held in (
+        ({"handle": None, "state": "not made"}, None),
+        ({"handle": None, "state": "asked"}, math.inf),  # interrupted while it was asked for
+        ({"handle": {"id": "x"}, "state": "starting", "gone_verified": 9.0}, None),
+        ({"handle": {"id": "x"}, "state": "starting", "gone_verified": None}, math.inf),
+        ({"handle": {"id": "x"}, "state": "running", "running_since": 2.0, "gone_verified": 9.0}, 7.0),
+        ({"handle": {"id": "x"}, "state": "running", "running_since": 2.0, "gone_verified": None}, math.inf),
     ):
         path.write_text(json.dumps(said))
-        assert provider.may_exist(path) is may
+        assert provider.held_s(path) == held, said
+
+
+QUEUED = """
+import time
+
+from discover.standins import flow
+
+
+class Provider(flow.Provider):
+    def start(self, job):
+        handle = super().start(job)
+        return handle | ({"up": time.time() + 4} if job["name"].startswith("flow-card") else {})
+
+    def status(self, handle):
+        if time.time() < handle.get("up", 0):
+            return {"state": "starting"}
+        return super().status(handle)
+
+
+def provider(settings):
+    return Provider(**settings)
+"""
+
+
+def test_a_machine_that_is_waited_out_is_no_start_and_a_record_may_give_longer_to_wait(tmp_path):
+    from discover.flow import rehearse as rehearsal
+
+    rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
+    (tmp_path / "queued.py").write_text(QUEUED)
+    runner = tmp_path / "setup/runner.json"
+    named = json.loads(runner.read_text())
+    named |= {"provider": str(tmp_path / "queued.py"), "poll_s": 0.2}
+    named["limits_s"] = named.get("limits_s", {}) | {"start": 1}
+    runner.write_text(json.dumps(named))
+    rehearse(tmp_path, ends=1)
+    row = stages(tmp_path)["card"]
+    assert (row["status"], row["reason"]) == ("failed", "machine_not_made")
+    assert "did not come up in time" in row["error"]
+    used = report(tmp_path)["used"]
+    assert used["machine_starts"] == 1  # the sample's alone
+    assert len(list((tmp_path / "run").glob("*-card/attempt-1/**/machine*.json"))) == 1  # and not asked twice
+
+    record = tmp_path / "longer.json"
+    record.write_text(json.dumps({"add": {}, "queue_s": 120, "by": "a person", "why": "the queue is long"}))
+    rehearse(tmp_path, "--resume", "--add-limits", record)
+    said = report(tmp_path)
+    last = said["interventions"][-1]
+    assert (last["queue_s"], last["limits_added"], last["why"]) == (120, {}, "the queue is long")
+    assert said["used"]["machine_starts"] == 2
+    assert said["used"]["card_hours"] >= used["card_hours"]
+    assert "queue_s 120" in (tmp_path / "run/report.md").read_text()

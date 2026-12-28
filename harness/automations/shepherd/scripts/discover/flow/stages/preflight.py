@@ -83,6 +83,6 @@ class Preflight(Stage):
                 "reused": False,
                 "weights": prepared["weights"],
                 "gpus": cards_of_the_run(config, plan["gpus"]),
-                "machine_seconds": limits["start"] + limits["capture"],
+                "machine_seconds": limits["capture"],
             }
         return Done({"plan": "new/plan.json"}, facts)
