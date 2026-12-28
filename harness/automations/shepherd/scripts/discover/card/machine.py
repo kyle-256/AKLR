@@ -115,11 +115,29 @@ said = definition.resolve(sys.argv[1], [int(sys.argv[2])], *sys.argv[3:])
 said["registered_sha256"] = sha256_json(said["registered"]) if "registered" in said else None
 print("RESOLVED " + json.dumps(said, default=str))
 """
+# The load client's checkout, taken where there is a network and left so that a shut-in run can use it. It is sparse and
+# holds no blobs but those of its files, so git asks the remote for an ignore or attribute file that is not checked out
+# when it looks at the checkout; offline that fails, and fetch() then deletes the checkout to take it again. They are
+# taken here, and the checkout is looked at with no way to a remote and its files marked as changed, as a copy's are.
 FETCH = """
+import os
 import sys
 from pathlib import Path
-from utils.inferencex import fetch
-fetch(sys.argv[1], sys.argv[2], Path(sys.argv[3]) / "inferencex", ("/inferencex-e2e/infx/",), "inferencex-e2e/infx")
+from utils.inferencex import fetch, git
+into = Path(sys.argv[3]) / "inferencex"
+def taken():
+    fetch(sys.argv[1], sys.argv[2], into, ("/inferencex-e2e/infx/",), "inferencex-e2e/infx")
+taken()
+for line in git(["ls-files", "-s"], into).splitlines():
+    entry, _, path = line.partition(chr(9))
+    if path.rsplit("/", 1)[-1] in (".gitignore", ".gitattributes"):
+        git(["cat-file", "blob", entry.split()[1]], into)
+os.environ.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="none")
+for file in (into / "inferencex-e2e").rglob("*"):
+    if file.is_file() and not file.is_symlink():
+        os.utime(file)
+if left := git(["status", "--porcelain", "--untracked-files=all"], into).strip():
+    sys.exit("the load client's checkout is not clean: " + left[:400])
 """
 # run shut in: each line of what it found is a check of isolation_check.json
 LOOK = r"""

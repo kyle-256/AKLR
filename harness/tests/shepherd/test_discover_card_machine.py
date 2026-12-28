@@ -720,3 +720,39 @@ def test_the_registration_is_taken_with_the_recipes_beside_it(tmp_path, monkeypa
     assert (made.registered.parent / "recipes/a.json").is_file()
     assert made.measured_words([], 1, made.work)[-2:] == ["--registered", str(made.registered)]
     shutil.rmtree(made.base)
+
+
+def test_the_load_clients_checkout_can_be_looked_at_without_its_remote(tmp_path):
+    # a remote that hands out no more blobs than are asked for, as GitHub does for the client
+    origin, source = tmp_path / "remote/o/c.git", tmp_path / "source"
+    cards.write(
+        source,
+        {".gitignore": "*.log\n", "other/.gitignore": "x\n", "inferencex-e2e/infx/__init__.py": "A = 1\n"},
+    )
+    quiet = {"check": True, "capture_output": True, "text": True}
+    who = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    for words in (["init", "-q"], ["add", "-A"], [*who, "commit", "-qm", "c"]):
+        subprocess.run(["git", "-C", str(source), *words], **quiet)
+    subprocess.run(["git", "clone", "-q", "--bare", str(source), str(origin)], **quiet)
+    for name in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
+        subprocess.run(["git", "-C", str(origin), "config", name, "true"], **quiet)
+    sha = subprocess.run(["git", "-C", str(origin), "rev-parse", "HEAD"], **quiet).stdout.strip()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env |= {"PYTHONPATH": str(REPO / "benchmarks"), "GIT_CONFIG_COUNT": "1"}
+    env["GIT_CONFIG_KEY_0"] = f"url.file://{tmp_path}/remote/.insteadOf"
+    env["GIT_CONFIG_VALUE_0"] = "https://github.com/"
+    step = [sys.executable, "-B", "-c", machine.FETCH, "o/c", sha]
+    subprocess.run([*step, str(tmp_path / "work")], env=env, **quiet)
+    # a run has a copy of it and no way to any remote
+    shutil.copytree(tmp_path / "work", tmp_path / "copy")
+    shut = env | {"GIT_ALLOW_PROTOCOL": "none", "GIT_NO_LAZY_FETCH": "1"}
+    checkout = tmp_path / "copy/inferencex"
+    (checkout / "left-there").write_text("")
+    (checkout / "left-there").unlink()
+    said = subprocess.run(
+        ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"], env=shut, **quiet
+    )
+    assert said.stdout == ""
+    kept = (checkout / ".git").stat().st_ino
+    subprocess.run([*step, str(tmp_path / "copy")], env=shut, **quiet)
+    assert (checkout / ".git").stat().st_ino == kept
