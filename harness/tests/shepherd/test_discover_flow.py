@@ -245,6 +245,83 @@ def test_a_tree_that_is_not_at_the_pinned_commit_is_not_run(done, tmp_path):
     assert ran.returncode == 2 and "not at base_commit" in ran.stderr, ran.stderr[-2000:]
 
 
+def limited(done, tmp_path, **limits):
+    """The set-up of the finished run with other limits."""
+    shutil.copytree(done / "setup", tmp_path / "setup", symlinks=True)
+    config = tmp_path / "setup/flow.json"
+    said = json.loads(config.read_text())
+    said["limits"] |= limits
+    config.write_text(json.dumps(said))
+    return tmp_path
+
+
+def test_no_more_candidates_than_the_limit_are_taken_up(done, tmp_path):
+    place = limited(done, tmp_path, candidates=1)
+    rehearse(place)
+    assert candidate(place, KEPT) == ("kept", "")
+    assert candidate(place, GAINLESS) == ("not_tried", "over_candidate_limit")
+    # what is held back is asked anew at every start: with the first one out, the second takes its place, and back
+    rehearse(place, "--resume", "--redo", "triage", "--break", "triage:unknown")
+    assert candidate(place, KEPT) == ("cannot_judge", "unknown_contract")
+    assert candidate(place, GAINLESS) == ("rolled_back", "no_gain")
+    rehearse(place, "--resume", "--redo", "triage")
+    assert candidate(place, KEPT) == ("kept", "")
+    assert candidate(place, GAINLESS) == ("not_tried", "over_candidate_limit")
+
+
+def test_the_model_s_limit_stops_before_anyone_asks(done, tmp_path):
+    held = json.loads((done / "setup/flow.json").read_text())["limits"]["model"]
+    place = limited(done, tmp_path, model=held | {"output_tokens": 0})
+    rehearse(place, "--until", "discover", ends=1)
+    rows = stages(place)
+    assert (rows["discover"]["reason"], rows["discover"]["level"]) == ("limit_model_use", "chain")
+    assert "output_tokens" in rows["discover"]["error"]
+
+
+def test_what_was_asked_of_the_model_is_read_from_the_ledgers(tmp_path):
+    from discover.flow import engine, state
+
+    limits = {"requests": 10, "input_tokens": 100, "output_tokens": 50, "weighted_input_tokens": 80}
+    config = {"limits": {"model": limits}}
+    records = state.Records(tmp_path / "run")
+    context = engine.Context(records, config, {"rehearsal": False}, "r", "s", {})
+    for name, lines in (
+        ("a", ['{"requests": 1}', '{"requests": 4, "output_tokens": 20}', '{"requ']),
+        ("b/c", ['{"requests": 5, "output_tokens": -9, "input_tokens": "7"}']),
+    ):
+        (records.out / name).mkdir(parents=True)
+        (records.out / name / engine.LEDGER).write_text("\n".join(lines))
+    assert context.model_used() == {
+        "requests": 9,
+        "input_tokens": 0,
+        "output_tokens": 20,
+        "weighted_input_tokens": 0,
+    }
+    left = json.loads(context.model_budget(tmp_path).read_text())
+    assert (left["requests"], left["output_tokens"], set(left["weights"]) >= {"input_tokens"}) == (
+        1,
+        30,
+        True,
+    )
+    (records.out / "a" / engine.LEDGER).write_text('{"requests": 5}')
+    with pytest.raises(engine.Stop, match="limit_model_use"):
+        context.model_budget(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "limits, said",
+    [
+        ({"rounds": 2}, "limits.rounds"),
+        ({"candidates": 0}, "limits.candidates"),
+        ({"model": {"requests": 1}}, "limits.model"),
+    ],
+)
+def test_a_limit_that_cannot_be_held_is_refused(done, tmp_path, limits, said):
+    place = limited(done, tmp_path, **limits)
+    ran = flow("--rehearse", "--out", place / "run", "--setup", place / "setup")
+    assert ran.returncode == 2 and said in ran.stderr, ran.stderr[-2000:]
+
+
 def test_what_a_resumed_run_refuses(done, tmp_path):
     place = copy_of(done, tmp_path)
     assert "give --resume" in rehearse(place, ends=2).stderr

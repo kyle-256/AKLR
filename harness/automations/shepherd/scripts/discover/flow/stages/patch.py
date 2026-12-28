@@ -7,8 +7,9 @@ Outputs of a candidate that passed: "patch" (plugin.patch) for a route, "measure
 import importlib.util
 from pathlib import Path
 
-from discover.flow import rehearse
+from discover.flow import rehearse, state
 from discover.flow.interface import JUDGED, PASSED, ItemStage, Outcome, Stop
+from discover.flow.stages.analyse import SECTIONS
 
 CARD_PLAN = Path(__file__).resolve().parents[2] / "card/plan.py"
 
@@ -23,6 +24,17 @@ def scope_faults(tree, patch):
 
 class Patch(ItemStage):
     name, label, needs = "patch", "⑥", ("discover",)
+
+    def hold(self, context, items):
+        """No more than limits.candidates get a change written and go on to a card: the first of the ranked list, by
+        its sections and decode before prefill within one."""
+        found = state.read_json(context.output("discover", "candidates"))
+        order = [item for item in context.record("discover")[0]["candidates"] if item in items]
+        order.sort(key=lambda item: SECTIONS.index(found[item]["section"]))
+        limit = context.config["limits"]["candidates"]
+        said = f"{limit} candidates a run, and it is not among the first of them"
+        over = Outcome(JUDGED, "over_candidate_limit", "holding the run to its limit", said, "not_tried")
+        return dict.fromkeys(order[limit:], over)
 
     def run(self, context, out, items):
         if not context.rehearsal:

@@ -8,7 +8,7 @@ card/plan.py asks of a review record). A candidate of schema files alone passes 
 
 from discover import agents, provider
 from discover.flow import rehearse, reviewer, state
-from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome
+from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
 
 STEP = "the review"
 
@@ -49,7 +49,9 @@ class Review(ItemStage):
             if context.rehearsal:
                 answers, name = rehearse.review_answers(context, asked), "stand-in"
             else:
-                answers, name = reviewer.ask(asked, out), f"agent:{agents.MODEL}"
+                answers, name = reviewer.ask(asked, out, context.model_budget(out)), f"agent:{agents.MODEL}"
+        except reviewer.Spent as error:
+            raise Stop("limit_model_use", STEP, str(error)) from error
         except (RuntimeError, OSError, ValueError) as error:  # no answer was asked for: a resumed run asks
             return outcomes | {item: Outcome(FAILED, "not_asked", STEP, str(error)) for item in asked}
         for item, (digest, _) in asked.items():

@@ -12,6 +12,7 @@ import time
 import traceback
 from pathlib import Path
 
+from discover import endpoint
 from discover.flow import report, state
 from discover.flow.interface import DESTINATIONS, FAILED, JUDGED, PASSED, Outcome, Stop
 
@@ -69,6 +70,31 @@ class Context:
         """The table of an item stage: {item: its record}."""
         record, _ = self.record(name)
         return record["items"] if record else {}
+
+    def model_used(self):
+        """What the run has asked of the model, from the ledgers that whoever asked left below it: a run that was
+        killed is counted too."""
+        used = dict.fromkeys(self.config["limits"]["model"], 0)
+        for ledger in self.out.rglob(LEDGER):
+            if ledger.is_symlink() or not ledger.is_file():
+                continue
+            said = endpoint.spent_by(ledger)
+            for name in used:
+                if type(said.get(name)) in (int, float) and said[name] > 0:
+                    used[name] += said[name]
+        return used
+
+    def model_budget(self, directory):
+        """Write in ``directory`` a budget.json of what the run's limit leaves, for the program of a stage that asks a
+        model, and return its path. Stop where nothing is left."""
+        used = self.model_used()
+        left = {name: limit - used[name] for name, limit in self.config["limits"]["model"].items()}
+        if spent := sorted(name for name, value in left.items() if value <= 0):
+            said = f"the run's limit is used up: {', '.join(spent)}"
+            raise Stop("limit_model_use", "asking a model", said)
+        path = Path(directory) / "budget.json"
+        state.write_json(path, left | {"weights": state.read_json(endpoint.LIMITS)["weights"]})
+        return path
 
     @contextlib.contextmanager
     def machine(self, gpus, seconds):
@@ -202,6 +228,8 @@ class _Attempt:
         self.save()
 
 
+# what a program that asks a model appends what it has used to (discover.endpoint.Budget.keep)
+LEDGER = "model_use.jsonl"
 # all of an earlier stage's word on a candidate that a later one may read: not only the files, what it said with them
 READ = ("status", "destination", "reason", "outputs", "facts")
 
@@ -277,11 +305,13 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
     previous, _ = context.records.latest(index, stage)
     table = previous["items"] if previous and previous["format"] == stage.format else {}
     carried, todo, inputs = {}, [], {}
+    held = stage.hold(context, candidates)
     for item in candidates:
         inputs[item] = _inputs(context, stage, earlier, item)
         entry = table.get(item)
         asked = stage.name in redo or f"{stage.name}:{item}" in redo
-        if entry and entry["status"] in (PASSED, JUDGED) and entry["inputs"] == inputs[item] and not asked:
+        done = entry and entry["status"] in (PASSED, JUDGED) and entry["inputs"] == inputs[item] and not asked
+        if done and bool(entry.get("held")) == (item in held):
             carried[item] = entry
         else:
             todo.append(item)
@@ -293,7 +323,9 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
     number = attempt.record["attempt"]
     context.log(f"{stage.label} {stage.name}: attempt {number}, {len(todo)} to do, {len(carried)} kept")
     try:
-        outcomes = stage.run(context, attempt.directory, todo) if todo else {}
+        taken = [item for item in todo if item not in held]
+        outcomes = stage.run(context, attempt.directory, taken) if taken else {}
+        outcomes |= {item: held[item] for item in todo if item in held}
         for item in todo:
             outcome = _checked(outcomes.get(item), item)
             attempt.record["items"][item] = {
@@ -306,6 +338,7 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
                 "facts": outcome.facts,
                 "inputs": inputs[item],
                 "attempt": number,
+                "held": item in held,
             }
         attempt.passed()
     except Stop as stop:
@@ -382,5 +415,8 @@ def run(stages, context, fixed, resume=False, allow_new_programs=False, redo=(),
             candidates = record["candidates"]
         if stage.name == until:
             break
+    run = context.records.run()
+    run["used"]["model"] = context.model_used()
+    context.records.save_run(run)
     report.write(context.records, stages, ended, index + 1)
     return ended

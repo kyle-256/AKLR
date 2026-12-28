@@ -271,9 +271,14 @@ def read_answer(data, digest):
         return False, "the answer cannot be read"
 
 
-def ask(changes, out, minutes=20, parallel=5):
+class Spent(Exception):
+    """An agent was cut off at the run's limit: what was left of it is no answer."""
+
+
+def ask(changes, out, budget_file, minutes=20, parallel=5):
     """``{item: the bytes of the agent's review.json, or None}`` for ``{item: (digest, difference)}``, each asked of a
-    fresh agent confined as the other agents of this program are. Raises where an agent cannot be started."""
+    fresh agent confined as the other agents of this program are, within ``budget_file``. Raises where an agent cannot
+    be started, and Spent where the limit was reached."""
     if not (client := shutil.which("claude")):
         raise RuntimeError("the agents' client is not on this machine")
     os.environ.setdefault("DISCOVER_STAGE_PARENT", "/var/tmp")
@@ -283,7 +288,7 @@ def ask(changes, out, minutes=20, parallel=5):
         if fault := agents.startup_fault(stage, "claude"):
             raise RuntimeError(f"the agents' client does not start in its sandbox: {fault}")
         url, key, subscription = endpoint.credentials(os.environ)
-        budget = endpoint.Budget.of()
+        budget = endpoint.Budget.of(budget_file)
         budget.keep(out / "model_use.jsonl")
         socket = stage.root / "model.sock"
         server = endpoint.start_endpoint(socket, url, key, agents.MODEL, budget, subscription)
@@ -299,6 +304,8 @@ def ask(changes, out, minutes=20, parallel=5):
         )
         if unstarted := {i: r["not_started"] for i, r in records.items() if r.get("not_started")}:
             raise RuntimeError(f"agents that did not start: {unstarted}")
+        if budget.report()["refused"]:
+            raise Spent(f"the run's model limit was reached: {budget.report()['used']}")
         return {item: record["answer"] for item, record in records.items()}
     finally:
         if server:

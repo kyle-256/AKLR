@@ -155,6 +155,7 @@ def analyse(about, entry, out, args):
     argv += ["--nature", args.nature]
     argv += ["--compared", entry["compared"]] if entry.get("compared") else []
     argv += ["--replay", str(args.replay)] if args.replay else []
+    argv += ["--budget", str(args.budget)] if args.budget else []
     argv += [word for one in args.manual for word in ("--manual", one)]
     if run.main(argv):
         record = json.loads((out / "run/run_record.json").read_text())
@@ -339,6 +340,9 @@ def arguments(argv):
         help="the runner's configuration for taking new samples (new_sample.py); without it such a request is turned away",
     )
     parser.add_argument("--replay", type=Path, help="recorded answers to read instead of asking a model")
+    parser.add_argument(
+        "--budget", type=Path, help="what the analysis may spend of the model (run.py --budget)"
+    )
     parser.add_argument("--nature", default="assisted", choices=run.NATURES)
     parser.add_argument(
         "--manual", action="append", default=[], help="one thing a person did to this run, as who: what"

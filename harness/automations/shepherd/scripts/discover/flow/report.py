@@ -54,6 +54,8 @@ def markdown(said):
     lines = [f"# Run {said['ended']}", ""]
     used = said["used"]
     lines += [f"Machines started: {used['machine_starts']}. Card hours: {used['card_hours']:.2f}.", ""]
+    if model := used.get("model"):
+        lines += ["Model: " + ", ".join(f"{name} {value:.0f}" for name, value in model.items()) + ".", ""]
     lines += ["## Stages", "", "| Stage | Status | Attempt | Why it stopped |", "| --- | --- | --- | --- |"]
     for row in said["stages"]:
         why = f"{row['reason']} at {row['step']}" if row.get("reason") else ""

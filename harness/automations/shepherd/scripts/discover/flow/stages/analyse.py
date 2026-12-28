@@ -32,7 +32,7 @@ class Analyse(Stage):
         state.write_json(out / "plan.json", {"targets": [target]})
         state.write_json(out / "samples.json", {"samples": [entry]})
         argv = ["--plan", str(out / "plan.json"), "--samples", str(out / "samples.json")]
-        argv += ["--out", str(out / "job")]
+        argv += ["--out", str(out / "job"), "--budget", str(context.model_budget(out))]
         if context.rehearsal:
             with rehearse.answered(context, out) as extra:
                 code = job.main(argv + extra)

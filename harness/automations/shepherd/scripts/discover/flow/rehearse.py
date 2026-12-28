@@ -10,7 +10,7 @@ import contextlib
 import json
 from pathlib import Path
 
-from discover import job
+from discover import endpoint, job
 from discover.demo import answers
 from discover.flow import state
 from discover.flow.interface import JUDGED, PASSED, Outcome, Stop
@@ -72,7 +72,10 @@ def set_up(directory, tree, faults):
     }
     state.write_json(directory / "runner.json", runner)
     said = {"runner": "runner.json", "samples": "samples.json", "workload": WORKLOAD}
-    said |= {"concurrency": CONCURRENCY, "limits": {"machine_starts": 8, "card_hours": 100}}
+    model = state.read_json(endpoint.LIMITS)
+    del model["weights"]
+    limits = {"machine_starts": 8, "card_hours": 100, "candidates": 8, "rounds": 1, "model": model}
+    said |= {"concurrency": CONCURRENCY, "limits": limits}
     state.write_json(config, said)
     return config
 

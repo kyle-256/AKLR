@@ -15,6 +15,7 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from discover.flow import reviewer  # noqa: E402
+from discover.flow.interface import Stop  # noqa: E402
 from discover.flow.stages.review import Review  # noqa: E402
 
 PLUGIN = "aklr/plugins/sglang/route.py"
@@ -210,6 +211,9 @@ class Context:
     def output(self, stage, name, item):
         return self.patches[item]
 
+    def model_budget(self, directory):
+        return directory / "budget.json"
+
 
 def test_the_stage_asks_only_about_what_the_rules_let_through(tree, tmp_path, monkeypatch):
     fine = BASE + "\nK = 1\n"
@@ -225,7 +229,7 @@ def test_the_stage_asks_only_about_what_the_rules_let_through(tree, tmp_path, mo
     verdicts["undecided"] = {"wiring": "undecided", "numbers": "unchecked", "cause": ""}
     asked = {}
 
-    def ask(changes, out, **kwargs):
+    def ask(changes, out, budget_file, **kwargs):
         asked.update(changes)
         digests = {item: digest for item, (digest, _) in changes.items()}
         return {
@@ -253,13 +257,23 @@ def test_the_stage_asks_only_about_what_the_rules_let_through(tree, tmp_path, mo
 
 
 def test_an_agent_that_cannot_be_started_passes_nothing(tree, tmp_path, monkeypatch):
-    def ask(changes, out, **kwargs):
+    def ask(changes, out, budget_file, **kwargs):
         raise RuntimeError("no sandbox here")
 
     monkeypatch.setattr(reviewer, "ask", ask)
     patches = {"a": patch_of(tree, {PLUGIN: BASE + "\nK = 1\n"})}
     got = Review().run(Context(tree, patches, {"a": TAKEN}), tmp_path, ["a"])
     assert got["a"].status == "failed" and got["a"].reason == "not_asked"
+
+
+def test_an_agent_cut_off_at_the_limit_stops_the_run(tree, tmp_path, monkeypatch):
+    def ask(changes, out, budget_file):
+        raise reviewer.Spent("the run's model limit was reached")
+
+    monkeypatch.setattr(reviewer, "ask", ask)
+    patches = {"a": patch_of(tree, {PLUGIN: BASE + "\nK = 1\n"})}
+    with pytest.raises(Stop, match="limit_model_use"):
+        Review().run(Context(tree, patches, {"a": TAKEN}), tmp_path, ["a"])
 
 
 def test_the_agent_is_given_the_difference_and_nothing_else(tmp_path, monkeypatch):
@@ -280,8 +294,13 @@ def test_the_agent_is_given_the_difference_and_nothing_else(tmp_path, monkeypatc
             seen["shut"] = True
 
     class Budget:
+        refused = 0
+
         def keep(self, ledger):
             pass
+
+        def report(self):
+            return {"refused": self.refused, "used": {}}
 
     def run_agents(stage, prompts, socket, logs, name, seconds, parallel=5, given=()):
         seen.update(prompts=prompts, given=given, name=name)
@@ -291,10 +310,14 @@ def test_the_agent_is_given_the_difference_and_nothing_else(tmp_path, monkeypatc
     monkeypatch.setattr(reviewer.sandbox, "Stage", Stage)
     monkeypatch.setattr(reviewer.agents, "startup_fault", lambda stage, program: None)
     monkeypatch.setattr(reviewer.agents, "run_agents", run_agents)
-    monkeypatch.setattr(reviewer.endpoint.Budget, "of", staticmethod(lambda: Budget()))
+    given_budget = []
+    monkeypatch.setattr(
+        reviewer.endpoint.Budget, "of", staticmethod(lambda path: given_budget.append(path) or Budget())
+    )
     monkeypatch.setattr(reviewer.endpoint, "start_endpoint", lambda *args: Server())
-    assert reviewer.ask({"a": ("DIG", "+K = 1\n")}, tmp_path) == {"a": b"yes"}
+    assert reviewer.ask({"a": ("DIG", "+K = 1\n")}, tmp_path, "left.json") == {"a": b"yes"}
     assert seen["given"] == {"a": {"change.diff": b"+K = 1\n"}} and seen["name"] == "review.json"
+    assert given_budget == ["left.json"]
     assert "DIG" in seen["prompts"]["a"] and seen["shut"] and seen["removed"]
 
 
@@ -331,7 +354,7 @@ def test_the_card_planner_itself_takes_what_the_review_wrote(
 ):
     """The seam between ⑦+ and ⑧: the record is made by the review and judged by card/plan.py's own functions."""
 
-    def ask(changes, out, **kwargs):
+    def ask(changes, out, budget_file, **kwargs):
         return {item: answer(digest) for item, (digest, _) in changes.items()}
 
     monkeypatch.setattr(reviewer, "ask", ask)

@@ -16,7 +16,15 @@ from dataclasses import dataclass, field
 
 PASSED, JUDGED, FAILED = "passed", "judged", "failed"
 # where a judged candidate goes; "kept" is the last stage's word for one that passed everything
-DESTINATIONS = ("kept", "rolled_back", "cannot_judge", "waits_for_person", "kernel_target")
+DESTINATIONS = (
+    "kept",
+    "rolled_back",
+    "cannot_judge",
+    "waits_for_person",
+    "kernel_target",  # no kernel does it: one has to be written
+    "to_measure",  # a kernel does it and is not measured at this point, or never compared on two cores
+    "not_tried",  # over the run's limit of candidates
+)
 
 
 class Stop(Exception):
@@ -65,6 +73,11 @@ class Stage:
 
 class ItemStage(Stage):
     per_item = True
+
+    def hold(self, context, items):
+        """``{item: Outcome}`` for those of ``items``, all that reach this stage, that it does not take up at all. It
+        is asked at every start, so that nothing held back once stays held back by its record."""
+        return {}
 
     def run(self, context, out, items):
         """``{item: Outcome}`` for every one of ``items``."""

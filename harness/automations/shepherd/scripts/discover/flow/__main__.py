@@ -16,6 +16,7 @@ REPOSITORY = Path(__file__).resolve().parents[6]
 FAULT_IDLE = 4  # a rehearsal whose fault did not take effect
 GOAL = {"metric": "total_token_throughput", "repeats": 2, "max_noise": 0.05}
 METRICS = ("total_token_throughput", "p90_ttft_ms", "p90_tpot_ms")
+MODEL_LIMITS = ("requests", "input_tokens", "output_tokens", "weighted_input_tokens")
 
 
 def arguments(argv):
@@ -77,6 +78,15 @@ def load(path):
         wrong += [
             f"limits.{n}" for n in ("machine_starts", "card_hours") if type(limits[n]) not in (int, float)
         ]
+        wrong += (
+            [] if type(limits["candidates"]) is int and limits["candidates"] >= 1 else ["limits.candidates"]
+        )
+        model = limits["model"]
+        counted = type(model) is dict and set(model) == set(MODEL_LIMITS)
+        counted = counted and all(type(model[n]) is int and model[n] >= 0 for n in MODEL_LIMITS)
+        wrong += [] if counted else [f"limits.model (needs {', '.join(MODEL_LIMITS)})"]
+        # a second round would analyse a tree that holds generated patches, and analysing a tree imports it here
+        wrong += [] if limits["rounds"] == 1 else ["limits.rounds (this version runs one round)"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise engine.Refused(f"the configuration cannot be read: {type(error).__name__}: {error}") from error
     if wrong:
