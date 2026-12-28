@@ -189,6 +189,7 @@ def test_a_real_run_stops_at_once_where_a_later_stage_has_nothing_to_run_on(tmp_
     for runner, reason in (
         ({"programs": {"card": ["run"]}}, "check_not_configured"),
         ({"programs": {}, "check": check}, "not_connected"),
+        ({"programs": {"card": ["run"]}, "check": check, "limits_s": {"card": 900}}, "card_time_too_short"),
     ):
         with pytest.raises(Stop) as refused:  # nothing else of the context is read
             Preflight().run(SimpleNamespace(rehearsal=False, runner=runner), tmp_path)

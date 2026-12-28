@@ -7,6 +7,7 @@ from pathlib import Path
 from discover import intake, new_sample, registry
 from discover.flow import state
 from discover.flow.interface import Done, Stage, Stop
+from discover.flow.stages.card import AROUND_S, SECONDS
 from discover.flow.stages.patch import check_faults
 
 
@@ -38,6 +39,9 @@ def connected(runner):
     if not runner["programs"].get("card"):
         why = "the runner's configuration names no card program"
         raise Stop("not_connected", "reading the runner's programs", why)
+    if (seconds := (SECONDS | runner["limits_s"])["card"]) <= AROUND_S:
+        why = f"limits_s.card is {seconds} s, and {AROUND_S} s of it are not the card program's"
+        raise Stop("card_time_too_short", "reading the runner's limits", why)
 
 
 class Preflight(Stage):

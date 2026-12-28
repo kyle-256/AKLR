@@ -268,8 +268,10 @@ class Card(ItemStage):
                     bring(context.output(stage, name, item), directory / candidates[item][name], files)
         said = {"candidates": candidates, "sample": sample, "goal": context.config["goal"]}
         said["order"] = ranked(context, candidates) if candidates else []
-        # from its own start on, for what it has no time left for to be left out rather than cut off
-        said["limit_s"] = max(0, (SECONDS | context.runner["limits_s"])["card"] - AROUND_S)
+        # from its own start on, for what it has no time left for to be left out rather than cut off. ① stops a real run
+        # whose seconds leave the program none; a rehearsal's then says no limit
+        if (left := (SECONDS | context.runner["limits_s"])["card"] - AROUND_S) > 0:
+            said["limit_s"] = left
         said |= {name: context.config[name] for name in ("workload", "concurrency")}
         if measuring := [item for item, sent in candidates.items() if "measure_plan" in sent]:
             said["image_ref"] = context.runner["check"]["image_ref"]
