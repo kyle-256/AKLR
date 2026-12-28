@@ -31,6 +31,7 @@ environment:
 
 runs-on: aklr-shepherd
 timeout-minutes: 120
+max-ai-credits: 10000
 
 permissions:
   actions: read
