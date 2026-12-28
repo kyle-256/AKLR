@@ -347,6 +347,13 @@ class Evidence(harness.Sampling):
             said = vllm_statement(launched) | {"port": 30000 + start}
             said |= {"profiler_config": {"torch_profiler_dir": "/traces"}} if probes else {}
         lines = [f"[2026-12-27 00:00:00] {admission.SAID[self.framework]}{said!r}"]
+        if self.framework == "sglang":
+            # SGLang says at every start which graphs it captures, and lists their batch sizes; the synthetic sample
+            # holds the trace of the capture of the target's decode graph at one size
+            graph = "[2026-12-27 00:00:00] Capture target decode CUDA graph"
+            sizes = [self._synthetic().BATCH]
+            lines.append(f"{graph} begin. backend=full, num_tokens_per_req=1, avail mem=1.00 GB")
+            lines.append(f"{graph} end. bs={sizes}, elapsed=1.00 s, mem usage=1.00 GB, avail mem=1.00 GB.")
         if not (self.left_out == "timing lines" and not probes):
             lines += beside.server_lines(self.framework, RATE[self.framework]).splitlines()
         harness.write(path, "".join(f"{line}\n" for line in lines))

@@ -14,6 +14,8 @@ sample it returns. The runner's owner describes the runner in a file, never a re
 
 Optional: ``"stack_aiter": "<a checkout of the AITER that the tree's stack.json names>"``. A sample taken on the image's
 own AITER is listed with it, for the checker to tell what only that AITER keeps closed.
+``"registered": "<file>"``, too: the runner's own models beyond e2e.yaml's (benchmarks/workload/README.md). The plan
+holds the digest of what it takes from the file, and the sampling stops where the file gives something else by then.
 
 ``"rehearsal": true`` marks a runner that only tries the flow. The stand-ins (``fake``, discover/standins) are taken on
 such a runner and nowhere else, whatever it keeps is listed as made by stand-ins and every reply about it says that it
@@ -21,7 +23,13 @@ is a rehearsal, and neither kind of runner is answered with a sample the other k
 
 In a program's arguments {python}, {tree}, {plan}, {preflight_request}, {preflight}, {out} and {admission} stand for the
 interpreter, the checkout and the files of this run. ``capture`` runs on the machine and writes {out}/capture/;
-``admission`` writes {admission} and {out}/step_time.json. "preflight_request" may add to the preflight's request what
+``admission`` writes {admission}, {out}/step_time.json and {out}/admission_check.json. It reads what the machine sent
+back, so it runs apart (sandbox.apart): on a copy of out/new/, from which those three files alone come back, with no
+network and nothing of the job's environment but PYTHONPATH (with these scripts added). The copy takes directories,
+files and links (never followed), no more than COPY_BYTES a card, COPY_ENTRIES and COPY_DEPTH, within admission's time
+limit; plan.json, preflight.json and preflight_request.json are written again before it, as the machine writes there. It reads the tree, these scripts, what PYTHONPATH names and
+the files its command names by an absolute path; a runner that cannot make the sandbox keeps no new sample.
+"preflight_request" may add to the preflight's request what
 only the runner knows: inventory, sources, jit, hub, accepted_licenses. The dependency check of the tree and admission are
 
     preflight: ["{python}", "-B", "{tree}/benchmarks/workload/preflight.py", "check", "--request",
@@ -48,26 +56,36 @@ import argparse
 import json
 import os
 import re
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from discover import provider, registry, run, verdicts
+from discover import netns, provider, registry, run, sandbox, verdicts
 
 HERE = Path(__file__).resolve().parent
 LIMITS = {"total": 14400, "preflight": 900, "start": 1800, "capture": 10800, "admission": 900}
 PROGRAMS = ("preflight", "capture", "admission")
+# What admission writes into the directory of the run, beside its record.
+OF_ADMISSION = ("step_time.json", "admission_check.json")
+# The trace reader that admission's evidence check takes from beside these scripts.
+OP_CENSUS = HERE.parents[3] / "scripts/op_census"
+# What of the run's directory is copied for admission at most: the machine that sampled wrote it.
+COPY_BYTES = 8 << 30  # a card of the run
+COPY_ENTRIES = 200_000
+COPY_DEPTH = 64
 # What the runner may add to the preflight's request: where things are on it, and the licenses its owner accepted.
 OF_THE_RUNNER = ("inventory", "sources", "jit", "hub", "accepted_licenses")
 RESOLVE = """
 import json, sys
 from e2e_perf import model_config
+from utils.files import sha256_json
 from workload import definition
-said = definition.resolve(sys.argv[1], [int(sys.argv[2])])
+said = definition.resolve(sys.argv[1], [int(sys.argv[2])], *sys.argv[3:])  # a third: the runner's registration
 said["recipe_file"] = str(model_config.recipe_path(said))
+said["registered_sha256"] = sha256_json(said["registered"]) if "registered" in said else None
 said["switches"] = definition.switches(said["framework"]["id"], "enabled")
 print(json.dumps(said, default=str))
 """
@@ -91,7 +109,7 @@ class Stop(Exception):
 
 
 def write(path, said):
-    Path(path).write_text(json.dumps(said, indent=1))
+    provider.put(path, json.dumps(said, indent=1))
 
 
 def settings_of(path):
@@ -117,6 +135,12 @@ def settings_of(path):
         wrong += [] if isinstance(said["provider"], str) else ["provider"]
         wrong += [] if words(said["programs"].get("weights", ["none"])) else ["programs.weights"]
         wrong += [] if type(said["rehearsal"]) is bool else ["rehearsal"]
+        if "registered" in said:  # the runner's file of models e2e.yaml does not have
+            given = said["registered"]
+            if isinstance(given, str) and Path(given).is_file():
+                said["registered"] = str(Path(given).resolve())
+            else:
+                wrong.append("registered")
         if "stack_aiter" in said:
             given = said["stack_aiter"]
             if isinstance(given, str) and Path(given).is_dir():
@@ -124,8 +148,11 @@ def settings_of(path):
             else:
                 wrong.append("stack_aiter")
         accepted = said["preflight_request"].get("accepted_licenses", [])
-        # a list of names: in a string, or in anything else, "in" would take a part of a name for the whole
-        listed = isinstance(accepted, list) and all(isinstance(repo, str) for repo in accepted)
+        # a list of names and of records: in a string, or in anything else, "in" would take a part of a name for the whole
+        listed = isinstance(accepted, list) and all(
+            isinstance(one, str) or (isinstance(one, dict) and isinstance(one.get("repo"), str))
+            for one in accepted
+        )
         wrong += [] if listed else ["preflight_request.accepted_licenses"]
         stand_ins = ["provider"] if said["provider"] == "fake" else []
         stand_ins += [
@@ -182,6 +209,7 @@ def plan_of(request, settings):
             "plan", "The runner's AKLR checkout has uncommitted changes: its commit would not name it."
         )
     command = [sys.executable, "-B", "-c", RESOLVE, request["workload"], str(request["concurrency"])]
+    command += [settings["registered"]] if settings.get("registered") else []
     env = run.quiet_environment() | {"PYTHONPATH": str(Path(tree, "benchmarks"))}
     done = subprocess.run(command, capture_output=True, text=True, timeout=300, env=env, cwd=tree)
     if done.returncode:
@@ -199,8 +227,15 @@ def plan_of(request, settings):
         "commit": commit.stdout.strip(),
         "image": said["image"]["run"],
         "framework": {"name": said["framework"]["id"], "version": version_of(said["image"]["run"])},
-        "recipe_file": str(Path(said["recipe_file"]).relative_to(tree)),
+        # a registered model's recipe may be the runner's, outside the tree
+        "recipe_file": str(
+            Path(said["recipe_file"]).relative_to(tree)
+            if Path(said["recipe_file"]).is_relative_to(tree)
+            else said["recipe_file"]
+        ),
         "recipe_sha256": said["recipe_sha256"],
+        "registered": settings["registered"] if said["registered_sha256"] else None,
+        "registered_sha256": said["registered_sha256"],
         "aiter_stack": source,
         "switches": said["switches"],
         "gpus": said["recipe"]["gpus"],
@@ -240,6 +275,99 @@ def run_program(settings, name, values, log, seconds):
                 process.wait(timeout=30)
 
 
+def copy_file(name, at, size, target, until):
+    """The first ``size`` bytes of the file ``name`` of the directory open as ``at``, which is what it said it holds. A
+    link or anything else put in its place since is refused."""
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
+    with os.fdopen(descriptor, "rb") as read, open(target, "xb") as made:
+        if not stat.S_ISREG(os.fstat(read.fileno()).st_mode):
+            raise ValueError(f"{name} of the run's directory is no file any more")
+        while size and (block := read.read(min(size, 1 << 20))):
+            if time.monotonic() > until:
+                raise TimeoutError("the copy of the run's directory passed admission's time")
+            made.write(block)
+            size -= len(block)
+
+
+def copy_run(work, made, cards, until):
+    """Copy the run's directory for admission to read: directories, files, and links as the links they are. ValueError
+    for anything else and past the limits, which go by what the files say they hold: a file of holes counts in full.
+    TimeoutError past ``until``, of ``time.monotonic()``. Nothing is followed, and no depth is more than COPY_DEPTH."""
+
+    def cannot(error):
+        raise error
+
+    entries, size = 0, 0
+    made.mkdir()
+    for folder, folders, names, at in os.fwalk(work, onerror=cannot, follow_symlinks=False):
+        below = Path(folder).relative_to(work)
+        if len(below.parts) >= COPY_DEPTH and folders:
+            raise ValueError(f"the run's directory is more than {COPY_DEPTH} directories deep")
+        for name in [*folders, *names]:
+            if time.monotonic() > until:
+                raise TimeoutError("the copy of the run's directory passed admission's time")
+            entries += 1
+            if entries > COPY_ENTRIES:
+                raise ValueError(f"the run's directory holds more than {COPY_ENTRIES} files and directories")
+            held = os.stat(name, dir_fd=at, follow_symlinks=False)
+            if stat.S_ISDIR(held.st_mode):
+                (made / below / name).mkdir()
+            elif stat.S_ISLNK(held.st_mode):
+                (made / below / name).symlink_to(os.readlink(name, dir_fd=at))
+            elif stat.S_ISREG(held.st_mode):
+                size += held.st_size
+                if size > COPY_BYTES * cards:
+                    raise ValueError(f"the run's directory holds more than {COPY_BYTES * cards} bytes")
+                copy_file(name, at, held.st_size, made / below / name, until)
+            else:
+                raise ValueError(f"{name} of the run's directory is no file and no directory")
+
+
+def run_admission(settings, values, log, seconds, cards=1):
+    """run_program for admission, which parses what the machine sent back and so runs apart; see above. ``seconds``
+    covers the copy it reads too; ``cards``: those of the run."""
+    work = Path(values["out"])
+    until = time.monotonic() + seconds
+    searched = [str(Path(p).resolve()) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    named = [w for w in settings["programs"]["admission"] if os.path.isabs(w) and os.path.isfile(w)]
+    tree = Path(settings["tree"]).resolve()  # the runner's own checkout, never one a sample names
+    reads = [HERE.parent, OP_CENSUS, tree, *sandbox.git_places(tree), *searched, *named]
+    ran_at = []
+
+    def command(made):
+        ran_at.append(made)
+        copy_run(work, made, cards, until)
+        inside = {
+            key: made / Path(value).relative_to(work) if Path(value).is_relative_to(work) else value
+            for key, value in values.items()
+        }
+        return command_of(settings, "admission", inside)
+
+    # these scripts last, for ``-m``: a runner that is run from their directory names them nowhere
+    env = [("PYTHONPATH", os.pathsep.join([*searched, str(HERE.parent)]))]
+    brought = [Path(values["admission"]).name, *OF_ADMISSION]
+    try:
+        left = lambda: max(1.0, until - time.monotonic())
+        done = sandbox.apart(command, reads, work, left, env, only=brought)
+    except subprocess.TimeoutExpired as error:
+        provider.put(log, "".join(part for part in (error.output, error.stderr) if part))
+        return None, "passed its time limit", ""
+    except TimeoutError:
+        return None, "passed its time limit", ""
+    except (OSError, ValueError) as error:
+        return None, "could not be run apart", f"{type(error).__name__}: {error}"
+    provider.put(log, done.stdout + done.stderr)
+    # What the record and the check's report name of the copy is named in the run's own directory. Not the step time:
+    # the record holds its sum.
+    for name in (Path(values["admission"]).name, "admission_check.json"):
+        document = work / name
+        if document.is_file() and not document.is_symlink():
+            provider.put(document, document.read_bytes().replace(bytes(ran_at[0]), bytes(work)))
+    if done.returncode == netns.NOT_STARTED:
+        return None, "could not be started", done.stderr.strip()[-300:]
+    return done.returncode, "", ""
+
+
 def hold_to(stage, ran, fault, after=""):
     """Stop unless the program of ``stage`` ended with 0 and its document passes. ``ran`` is what run_program said,
     ``fault`` what verdicts.py said of the document, ``after`` what else to say outside the runner."""
@@ -256,14 +384,6 @@ def hold_to(stage, ran, fault, after=""):
     why = [f"stopped at the {stage}", f"exit code {code}", f"not met: {', '.join(named) or 'nothing listed'}"]
     why += [detail, ended, more]
     raise Stop(stage, f"{public} {after}".strip(), "; ".join(part for part in why if part))
-
-
-def clear(path):
-    """Nothing left of an earlier step where a program is to write its document."""
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink(missing_ok=True)
 
 
 def look_stop(failed, record, why):
@@ -401,6 +521,10 @@ def take(target, config, out, listed):
     if isinstance(answer, dict) and answer.get("stand_in") and not plan["stand_in"]:
         fault = (["stand-in"], "the preflight says it is a stand-in")
     hold_to("preflight", ran, fault)
+    # the machine writes in this directory too: what admission reads of the run's own is written again after it
+    own = {
+        name: (work / name).read_bytes() for name in ("plan.json", "preflight_request.json", "preflight.json")
+    }
     if unfit := verdicts.interface_stop(answer, plan, request["aiter_stack"]):
         raise Stop("preflight", *unfit)
     look = answer["weights"]["status"] in verdicts.WEIGHTS_UNSEEN
@@ -413,10 +537,14 @@ def take(target, config, out, listed):
 
     machine = sample_on_a_machine(settings, plan, work, deadline, values, look)
 
-    for path in (values["admission"], work / "step_time.json"):
-        clear(path)  # only admission writes these
+    for name, data in own.items():
+        provider.put(work / name, data)
+    for path in (values["admission"], work / "admission.log", *(work / name for name in OF_ADMISSION)):
+        provider.remove(path)  # only admission writes these
     seconds = min(plan["limits_s"]["admission"], deadline - time.time())
-    ran = run_program(settings, "admission", values, work / "admission.log", seconds)
+    ran = run_admission(settings, values, work / "admission.log", seconds, plan["gpus"])
+    if ran[0] is None:  # admission did not run to an end: nothing more of the directory is read
+        hold_to("admission", ran, None, machine)
     try:
         sums, step = registry.digest_of(work / "capture"), work / "step_time.json"
         of_step = verdicts.digest(step.read_bytes()) if step.is_file() and not step.is_symlink() else None
@@ -450,7 +578,10 @@ def main(argv=None):
     reap.add_argument("--machine", required=True, type=Path, help="the run's new/machine.json")
     args = parser.parse_args(argv)
     settings = settings_of(args.config)
-    record = json.loads(args.machine.read_text())
+    record = verdicts.read(args.machine)  # never through a link: the machine wrote in that directory
+    if not isinstance(record, dict):
+        print("There is no record of a machine to read there.")
+        return 1
     machines = provider.load(settings["provider"], settings.get("provider_settings", {}))
     provider.release(machines, record, args.machine)
     print(provider.said_of(record))

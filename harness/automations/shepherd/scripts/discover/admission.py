@@ -805,6 +805,9 @@ def served_processes(run):
 
 
 def capture_check(run):
+    said = verdicts.read(run.out / "capture/manifest.json")
+    if isinstance(said, dict) and (unchecked := said.get("graphs_unchecked")):
+        run.recorded["graphs_unchecked"] = unchecked  # what the sampling could not hold to the server's log
     aiter = served_aiter(run)
     run.recorded["aiter"] = aiter
     agreed(*aiter_account(run, aiter))

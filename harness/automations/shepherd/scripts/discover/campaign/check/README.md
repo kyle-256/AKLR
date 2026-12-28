@@ -31,6 +31,13 @@ An evidence pack may come from anyone.
 That a contract allows no error does not mean its output equals the native one bit for bit. Nothing here releases a
 kernel because of a contract's error bounds.
 
+For every question it lists, `check.py` records in `constants` the floors and epsilons (float literals below 1e-3 in
+magnitude, finfo's `tiny` and `eps`) that the function at the call site and the contract's reference reach through their
+calls (`constants.py`). Where they differ, or one side cannot be read, the question is held: a sample's shapes show
+neither, and random inputs seldom reach them. Branches of the function that the sampled calls did not take are not
+counted and are named in `not_run`: the sampled stacks say what the function called, and a branch that returned before
+that call was not entered. `same` and `none` do not show that the two agree, since compiled code is not read.
+
 ## Tests
 
 ```bash

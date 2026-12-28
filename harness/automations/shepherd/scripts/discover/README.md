@@ -175,11 +175,15 @@ a document of another shape, or one that does not name the files of this run by 
   `request_file_sha256` of the request this run wrote, and `weights.status` present, deferred or not_named. No machine is
   asked for otherwise. The check `interface` has to be there once, with `ok` true or false. Where the recipe serves on the
   image's AITER and its `ok` is false, the request has to say `aiter_stack: image`: the sampling keeps such a sample only where it does, and can
-  tell only after the server has run. Where it says they are present, `weights.repos` has to name each repository's licence, or the
-  runner's owner to have accepted it (`preflight_request.accepted_licenses`). Where the weights were deferred or not
-  named, the runner's `weights` program looks for them on the machine before anything is sampled. It prints what
-  `preflight.py weights` prints, and sampling goes on only where it ends with 0 and each repository's line names a licence
-  or the owner accepted the repository. A refusal for the licence, by the check's document or by the look, is said to be
+  tell only after the server has run. Where it says they are present, the preflight has to say for each
+  repository what admitted its weights (`admitted`), with a licence name in `license`, or `accepted by the request`,
+  which counts only where the runner has a record `{repo, revision, license_sha256}` for that repository
+  (`preflight_request.accepted_licenses`); the preflight prints the record to add. A bare repository name accepts
+  nothing, and a tree whose preflight does not say what admitted the weights is older than this rule and takes none. A
+  licence is read as identifiers with commas between them (`mit`, `apache-2.0, mit`), none of them a word such as
+  `other`, `unknown` or `null`. Where the weights were deferred or not named, the runner's `weights` program looks for
+  them on the machine before anything is sampled; it prints what `preflight.py weights` prints, and sampling goes on only
+  where it ends with 0 and each repository's line is taken by the same rules. A refusal for the licence, by the check's document or by the look, is said to be
   the licence's. A licence is read as identifiers with commas between them (`mit`, `apache-2.0, mit`), none of them a
   word such as `other`, `unknown` or `null`; written any other way it is not read.
 - Admission (`sample-admission/1`): `verdict` pass; the checks `sample_present`, `baseline_present`, `capture_check`,
@@ -205,6 +209,11 @@ after its sums have been taken again (a sample changed since it was sealed stops
 at), and only while its sealed admission record still holds every check listed now: one that does not is passed over,
 and the reply names what it lacks. A sample asked for by its id is held to the same.
 
+**A model e2e.yaml does not have** is sampled where the runner registers it: `"registered": "<file>"` in the
+configuration names the runner's own file of such models (`benchmarks/workload/README.md`). The plan holds the digest of
+what it took from the file, the sampling stops where the file gives something else by then, the sample holds that record
+and the recipe (`capture/registered/`), and a kept sample is used again only for a plan of the same digest.
+
 **A rehearsal** is marked in the runner's configuration, `"rehearsal": true`. The stand-ins (`fake`, `standins/`) are
 taken on such a runner and nowhere else, a document that says `stand_in` passes nowhere else, and neither kind of runner
 is answered with a sample the other kept. Every reply about a rehearsal or about a sample that stand-ins made says so.
@@ -229,6 +238,14 @@ not read. This needs a process record that states rank and cards. A plan with da
 stages, is not sampled: replicas repeat the ranks, and their graph captures and those of pipeline stages take each
 other's file names. On one card nothing of this is asked. `capture_run.json` lists what each model process said under
 `model_processes`.
+What every rank lacks alike is found against the server's arguments and log, for SGLang, on any number of cards. A
+server whose arguments say it replays decode steps from graphs has to have traces of their capture. Each kind of graph
+its log says it captured (`Capture ... CUDA graph begin` and `end`, in either case, and `Capture single-CG draft extend`)
+has to have a trace at every batch size the log lists, and both attention graphs where the log or a trace's name says
+there are two. What cannot be read is refused: the arguments, a kind the check does not know, a kind whose batch sizes
+should be listed and are not (the extend of a draft of several layers lists none). A capture moved aside for want of its stacks is not lacked, and prefill graphs, whose
+capture SGLang does not trace, are not asked for. A profile that fails this stops the run at `versions`, before the
+baseline.
 
 With `--warm-cache <directory>`, a directory later samplings reach too, what an earlier one compiled is put into the
 cache directory before a server starts, and what this one compiles is saved there (`warm_cache.py`). An entry is used
@@ -245,6 +262,14 @@ built again although restored. One left alone was read from the entry, or no ser
 
 A restore that fails half way takes back what it had put in place, or names what it could not. The directory is trusted
 as the tree is: what it holds is loaded. None of this fails a sampling.
+
+With `--dispatch-records`, off by default, the sample also says what AKLR dispatched (`dispatch_records.py`): both
+servers run with `AKLR_TRACE=op`, and the profiled one with `AKLR_EXPORT`, whose call records go to
+`capture/call_records/`. It stays off where a plugin the server loads reads `AKLR_EXPORT` (vLLM's do), or where the
+sampled tree's `workload` does not take the switches. A route could still take another path while exporting, so the two
+servers' dispatch lines are compared by contract and scenario: where they differ the records are left out of the sample,
+and where they cannot be compared they are kept and marked `unchecked`. The manifest says all of it under
+`dispatch_records`, and the step-time record what the logging takes of a step.
 
 A run that stops keeps what it had sampled in `unpassed/`, with the step and the reason in `unpassed/stopped.json`; it
 is no sample, and past 2 GiB for each card of the run (so up to 16 GiB under `<out>` on eight cards) the logs and
@@ -353,6 +378,13 @@ commit of the run. The command is read from that branch too, so it works once th
   machine lets none be mounted (a container that masks `/proc`, or a security profile that forbids mounting) it has no
   `/proc` but the list of processors; `run_record.json` says which it was (`sandbox`, `own_proc`). Do not take that for a security boundary: use a runner on which anyone who can write to the repository
   may run code.
+- Where the job is root, an agent's session keyring is joined before the change of user, so it is counted against root:
+  a machine on which `nobody` holds as many kernel keys as it may still starts its agents. A sandbox starts with a
+  keyring that is new and empty; where the machine refuses the calls on keyrings, it starts only if the starter's
+  cannot be read either.
+- A sandbox is given no card and reads nothing of `/sys`. A ROCm build of torch in it answers that there is no card,
+  so a test that skips without one skips: `ROCPROFILER_REGISTER_ENABLED=0` is set, for otherwise the question reads the
+  cards' topology there and aborts the process.
 - A sandbox that is ended from outside, by its time limit or by the job's death, leaves processes without a parent. A
   reaper above each sandbox (`reaper.py`) collects them, so that a runner whose first process collects nothing does not
   fill up with them and their kernel keys. Where the job itself is killed, the reaper and the watcher (`watch.py`) are
@@ -360,7 +392,11 @@ commit of the run. The command is read from that branch too, so it works once th
   the reason, in the run's record.
 - **The job's own programs run apart**: the evidence pack, the contract index, the merge, the confirmation, the ranking
   and the overview reach no network, get nothing of the job's environment, read what they are given and write a directory
-  of their own. **Admission of a new sample does not**: it reads the sample's traces on the runner, unconfined.
+  of their own. **Admission of a new sample runs apart too**, on a copy of the run's directory: its record, the step
+  time and the check's report alone come back. It also reads the tree and the files its command names by an absolute
+  path, and a runner on which the sandbox cannot be made keeps no new sample. The machine that sampled writes in that
+  directory, so the copy takes directories, plain files and links (never followed), up to 8 GiB a card, 200,000 entries
+  and 64 levels, within admission's time limit; what is past a limit is not admitted.
 - A pack records the paths of its traces and sources. They are copied into what the agents read only where they lie
   below the sample's directory or a source directory given on the command line; anything else stops the run.
 - The agents read the text of a sample: its traces and source files. Run only samples you trust.
@@ -377,6 +413,7 @@ commit of the run. The command is read from that branch too, so it works once th
 | `new_sample.py`, `registry.py`, `verdicts.py`, `weights_first.py` | taking a new sample, keeping it, and what it has to show |
 | `capture.py` | sampling on the machine |
 | `warm_cache.py` | what one sampling compiled, kept for the next |
+| `dispatch_records.py` | what AKLR dispatched in the two servers of a sample, where asked |
 | `admission.py`, `gates.py` | holding a new sample to its checks, the two against its baseline among them |
 | `provider.py`, `fake_machine.py`, `standins/` | the machine a sample is taken on, and what rehearses it |
 | `rehearsal.py` | who may start a rehearsal on an issue, and its reply's markers and labels |

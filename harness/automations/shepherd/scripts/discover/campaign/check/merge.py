@@ -293,6 +293,31 @@ def direct_items(pack):
     ]
 
 
+def constants_line(one):
+    """What of the small constants of an entry's two sides a person has to know, or None where they were not asked
+    for. That none differ is said too: it is not that the two sides agree."""
+    said = one.get("constants") or {}
+    skipped = (
+        f". Not counted, as the sampled calls did not take them: {', '.join(said['not_run'])}; a route has to hand "
+        "such calls back"
+        if said.get("not_run")
+        else ""
+    )
+    if said.get("status") == "unchecked":
+        return f"- ⚠ Constants not compared: {said.get('why')}"
+    if said.get("status") in check.constants.NOTHING_OPEN:
+        return (
+            "- Constants: none differ in what was read; compiled code is not read, so this does not show that the two "
+            f"sides agree{skipped}"
+        )
+    if said.get("status") != "differ":
+        return None
+    sides = []
+    for title, key, held in (("native", "native_only", "native"), ("contract", "contract_only", "reference")):
+        sides += [f"{title} only {value} (`{said[held][value][0]}`)" for value in said[key]]
+    return f"- ⚠ Constants differ: {'; '.join(sides)}{skipped}"
+
+
 def lines_of(question):
     """A takeable question for a person."""
     out = [f"#### {question['id']} · {question['share']:.1%} · {NAMES[question['verdict']]}"]
@@ -317,6 +342,8 @@ def lines_of(question):
         if one.get("declines"):
             said = one["declines"]
             out.append(f"- Declining condition: `{said['file']}:{said['line']}` `{said['source']}`")
+        if said := constants_line(one):
+            out.append(said)
         if one.get("after_wiring_note"):
             out.append(f"- Served as soon as it is wired: {one['after_wiring']} ({one['after_wiring_note']})")
         if one.get("params_do_not_bind"):

@@ -10,7 +10,14 @@ import importlib.util
 import json
 import math
 import re
+import sys
 from pathlib import Path
+
+try:
+    from . import preflight_license as licensing
+except ImportError:  # run as a file
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import preflight_license as licensing
 
 NAME = re.compile(r"[A-Za-z0-9][\w.-]*(/[A-Za-z0-9][\w.-]*)?")
 REVISION = re.compile(r"\w[\w.-]*")
@@ -289,9 +296,10 @@ def strings_of(value: str, below: list[str]) -> list[str] | None:
 
 
 def model_card(path: Path) -> dict | None:
-    """{"license", "gated": [keys]} from the front matter of a snapshot's README.md; None without one. "license" is
-    None unless the front matter is closed, `license` and `license_name` are written in a form read here and each once
-    or alike, and one of their names is a license identifier."""
+    """{"license", "stated", "gated": [keys]} from the front matter of a snapshot's README.md; None without one.
+    "license" is None, and "stated" empty, unless the front matter is closed and `license` and `license_name` are written
+    in a form read here and each once or alike. "stated" is every value the two give, lowercase; "license" the license
+    identifiers among them, `license_name`'s before `license`'s, or None where there is none."""
     card = path / "README.md"
     if not card.is_file():
         return None
@@ -325,10 +333,11 @@ def model_card(path: Path) -> dict | None:
                 if LICENSE_ID.fullmatch(name) and name.lower() not in NOT_A_LICENSE
             ]
     gated = sorted({key for key, _, _ in entries if key.startswith("extra_gated_")})
-    return {"license": ", ".join(names) or None, "gated": gated}
+    stated = [name.lower() for values in said.values() for name in values] if readable else []
+    return {"license": ", ".join(names) or None, "stated": list(dict.fromkeys(stated)), "gated": gated}
 
 
-def look(weight: dict, hub: Path | None, accepted: set) -> dict:
+def look(weight: dict, hub: Path | None, accepted: list) -> dict:
     """One repository (or local directory) in the cache: present, missing, restricted or deferred."""
     repo, revision = weight["repo"], weight["revision"]
     entry = weight | {"resolved": None, "license": None}
@@ -356,34 +365,30 @@ def look(weight: dict, hub: Path | None, accepted: set) -> dict:
         more = f"; and {len(lacking) - 3} more" if len(lacking) > 3 else ""
         return entry | {"status": "missing", "why": f"{path.name[:12]}: {'; '.join(lacking[:3])}{more}"}
     try:
-        card = model_card(path) or {"license": None, "gated": []}
+        card = model_card(path) or {"license": None, "stated": [], "gated": []}
     except UNREADABLE as error:
         return entry | {"status": "missing", "why": f"the model card cannot be read ({error})"}
     entry["license"] = card["license"]
+    basis, why, terms = licensing.admit(path, card, repo, entry["resolved"], accepted)
+    entry |= {"admitted": basis, "license_sha256": terms}
     said = f"{'directory' if local else 'snapshot'} {path.name[:12]}"
     if not local and not revision:
         said += ", no pinned revision: this is what the server takes now"
     said += "".join(f", {note}" for note in notes)
+    said += f", admitted: {basis}" if basis else ""
+    # last among the facts: a reader of the printed line takes what follows ", license " for the names
     said += f", license {card['license']}" if card["license"] else ", the cache names no license"
-    if repo not in accepted:
-        if card["gated"]:
-            gated = f"its model card gates access ({', '.join(card['gated'])})"
-            return entry | {
-                "status": "restricted",
-                "why": f"{said}; {gated} and the request does not accept it",
-            }
-        if not card["license"]:
-            unknown = "the license is not verified and the request does not accept it"
-            return entry | {"status": "restricted", "why": f"{said}; {unknown}"}
+    if not basis:
+        return entry | {"status": "restricted", "why": f"{said}; {why}"}
     return entry | {"status": "present", "why": said}
 
 
 def judge(wanted: list[dict], hub: Path | None, accepted=()) -> dict:
     """{"status", "repos", "checked"}. The status: "missing" or "restricted" (stop), "deferred" (look again where the cache
     is), "not_named" (the request names no model, whatever else was found) or "present"."""
-    # only a list of names accepts anything: a string would be matched letter by letter
-    listed = accepted if isinstance(accepted, (list, tuple, set, frozenset)) else ()
-    repos = [look(weight, hub, {name for name in listed if isinstance(name, str)}) for weight in wanted]
+    # only a list accepts anything: in a string, "in" would take a part of a name for the whole
+    listed = list(accepted) if isinstance(accepted, (list, tuple, set, frozenset)) else []
+    repos = [look(weight, hub, listed) for weight in wanted]
     status = next(
         (s for s in ("missing", "restricted", "deferred") if any(r["status"] == s for r in repos)), None
     )

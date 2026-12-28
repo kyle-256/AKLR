@@ -12,6 +12,7 @@ twice on one server, once for its kernel times without Python stacks and once fo
 import bisect
 import collections
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -74,6 +75,31 @@ class Sample:
     eager: dict | None = (
         None  # {"windows": {(phase, kind): the manifest's used window}, "prefill": its request record}
     )
+
+
+def kernel_hashes(tree):
+    """{the hash AKLR names a kernel package by: a schema that holds the kernel}, of committed and measured schemas."""
+    out = {}
+    for base in (tree / "aklr", tree / "measured" / "schemas" / "aklr"):
+        for path in base.rglob("*.json"):
+            if "impls" not in path.parts:
+                continue
+            try:
+                kernel = json.loads(path.read_text()).get("kernel") or {}
+                sources = [
+                    [s["path"], s["content"] if "content" in s else (path.parent / s["path"]).read_text()]
+                    for s in kernel["sources"]
+                ]
+                text = json.dumps(
+                    {"entry_point": kernel["entry_point"], "sources": sources},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            out[hashlib.sha256(text.encode()).hexdigest()[:16]] = str(path.relative_to(tree))
+    return out
 
 
 def inside(root, name):

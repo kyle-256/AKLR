@@ -84,17 +84,43 @@ def names_a_licence(said):
     return all(LICENCE_ID.fullmatch(name) and name.lower() not in NOT_A_LICENCE for name in names)
 
 
+# what preflight.py says admitted a repository's weights where a record of the request's accepted_licenses did
+BY_RECORD = "accepted by the request"
+
+
+def recorded(accepted):
+    """The repositories ``accepted`` has a record {"repo", "revision", "license_sha256"} for. What a record says is the
+    preflight's to hold against the snapshot; a bare name accepts nothing."""
+    return {one.get("repo") for one in accepted if isinstance(one, dict)}
+
+
+def licence_taken(admitted, licence, repo, records):
+    """Whether what the preflight says of weights that are there takes them: what admitted them, the licence the model
+    card names and ``records`` (``recorded``). A preflight that does not say what admitted them judged by an older
+    rule, and takes nothing."""
+    if not admitted:
+        return False
+    if admitted == BY_RECORD:
+        return repo in records
+    return names_a_licence(licence)
+
+
 def licence_faults(weights, accepted):
-    """What keeps weights the preflight says are there from being taken: each repository has to name its licence, or be
-    one the runner's owner accepted."""
+    """What keeps weights the preflight says are there from being taken: the preflight has to say of each repository
+    what admitted it (``licence_taken``)."""
     repos = weights.get("repos")
     if not isinstance(repos, list) or not repos or not all(isinstance(repo, dict) for repo in repos):
         return ["it says the weights are there and lists none"]
-    return [
-        f"the licence of {shown(repo.get('repo'))} was not read"
-        for repo in repos
-        if not names_a_licence(repo.get("license")) and repo.get("repo") not in accepted
-    ]
+    records, faults = recorded(accepted), []
+    for repo in repos:
+        if "admitted" not in repo:
+            faults.append(
+                f"the preflight of this tree does not say what admitted {shown(repo.get('repo'))}: it is older than "
+                "the licence rule"
+            )
+        elif not licence_taken(repo["admitted"], repo.get("license"), repo.get("repo"), records):
+            faults.append(f"the licence of {shown(repo.get('repo'))} was not read")
+    return faults
 
 
 def refused(named, problems, otherwise):

@@ -43,6 +43,9 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--workload", required=True, help="<model>/<target>/<framework>/<workload>")
         command.add_argument("--concurrency", type=concurrencies, help="comma-separated; default all defined")
         command.add_argument(
+            "--registered", type=Path, help="the runner's file of models e2e.yaml does not have (README.md)"
+        )
+        command.add_argument(
             "--version",
             type=Path,
             action="append",
@@ -55,6 +58,12 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--out", type=Path, required=True, help="a fresh directory")
             command.add_argument("--work", type=Path, help="default <out>/work")
             command.add_argument("--hub", type=Path, default=os.environ.get("HF_HUB_CACHE"))
+        if name in ("measure", "profile"):
+            command.add_argument(
+                "--trace-dispatch",
+                action="store_true",
+                help="run the servers with AKLR_TRACE=op: a line in the server's log for each distinct dispatch",
+            )
         if name == "measure":
             command.add_argument("--repeats", type=positive_int, default=1, help="of every version")
         if name == "profile":
@@ -72,6 +81,11 @@ def parser() -> argparse.ArgumentParser:
                 help="also record what AKLR's routes read (route_probe/); it costs speed where it records",
             )
             command.add_argument(
+                "--call-records",
+                action="store_true",
+                help="run the server with AKLR_EXPORT into <out>/call_records; a route may take another path then",
+            )
+            command.add_argument(
                 "--keep-sources",
                 action="store_true",
                 help="keep what a reader of the traces needs of the server: the engine's and AITER's Python files "
@@ -82,6 +96,21 @@ def parser() -> argparse.ArgumentParser:
                 type=positive_int,
                 default=profile.WAVES_BEFORE_WINDOW,
                 help="waves of requests into the point before the first window opens (default: %(default)s)",
+            )
+            command.add_argument(
+                "--capture-stacks",
+                choices=("thread", "torch"),
+                default="thread",
+                help="SGLang: who records the Python stacks of the graphs' capture, the capturing thread alone "
+                "(stack_probe/) or torch's tracer, as the engine asks, which before torch 2.12 can fault the "
+                "server (default: %(default)s)",
+            )
+            command.add_argument(
+                "--prefill-capture-seconds",
+                type=positive_int,
+                default=profile.PREFILL_CAPTURE_SECONDS,
+                help="SGLang: the profiler's time for the prefill graphs of each of the target and the draft model, "
+                "the largest buckets first; the server starts later by it (default: %(default)s)",
             )
     return root
 
@@ -95,7 +124,7 @@ def show(args: argparse.Namespace, plan: dict, versions: list, grant: dict) -> N
     launches = launches or {"A": resolve_launch(plan, {}, grant, {})}
     shown = {
         "workload": args.workload,
-        "definition": {key: value for key, value in plan.items() if key != "recipe"},
+        "definition": {key: value for key, value in plan.items() if key not in ("recipe", "registered")},
         "notes": plan["recipe"].get("notes"),
         "launch": launches["A"],
         **({"launch_b": launches["B"]} if "B" in launches else {}),
@@ -107,7 +136,7 @@ def show(args: argparse.Namespace, plan: dict, versions: list, grant: dict) -> N
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        plan = resolve(args.workload, args.concurrency)
+        plan = resolve(args.workload, args.concurrency, args.registered)
         grant = load_grant(args.grant)
         if len(args.version) > (1 if args.command == "profile" else 2):
             raise Refused(f"{args.command} takes fewer versions than {len(args.version)}")
@@ -124,6 +153,12 @@ def main(argv: list[str] | None = None) -> int:
         session = Session(args.command, args.workload, plan, versions, grant, out, work)
         if args.command == "profile" and plan["framework"]["id"] == "vllm":
             profile_vllm.check_launch(session.launches["A"]["command"])
+        if getattr(args, "trace_dispatch", False):
+            session.extra_env["AKLR_TRACE"] = "op"
+        if getattr(args, "call_records", False):
+            session.extra_env |= {"AKLR_EXPORT": "1", "AKLR_EXPORT_DIR": str(out / "call_records")}
+        if session.extra_env:
+            session.results["extra_env"] = session.extra_env
     except (Refused, ConfigError, OSError, ValueError, KeyError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return EXIT_CODES["refused"]
@@ -145,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.timing_only,
                 args.route_record,
                 args.keep_sources,
+                args.capture_stacks,
+                args.prefill_capture_seconds,
             )
         ),
         "served": served.run,

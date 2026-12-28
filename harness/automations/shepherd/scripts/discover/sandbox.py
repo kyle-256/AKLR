@@ -7,9 +7,11 @@ kernel/sandbox.py confines a coding agent and the kernels it wrote; this differs
   and /dev/null can be opened where it belongs to nobody and a user namespace would not reach it;
 - it has a network namespace of its own with loopback only, and can make no unix socket (netns.py): the model, a
   unix socket (endpoint.py), is reached through a relay on that loopback;
-- it cannot use the kernel's keyrings;
+- it cannot use the kernel's keyrings; where the job is root, the one it is given is counted against root, not against
+  its user (netns.py);
 - of /dev it has only the null and random devices, and it has an IPC namespace of its own: it shares no memory or
   message queue with the machine's processes;
+- of /etc it reads a few named files (SYSTEM), and of /sys nothing;
 - the only /proc it can list is one of its own, which shows its own processes (own_proc). Where the machine does not
   let one be mounted it has no /proc but the list of processors, and a command that needs more does not run;
 - it starts from an environment built here, not from the job's with names taken out;
@@ -27,6 +29,7 @@ already known can be asked whether it exists, but no file outside can be read an
 
 import contextlib
 import functools
+import glob
 import os
 import shutil
 import signal
@@ -39,8 +42,24 @@ from pathlib import Path
 
 NOBODY = 65534
 PORT = 8080  # of the sandbox's own loopback
-# Not /opt: an interpreter kept there is added by its own prefix. Not the machine's /proc: see own_proc().
-SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/sys")
+# Not /opt: an interpreter kept there is added by its own prefix. Not the machine's /proc: see own_proc(). Not /sys, and of
+# /etc only what is asked for below: it holds the machine's own secrets, and a program that stays the job's user reads
+# what that user can. What a machine does not have is passed over.
+SYSTEM = (
+    *("/usr", "/bin", "/sbin", "/lib", "/lib64"),
+    "/etc/ld.so.cache",  # where the loader finds libraries
+    *("/etc/passwd", "/etc/group", "/etc/nsswitch.conf"),  # who the user is
+    "/etc/hosts",  # what localhost resolves to
+    "/etc/localtime",
+    "/etc/gitconfig",  # which checkouts git takes to be safe
+    *(
+        "/etc/profile",
+        "/etc/profile.d",
+        "/etc/bash.bashrc",
+    ),  # the agent's shell, which complains if it cannot
+    "/etc/claude-code",  # what an organisation sets for the agent's client
+    *sorted(glob.glob("/etc/python3*")),  # an interpreter's sitecustomize, where it is kept there
+)
 NAMESPACES = ("unshare", "--user", "--map-root-user", "--net", "--ipc", "--pid", "--fork", "--kill-child")
 OWN_PROC = ("--mount", "--mount-proc")
 MAPPING = ("--user", "--map-root-user")
@@ -50,6 +69,9 @@ LANDLOCK = HERE.parent / "kernel" / "landlock.py"
 GRACE = 30
 # more than any program of the job's hands back: a sample's pack is some hundreds of files and some 100 MB
 MADE_FILES, MADE_BYTES = 100_000, 4 << 30
+# No card is asked for in a sandbox, and /sys is not given: a ROCm build of torch there has to answer that there is none.
+# With the profiler's registration on, its first question reads the cards' topology in /sys and aborts the process.
+NO_CARD = {"HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": "", "ROCPROFILER_REGISTER_ENABLED": "0"}
 
 
 class Stage:
@@ -144,8 +166,7 @@ def environment(stage, directory, extra=()):
         "TMPDIR": str(home / "tmp"),
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "HIP_VISIBLE_DEVICES": "",
-        "CUDA_VISIBLE_DEVICES": "",
+        **NO_CARD,
         "OMP_NUM_THREADS": "2",
         **dict(extra),
     }
@@ -196,16 +217,12 @@ def argv(stage, directory, socket_path, command):
     readable += ["/proc"] if mounted else []
     namespaces = [*NAMESPACES, *(OWN_PROC if mounted else ())]
     # -I: nothing the agent wrote is on the launcher's path while it is not confined yet.
-    launcher = [
-        sys.executable,
-        "-I",
-        stage.tools / "netns.py",
-        stage.tools / "landlock.py",
-        socket_path,
-        PORT,
-    ]
-    confined = [":".join(readable), directory, *command]
-    return [str(a) for a in reaped([*as_user(), *namespaces, "--", *launcher, *confined])]
+    started = [*as_user(), *namespaces, "--", sys.executable, "-I", stage.tools / "netns.py"]
+    if os.getuid() == 0:
+        # the session keyring is joined as root, before the change of user (netns.py)
+        started = [sys.executable, "-I", HERE / "netns.py", "--new-keyring", len(started), *started]
+    confined = [stage.tools / "landlock.py", socket_path, PORT, ":".join(readable), directory, *command]
+    return [str(a) for a in reaped([*started, *confined])]
 
 
 def run(stage, directory, socket_path, command, env, stdin_text, stdout_path, seconds):
@@ -281,8 +298,7 @@ def job_environment(place, extra=()):
         "TMPDIR": str(home / "tmp"),
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "HIP_VISIBLE_DEVICES": "",
-        "CUDA_VISIBLE_DEVICES": "",
+        **NO_CARD,
         "GIT_NO_LAZY_FETCH": "1",
         **{name: os.environ[name] for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS") if name in os.environ},
         **dict(extra),
@@ -330,15 +346,33 @@ def publish(made, target):
     copy(Path(made), Path(target))
 
 
-def apart(command, reads, target, seconds, env=()):
+def bring(made, target, names):
+    """publish, for the files ``names`` directly below ``made``. ValueError where ``made`` is no directory any more, or
+    what has one of the names is no file."""
+    if not stat.S_ISDIR(os.lstat(made).st_mode):
+        raise ValueError("the program replaced the directory it was to write in")
+    for name in names:
+        if os.path.lexists(made / name):
+            if not stat.S_ISREG(os.lstat(made / name).st_mode):
+                raise ValueError(f"the program left something else than a file as {name}")
+            publish(made / name, target / name)
+
+
+def apart(command, reads, target, seconds, env=(), only=()):
     """Run one of the job's programs apart, to its end. ``command(made)`` is its command line with its output at
     ``made``; what it left there is copied to ``target``, whatever its exit code. ``target`` is absent or an empty
     directory, or ValueError before anything runs: what a program makes is written once, and ``made`` is new each time,
     so the program's own check of that sees nothing. ``reads``: the directories and files it may read. Returns as
     ``subprocess.run`` does with its text captured; where the program names ``made``, which is gone by then, the text
-    names ``target``."""
+    names ``target``. Past ``seconds``, the TimeoutExpired raised carries what had been said.
+
+    ``seconds`` may be a function, which is then asked once ``command`` has put there what it puts.
+
+    ``only``: the names of the files to bring back out of ``made``, where ``command`` put other things into it for the
+    program to read; ``target`` may then hold other things too, and a file the program did not leave is not brought."""
     target = Path(target)
-    if os.path.lexists(target) and (target.is_symlink() or not target.is_dir() or any(target.iterdir())):
+    there = os.path.lexists(target)
+    if not only and there and (target.is_symlink() or not target.is_dir() or any(target.iterdir())):
         raise ValueError(f"{target.name} is there already: what a program makes is written once")
     with scratch() as place:
         made = place / "made" / target.name
@@ -355,10 +389,12 @@ def apart(command, reads, target, seconds, env=()):
             start_new_session=True,
         )
         try:
-            said, complained = process.communicate(timeout=seconds)
-        except BaseException:
+            said, complained = process.communicate(timeout=seconds() if callable(seconds) else seconds)
+        except BaseException as error:
             end(process)
-            process.communicate()
+            rest = process.communicate()
+            if isinstance(error, subprocess.TimeoutExpired):
+                error.output, error.stderr = rest
             raise
         # The program may write anywhere below ``place``: with a link where made/ was, publish would copy what it leads
         # to, which the program itself could not read. All its processes have ended: nothing changes it from here on.
@@ -368,7 +404,9 @@ def apart(command, reads, target, seconds, env=()):
             held = 0
         if not stat.S_ISDIR(held):
             raise ValueError("the program replaced the directory it was to write in")
-        if os.path.lexists(made):
+        if only:
+            bring(made, target, only)
+        elif os.path.lexists(made):
             publish(made, target)
     said, complained = (text.replace(str(made), str(target)) for text in (said, complained))
     return subprocess.CompletedProcess(arguments, process.returncode, said, complained)

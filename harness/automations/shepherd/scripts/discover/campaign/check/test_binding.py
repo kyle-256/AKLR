@@ -663,3 +663,15 @@ def test_an_interface_does_not_make_a_contract_take_the_call(tmp_path, dtype, ta
     else:
         with pytest.raises(check.Unverified):
             check.contract_takes(pack, answer)
+
+
+def test_the_constants_are_read_from_the_reference_of_the_tree_s_own_contract(tmp_path):
+    """per_group_quant_mxfp8's reference floors a block's amax; a call site that floors it elsewhere differs."""
+    model = MODEL.replace("return mm(x, weight)", "return mm(x.clamp(min=1e-30), weight)")
+    w = binding(tmp_path, model=model)
+    line = next(n for n, text in enumerate(model.split("\n"), 1) if "1e-30" in text)
+    answer = MISSING | {"call_site": MISSING["call_site"] | {"line": line}}
+    answer = answer | {"takeover": {"contract": "per_group_quant_mxfp8@1.0"}}
+    got = check.constants_of(w.opened(), answer)
+    assert got["status"] == "differ" and got["native_only"] == ["1e-30"], got
+    assert got["contract_only"] and got["reference"][got["contract_only"][0]][0].startswith("aklr/plugins/")

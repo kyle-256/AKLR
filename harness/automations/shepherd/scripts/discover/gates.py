@@ -39,6 +39,7 @@ whoever packs a sample without it takes the window's time and says so.
 Exit code: 0 the sample can be used; 3 a gate failed; 4 a gate could not be compared.
 """
 
+import bisect
 import calendar
 import gzip
 import json
@@ -60,6 +61,12 @@ LOADED_SHARE = 0.8
 ENOUGH = 5
 # a vLLM step that holds prompt tokens (the engine also annotates steps with nothing in them)
 PROMPT_STEP = re.compile(r"execute_context_\d+\([1-9]\d*\)_")
+# What one dispatch costs a server under AKLR_TRACE=op once its line is written, microseconds: a set lookup under a
+# lock, timed on a CPU of the development host (0.44 served, 0.49 fallen back). The share of a step it takes is written
+# into the record, and noted beside the step times where it is over TRACE_MARK.
+TRACE_US = 0.49
+TRACE_MARK = 0.005
+TRACE_FRAME = re.compile(r"aklr/core/runtime/dispatch/_trace\.py\(\d+\): op$")
 # the fewest requests, the first one not counted, a prefill time is taken of
 REQUESTS = 5
 LOADED = {
@@ -371,6 +378,70 @@ def prefill(framework, manifest) -> dict:
     }
 
 
+def traced_per_step(path: Path, wanted) -> tuple[float, int] | None:
+    """(traced dispatches from the start of a wanted step to the start of the step annotated after it, on average, the
+    number of such steps) in one process's trace; None where the trace holds no Python frames or no such step."""
+    with gzip.open(path, "rt") as file:
+        events = json.load(file)["traceEvents"]
+    steps = sorted(
+        (event["ts"], bool(wanted(str(event.get("name", "")))))
+        for event in events
+        if event.get("cat") == "user_annotation" and str(event.get("name", "")).startswith(STEPS)
+    )
+    spans = [(start, after) for (start, taken), (after, _) in zip(steps, steps[1:]) if taken]
+    frames = [event for event in events if event.get("cat") == "python_function"]
+    if not spans or not frames:
+        return None
+    calls = sorted(event["ts"] for event in frames if TRACE_FRAME.search(str(event.get("name", ""))))
+    inside = sum(
+        bisect.bisect_left(calls, after) - bisect.bisect_left(calls, start) for start, after in spans
+    )
+    return inside / len(spans), len(spans)
+
+
+def dispatch_cost(record: dict, trace: str, profile: Path) -> None:
+    """Write into ``record`` what AKLR_TRACE=op, on in both of this sample's servers, takes of a step: the dispatches a
+    step of the profiled server's traces times TRACE_US, over the step time shares are of."""
+    prefills = sorted(profile.glob("traces/prefill-*.trace.json.gz"))[:1]
+    third = record["prefill"]
+    phases = {
+        "decode": (Path(trace), lambda name: True, record["share_denominator_ms"], record["duration"]),
+        "prefill": (
+            prefills[0] if prefills else None,
+            lambda name: name.startswith("step[EXTEND") or PROMPT_STEP.match(name),
+            third.get("denominator_ms", third.get("window_step_ms")),
+            third,
+        ),
+    }
+    record["dispatch_trace"] = cost = {"us_per_dispatch": TRACE_US}
+    for phase, (path, wanted, step_ms, section) in phases.items():
+        try:
+            counted = traced_per_step(path, wanted) if path else None
+        except (OSError, ValueError, KeyError) as error:
+            cost[phase] = {"reason": f"{type(error).__name__}: {error}"}
+            continue
+        if not counted or not step_ms:
+            cost[phase] = {"reason": "no step with Python frames to count in, or no step time"}
+            continue
+        per_step, steps = counted
+        share = per_step * TRACE_US / 1000 / step_ms
+        cost[phase] = {"per_step": per_step, "steps": steps, "share": share}
+        if share > TRACE_MARK:
+            said = f"AKLR_TRACE=op takes about {share:.1%} of a step in both servers"
+            section["note"] = f"{section['note']}; {said}" if "note" in section else said
+            print(f"gate {phase}: {said} ({per_step:.0f} dispatches a step at {TRACE_US} us)")
+
+
+def traced(manifest: str) -> bool:
+    """Whether the sample says its servers ran with AKLR_TRACE=op."""
+    if manifest == "-":
+        return False
+    try:
+        return json.loads(Path(manifest).read_text())["dispatch_records"]["on"] is True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def main(argv: list[str]) -> int:
     framework, trace, log, base, concurrency, manifest, out = argv
     if framework not in LOADED:
@@ -391,6 +462,8 @@ def main(argv: list[str]) -> int:
     third = record["prefill"]
     if third["result"] == "compared":
         record["prefill_denominator_ms"] = third["denominator_ms"]
+    if traced(manifest):
+        dispatch_cost(record, trace, Path(manifest).parent)
     Path(out).write_text(json.dumps(record, indent=1) + "\n")
     if "difference" in first:
         if first["basis"] == "decode_only":

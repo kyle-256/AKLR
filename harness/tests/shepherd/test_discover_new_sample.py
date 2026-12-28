@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("yaml")  # the recipes of a tree are read for the plan
+yaml = pytest.importorskip("yaml")  # the recipes of a tree are read for the plan
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 SCRIPTS = REPOSITORY / "harness/automations/shepherd/scripts"
@@ -42,6 +42,11 @@ NEEDED = (
 )
 MISSING = [name for name in NEEDED if not (SCRIPTS / "discover" / name).is_file()]
 needs_parts = pytest.mark.skipif(bool(MISSING), reason=f"not in this repository: {', '.join(MISSING)}")
+# a runner registering a model is #187's: the workload takes the runner's file
+needs_registration = pytest.mark.skipif(
+    '"--registered"' not in (REPOSITORY / "benchmarks/workload/__main__.py").read_text(),
+    reason="needs #187: benchmarks/workload's --registered, a runner registering a model",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -236,6 +241,32 @@ def test_a_runner_has_to_name_its_programs_and_a_tree_its_commit_names(tmp_path)
         new_sample.take(target(), config, tmp_path / "two", listed)
 
 
+@needs_registration
+def test_a_plan_of_a_registered_model_holds_the_runners_file_and_what_was_taken_from_it(tmp_path):
+    # a runner's file of a model e2e.yaml does not have: a daily one under another name, with a copy of its recipe
+    e2e = REPOSITORY / "benchmarks/e2e_perf"
+    model = yaml.safe_load((e2e / "e2e.yaml").read_text())["models"]["dsv41flash-fp4-tp4"]
+    model["weights"]["revision"] = "0" * 40
+    model["recipes"] = {"mi355x/sglang": {"file": "serving.json", "aiter": "image"}}
+    recipe = e2e / "recipes/DeepSeek/mi355x/sglang/serving.dsv41flash-fp4-tp4.json"
+    (tmp_path / "serving.json").write_bytes(recipe.read_bytes())
+    given = tmp_path / "registered.yaml"
+    given.write_text(yaml.safe_dump({"models": {"dsv41flash-again": model}}))
+
+    config, _ = runner(tmp_path)
+    config.write_text(json.dumps(json.loads(config.read_text()) | {"registered": str(given)}))
+    settings = new_sample.settings_of(config)
+    request = {"workload": "dsv41flash-again/mi355x/sglang/8k1k", "concurrency": 48}
+    request |= {"aiter_stack": None, "request": "local"}
+    plan = new_sample.plan_of(request, settings)
+    assert plan["registered"] == str(given) and len(plan["registered_sha256"]) == 64
+    assert plan["recipe_file"] == str(tmp_path / "serving.json")
+    # a model of e2e.yaml is planned as without the file
+    daily = new_sample.plan_of(request | {"workload": rehearsal.WORKLOAD}, settings)
+    assert daily["registered"] is None and daily["registered_sha256"] is None
+    assert daily["recipe_file"].startswith("benchmarks/")
+
+
 # A program that runs the stand-in, then changes what it wrote and ends with a code of its own.
 TAMPER = """
 import json, subprocess, sys
@@ -370,17 +401,35 @@ def test_admission_needs_each_check_once_and_true(said, admits):
     assert (verdicts.admission_fault(said, "s", "t") is None) is admits
 
 
+def record(repo):
+    return {"repo": repo, "revision": "0" * 40, "license_sha256": "1" * 64}
+
+
+def admitted_repo(licence, admitted="standard license text", repo="a/b"):
+    return {"repo": repo, "license": licence, "admitted": admitted}
+
+
 @pytest.mark.parametrize(
     "repos, accepted, goes",
     [
-        ([{"repo": "a/b", "license": "mit"}], (), True),
-        ([{"repo": "a/b", "license": None}], (), False),
-        ([{"repo": "a/b", "license": ""}], (), False),
-        ([{"repo": "a/b", "license": "Other"}], (), False),
-        ([{"repo": "a/b", "license": "unknown"}], (), False),
-        ([{"repo": "a/b"}], (), False),
-        ([{"repo": "a/b", "license": "mit"}, {"repo": "c/d", "license": None}], (), False),
-        ([{"repo": "a/b", "license": None}], ["a/b"], True),
+        ([admitted_repo("mit")], (), True),
+        ([admitted_repo("apache-2.0, mit", "model card alone (no license text checked)")], (), True),
+        ([admitted_repo("other", verdicts.BY_RECORD)], [record("a/b")], True),
+        ([admitted_repo(None, verdicts.BY_RECORD)], [record("a/b")], True),
+        ([admitted_repo("other", verdicts.BY_RECORD)], [], False),
+        ([admitted_repo("other", verdicts.BY_RECORD)], ["a/b"], False),
+        ([admitted_repo("other", verdicts.BY_RECORD)], [record("c/d")], False),
+        ([admitted_repo("mit", None)], (), False),
+        ([admitted_repo("mit", None)], ["a/b"], False),
+        ([admitted_repo(None)], (), False),
+        ([admitted_repo("")], (), False),
+        ([admitted_repo("Other")], (), False),
+        ([admitted_repo("unknown")], ["a/b"], False),
+        ([admitted_repo("mit"), admitted_repo(None, repo="c/d")], (), False),
+        # a preflight older than the rule does not say what admitted them: neither a name nor a record takes that
+        ([{"repo": "a/b", "license": "mit"}], (), False),
+        ([{"repo": "a/b", "license": "mit"}], ["a/b"], False),
+        ([{"repo": "a/b", "license": "other"}], [record("a/b")], False),
         ([], (), False),
         (None, (), False),
     ],
@@ -645,12 +694,18 @@ def test_a_rehearsal_is_not_answered_with_a_real_sample(tmp_path):
         ({"preflight_request": {"accepted_licenses": "a/bc"}}, "configuration for new samples is wrong"),
         ({"preflight_request": {"accepted_licenses": ["a/b", 1]}}, "configuration for new samples is wrong"),
         (
+            {"preflight_request": {"accepted_licenses": [{"revision": "0" * 40}]}},
+            "configuration for new samples is wrong",
+        ),
+        (
             {"preflight_request": {"accepted_licenses": {"a/b": True}}},
             "configuration for new samples is wrong",
         ),
         ({"preflight_request": {"accepted_licenses": None}}, "configuration for new samples is wrong"),
         ({"stack_aiter": "/no/such/checkout"}, "configuration for new samples is wrong"),
         ({"stack_aiter": None}, "configuration for new samples is wrong"),
+        ({"registered": "/no/such/file"}, "configuration for new samples is wrong"),
+        ({"registered": None}, "configuration for new samples is wrong"),
     ],
 )
 def test_a_runner_that_names_a_stand_in_has_to_be_marked_as_a_rehearsal(tmp_path, change, public):
@@ -1112,15 +1167,18 @@ def printed(*lines, status="present"):
     return "\n".join([f"weights: {status}"] + [f"  {status:10} {repo}: {why}" for repo, why in lines])
 
 
-HAS_A_LICENCE = printed(("made-up/model", "snapshot 0123456789ab, license mit"))
+ADMITTED = "admitted: standard license text"
+HAS_A_LICENCE = printed(("made-up/model", f"snapshot 0123456789ab, {ADMITTED}, license mit"))
 
 
-def unseen(at, look=None, says=HAS_A_LICENCE):
+def unseen(at, look=None, says=HAS_A_LICENCE, accepted=None):
     """A runner whose preflight does not see the weight cache; ``look``: what its look on the machine ends with, and
-    ``says``: what it prints."""
+    ``says``: what it prints; ``accepted``: the licences its owner accepted."""
     config, listed = runner(at)
     said = json.loads(config.read_text())
     said["programs"]["preflight"] += ["--weights", "deferred"]
+    if accepted is not None:
+        said["preflight_request"] = said.get("preflight_request", {}) | {"accepted_licenses": accepted}
     if look is not None:
         program = f"print({says!r})\nraise SystemExit({look})"
         said["programs"]["weights"] = ["{python}", "-c", program, "{preflight_request}"]
@@ -1177,21 +1235,56 @@ def test_a_look_that_ends_with_0_and_shows_no_licence_samples_nothing(tmp_path, 
     assert not (tmp_path / "run/new/capture").exists()
 
 
+# a line of the look for weights that a record admitted and whose card names no licence identifier
+BY_A_RECORD = printed(
+    ("made-up/model", f"snapshot 0123456789ab, admitted: {verdicts.BY_RECORD}, license other")
+)
+
+
+@needs_parts
+def test_weights_a_record_admits_are_sampled_only_where_the_runner_has_the_record(tmp_path):
+    entry, _ = unseen(tmp_path, look=0, says=BY_A_RECORD, accepted=[record("made-up/model")])
+    assert kept(tmp_path)[0] == [entry]
+
+
+@needs_parts
+@pytest.mark.parametrize("accepted", [None, ["made-up/other"], [record("made-up/other")]])
+def test_weights_said_to_be_admitted_by_a_record_the_runner_does_not_have_are_not_sampled(tmp_path, accepted):
+    with pytest.raises(new_sample.Stop) as stop:
+        unseen(tmp_path, look=0, says=BY_A_RECORD, accepted=accepted)
+    assert stop.value.stage == "new sample: licence" and kept(tmp_path) == ([], [])
+
+
+def test_what_admitted_the_weights_is_not_read_out_of_the_card_s_licence_names():
+    claim = f", admitted: {verdicts.BY_RECORD}"
+    said = printed(("a/b", f"snapshot 0, license other{claim}"))
+    assert weights_first.unlicensed(said, [record("a/b")]) == ["a/b"]
+    said = printed(("a/b", f"snapshot 0{claim}, license other"))
+    assert weights_first.unlicensed(said, [record("a/b")]) == []
+    assert weights_first.unlicensed(said, [record("c/d")]) == ["a/b"]
+    # a card that names no licence ends the line with words that are no name of one
+    said = printed(("a/b", f"snapshot 0{claim}, the cache names no license"))
+    assert weights_first.unlicensed(said, [record("a/b")]) == []
+    assert weights_first.unlicensed(said, []) == ["a/b"]
+
+
 def test_the_repositories_of_a_look_that_may_not_be_sampled():
     said = printed(
-        ("a/named", "snapshot 0, license apache-2.0, mit"),
-        ("a/none", "snapshot 1, the cache names no license"),
+        ("a/named", f"snapshot 0, {ADMITTED}, license apache-2.0, mit"),
+        ("a/none", f"snapshot 1, {ADMITTED}, the cache names no license"),
         (
             "a/placeholder",
-            "snapshot 2, no pinned revision: this is what the server takes now, license unknown",
+            f"snapshot 2, no pinned revision: this is what the server takes now, {ADMITTED}, license unknown",
         ),
-        ("/models/a directory", "directory model, license mit"),
+        ("/models/a directory", f"directory model, {ADMITTED}, license mit"),
+        ("a/older", "snapshot 3, license mit"),
     )
-    assert weights_first.unlicensed(said, []) == ["a/none", "a/placeholder"]
-    assert weights_first.unlicensed(said, ["a/none"]) == ["a/placeholder"]
-    assert weights_first.unlicensed("weights: present", ["a/none"]) == ["the weights"]
+    assert weights_first.unlicensed(said, []) == ["a/none", "a/placeholder", "a/older"]
+    assert weights_first.unlicensed(said, ["a/none", "a/older"]) == ["a/none", "a/placeholder", "a/older"]
+    assert weights_first.unlicensed(said, [record("a/older")]) == ["a/none", "a/placeholder", "a/older"]
+    assert weights_first.unlicensed("weights: present", [record("a/none")]) == ["the weights"]
     # a line that does not say present is not taken for it, whatever licence it names
-    gone = printed(("a/named", "snapshot 0, license mit"), status="restricted")
+    gone = printed(("a/named", f"snapshot 0, {ADMITTED}, license mit"), status="restricted")
     assert weights_first.unlicensed(gone, []) == ["a/named"]
 
 
@@ -1439,6 +1532,11 @@ def runner_tree(at, aiter_head):
     return tree, at / "images.json"
 
 
+# the owner's acceptance of REPO in both of the ways a tree's preflight may read one: its name, and the record of the
+# snapshot made_up_cache holds, which has no license file
+ACCEPTED_REPO = [REPO, {"repo": REPO, "revision": "1" * 40, "license_sha256": None}]
+
+
 def checked_runner(at, card, seen, accepted=None):
     """A runner whose dependency check is the real program, over a checkout, an AITER and a weight cache made up here;
     ``card``: the model card of the weights, of CARDS (None: the cache holds no weights); ``seen``: the check itself is
@@ -1480,7 +1578,7 @@ def documents_of(at):
 def test_the_licence_decides_before_a_machine_is_asked_for_where_the_check_sees_the_weights(
     tmp_path, card, accepted
 ):
-    config, listed = checked_runner(tmp_path, card, seen=True, accepted=[REPO] if accepted else None)
+    config, listed = checked_runner(tmp_path, card, seen=True, accepted=ACCEPTED_REPO if accepted else None)
     if card == "licence" or accepted:
         entry, _ = new_sample.take(target(aiter_stack="image"), config, tmp_path / "run", listed)
         assert kept(tmp_path)[0] == [entry] and machine_of(tmp_path)["gone_verified"]
@@ -1499,7 +1597,7 @@ def test_the_licence_decides_before_a_machine_is_asked_for_where_the_check_sees_
 @pytest.mark.parametrize("accepted", [False, True], ids=["not accepted", "accepted"])
 @pytest.mark.parametrize("card", CARDS)
 def test_the_licence_decides_on_the_machine_where_the_check_did_not_see_the_weights(tmp_path, card, accepted):
-    config, listed = checked_runner(tmp_path, card, seen=False, accepted=[REPO] if accepted else None)
+    config, listed = checked_runner(tmp_path, card, seen=False, accepted=ACCEPTED_REPO if accepted else None)
     stopped = None
     try:
         new_sample.take(target(aiter_stack="image"), config, tmp_path / "run", listed)
@@ -1507,7 +1605,7 @@ def test_the_licence_decides_on_the_machine_where_the_check_did_not_see_the_weig
         stopped = stop
     answer, plan, of_request = documents_of(tmp_path)
     # the check passed, left the weights to the machine, and a machine was had: only then is the look what decides
-    accepted_by = [REPO] if accepted else []
+    accepted_by = ACCEPTED_REPO if accepted else []
     assert verdicts.preflight_fault(answer, of_request, plan, accepted_by) is None, answer["why"]
     assert answer["weights"]["status"] == "deferred" and machine_of(tmp_path)["gone_verified"]
     look = json.loads((tmp_path / "run/new/weights.json").read_text())

@@ -24,6 +24,35 @@ python3 -m workload served --workload $workload --concurrency 48 --version new.j
 
 All but `show` run inside the pinned image on the GPU machine, prepared as for `e2e_perf sweep --in-container`: `scripts/install_aklr.sh` has run and its `aklr.env` is loaded, `AKLR_EXECUTION_FILE` names the image's inspection, and `HF_HUB_CACHE` holds the weights.
 
+## Models e2e.yaml does not have
+
+`--registered <file>` adds a runner's own models, for points the tree does not run daily. The workloads, the image and
+the client stay e2e.yaml's. The file holds models in e2e.yaml's form, each with the recipe it serves with on every
+target and framework:
+
+```yaml
+models:
+  glm53-fp8:
+    display_name: GLM-5.3 FP8
+    family: GLM
+    weights: {repo: zai-org/GLM-5.3, revision: ba32f8c19c8738e2c57c71798c601d477a7bf844}
+    concurrency: [1, 2, 8, 16, 48]
+    targets:
+      mi355x:
+        hardware: {gpu_name_pattern: '\bMI355X\b', gpu_arch: gfx950, gpu_count: 8}
+        frameworks: [sglang]
+    recipes:
+      mi355x/sglang:
+        file: serving.glm53-fp8.json   # relative to this file
+        aiter: stack                   # as the recipe says
+        public_sha256: <sha256sum>     # of the tree's recipe of this point, where it has one
+```
+
+It adds models and changes none: naming one of e2e.yaml's is refused, and so is a model that
+[`problem_points.yaml`](../e2e_perf/problem_points.yaml) gives other weights. Where the tree has a recipe of a point
+(`recipes/<family>/<target>/<framework>/serving.<model>.json`), the registration names that file's sha256, and is
+refused once the file changes.
+
 ## Versions
 
 A version file names a checkout, and optionally the measured schemas its new kernels need. Relative directories start at the file.
@@ -114,14 +143,34 @@ Weights are never downloaded. `weights.status` is `present`, `missing`, `restric
 visible here) or `not_named`. `deferred` and `not_named` do not block the check, they only warn: run the `weights`
 command on the machine before the server starts, and stop on any exit but 0.
 
-A repository, draft models included, is `restricted` when `accepted_licenses`, a list of repository names, does not
-name it and either its model card gates access or no license is verified. A license is verified only when `README.md`
-opens with closed front matter whose top-level `license_name` or `license` holds an identifier: a letter or digit
-first, then letters, digits, `.`, `_`, `+`, `-`, with at least one letter, and none of `other`, `unknown`, `none`,
-`null`, `na`, `n-a`, `tbd`, `todo`, `pending`, `undefined`, `unspecified`, `unlicensed`, `true`, `false`, `yes`,
-`no`, in any case. The value may be one scalar, an inline list or a block list, quoted or with a trailing comment; one
-identifier in a list is enough. Any other form, such as block text, a mapping, an anchor, a value over several lines,
-or two different entries of one key, is not verified.
+A repository, draft models included, is `restricted` unless its snapshot's terms need no acceptance or the request
+accepts them (`preflight_license.py` decides).
+
+They need none when the model card does not gate access, every value of its `license` and `license_name` is one of
+`apache-2.0`, `bsd-2-clause`, `bsd-3-clause` and `mit` (in any case), and every `LICENSE` file of the snapshot is the
+standard text of one of those, apart from its title, list markers, line breaks and quote marks, and its copyright
+notices. A notice is a year and who holds it, with nothing said after that, above the text or in the place the Apache
+appendix leaves for one. Every file or folder whose name holds `license`, `agreement`, `eula`, `terms`, `polic`,
+`copying` or `acceptable use` states terms, whatever its suffix (a file of weights past 1 MiB does not); any of them
+but a standard `LICENSE` file needs an acceptance. A snapshot with no file of terms is taken on the card's word, and
+the result says that no license text was checked. What is not recognized needs an acceptance.
+
+An acceptance is of one snapshot and its terms:
+
+```json
+"accepted_licenses": [{"repo": "<org>/<model>", "revision": "<40-digit commit>", "license_sha256": "<digest or null>"}]
+```
+
+`license_sha256` is the SHA-256 of the snapshot's one file of terms; with several, that of a line `name SHA-256` for
+each, by name; `null` with none. For a directory named in place of a repository, `revision` is a digest of the names,
+sizes and times of its files, so that weights replaced in it are not the accepted ones. The check prints the record to
+put there for every repository it does not take, so that it is copied only after the terms are read. A record stops
+accepting when the snapshot or its files of terms change, and the check says which did; a repository has one record. A
+name alone, as a string, accepts nothing.
+
+The model card is read from `README.md`, which has to open with closed front matter; `license` and `license_name` may
+be one scalar, an inline list or a block list, quoted or with a trailing comment. Any other form, such as block text, a
+mapping, an anchor, a value over several lines, or two different entries of one key, is not read.
 
 `present` means that the files, their sizes and the safetensors headers agree; no tensor data is read or
 hashed.
@@ -149,14 +198,17 @@ Beside `traces/` and `manifest.json`, `prefill_reference.json` holds the client'
 
 ## SGLang profile options
 
-The default captures stacks, shapes and graph traces. Choose additional evidence for a diagnostic run.
+The default captures stacks, shapes and graph traces. Choose additional evidence for a diagnostic run. SGLang writes no trace of the capture of its breakable prefill graphs; [prefill_probe](prefill_probe/README.md) records it for every profile but `--timing-only`, which makes the server start later.
 
 | Option | Effect |
 | --- | --- |
 | `--waves-before-window N` | Wait this many request waves before opening the first capture window. |
 | `--timing-only` | Record step timing without stacks, shapes or graph traces. Incompatible with `--route-record` and `--tracelens`. |
 | `--route-record` | Mount the optional [route probe](route_probe/README.md) on the profiled server and write branch evidence to `route_attrs/`. |
+| `--trace-dispatch` | Run the server with `AKLR_TRACE=op`: one line in its log for each distinct dispatch. Also an option of `measure`. |
+| `--call-records` | Run the profiled server with `AKLR_EXPORT`, into `call_records/`. A route may take another path while exporting. |
 | `--keep-sources` | Keep the framework and AITER Python sources in `sources/` alongside `sources.json`. For a full profile, also record [what each server process loaded](process_record/README.md) in `processes/`. |
+| `--capture-stacks thread\|torch` | Who records the Python stacks of the graphs' capture: the capturing thread alone ([stack probe](stack_probe/README.md), the default), or torch's tracer as SGLang asks. `manifest.json` says which, capture by capture, under `capture_stacks`. |
 
 Keep timing baselines separate from instrumented runs. The probes can affect throughput. Check the effect on the
 target workload before using its measurements. A sample with the AITER plugin enabled needs evidence of the

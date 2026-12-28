@@ -410,7 +410,7 @@ def main(argv=None):
 
 
 def write_pack(building, out, args, framework, roots, sample, report):
-    recipe = check.recipe_of(args.tree, sample.workload)
+    recipe = check.recipe_of(args.tree, sample.workload, sample.root)
     recipe["model"] = check.served_model(args.tree, recipe)
     done = []
     try:

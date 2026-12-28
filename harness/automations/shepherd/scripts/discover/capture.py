@@ -49,7 +49,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
-from discover import warm_cache
+from discover import dispatch_records, warm_cache
 from discover.new_sample import RESOLVE
 
 PLAN_SCHEMA = "discover-new-sample-plan/1"
@@ -100,6 +100,33 @@ TRACE_PID = re.compile(
 GRAPH_OF_RANK = re.compile(
     r"_rank\d+(?=\.)"
 )  # taken off a graph capture's name to tell the graphs apart, no more
+# <runner>_bs_<batch size>[_<variant>..]_rank<n>.json[.gz], the trace of the capture of one SGLang graph
+GRAPH_NAME = re.compile(r"(?P<runner>\w+?)_bs_(?P<size>\d+)(?:_(?P<variant>\w+?))??_rank\d+\.")
+# The lines in which an SGLang server says that it captures graphs, and the runners whose capture traces are then due.
+# Its prefill graphs have no trace of their capture.
+GRAPHS_SAID = re.compile(
+    r"\bCapture (?:(?P<what>[\w -]+?) CUDA graph|single-CG (?P<whole>draft extend)) (?P<edge>begin|end)\.(?P<rest>.*)",
+    re.IGNORECASE,
+)
+GRAPH_RUNNERS = {
+    "target decode": r"DecodeCudaGraphRunner",
+    "target verify": r"DecodeCudaGraphRunner",
+    "draft decode": r"(?!\w*Extend)\w*(Draft|MTP)\w*CudaGraphRunner",
+    "draft verify": r"(?!\w*Extend)\w*(Draft|MTP)\w*CudaGraphRunner",
+    "draft extend": r"\w*DraftExtend\w*CudaGraphRunner",
+    "uno tree draft": r"Uno\w*CudaGraphRunner",
+    "frozen-kv mtp draft": r"FrozenKVMTPCudaGraphRunner",
+}
+# The kinds whose lines list the batch sizes captured: without the list their traces cannot be held to it. A draft of
+# several layers captures its extend step by step, or as one graph, and lists no batch size then.
+SIZED_GRAPHS = {"target decode", "target verify", "draft decode", "draft verify", "draft extend"}
+# A draft extends at the batch sizes it drafts at, whether or not the lines of its extend list them: the sizes these
+# kinds list are due of it too.
+SIZED_AS = {"draft extend": ("draft decode", "draft verify")}
+UNTRACED_GRAPHS = {"target prefill", "draft prefill"}
+# With this line the target's decode graphs are two at every batch size, their traces named for which. So are those of
+# any kind of which one trace is named for either.
+DUAL_GRAPHS = ("dsa dual-graph enabled: capturing dense", ("dense", "sparse"))
 # the field of each engine's statement of its arguments that says how many data-parallel replicas it runs
 REPLICAS = {"sglang": "dp_size", "vllm": "data_parallel_size"}
 # The line in which each engine's server says its arguments, and the only ones in which the profiled server and a
@@ -378,6 +405,7 @@ def with_path(env, path):
 def resolve(tree, plan, env):
     """What the tree's recipe says of the planned workload, as the plan was made (new_sample.RESOLVE)."""
     argv = [sys.executable, "-B", "-c", RESOLVE, plan["workload"], str(plan["concurrency"])]
+    argv += [plan["registered"]] if plan.get("registered") else []
     return json.loads(said_by(argv, with_path(env, Path(tree, "benchmarks")), tree).splitlines()[-1])
 
 
@@ -705,6 +733,100 @@ def unlike_ranks(profile, ranks, world):
         pid, rank = route.get("pid"), route.get("rank")
         if type(rank) is int and rank != ranks[pid]:
             wrong.append(f"the route record of pid {pid} says rank {rank}, its process record {ranks[pid]}")
+    return wrong
+
+
+def replays_graphs(said):
+    """Whether an SGLang server that states the arguments ``said`` captures decode steps as graphs to replay."""
+    if "True" in (said.get("disable_cuda_graph"), said.get("disable_decode_cuda_graph")):
+        return False
+    try:
+        decode = arguments_of(arguments_of(said["cuda_graph_config"])["decode"])
+        return decode["backend"].strip("'\"") != "disabled"
+    except (KeyError, ValueError) as error:
+        raise ValueError("the server's arguments do not say whether it captures graphs") from error
+
+
+def unlike_graphs(profile, unchecked=None):
+    """What keeps the graph capture traces of the SGLang profile ``profile`` from being those of the graphs its server
+    captured. A server whose arguments say it replays decode steps from graphs has to have traces of their capture; each
+    kind its log names has to be there, at each batch size the log lists; and both attention graphs where the log or a
+    trace's name says there are two. What cannot be read is refused. That the ranks have the same ones is
+    ``unlike_ranks``'s; this finds what all of them lack. A capture the profile moved aside for want of its stacks
+    (``capture_stacks.refused``) is not lacked. What could not be held to a list of batch sizes, the log giving none,
+    is added to ``unchecked``."""
+    manifest = json.loads((profile / "manifest.json").read_text())
+    log = profile / "server/server.log"
+    try:
+        replays = replays_graphs(said_arguments(log, REPORTED["sglang"][0]))
+    except ValueError as error:
+        return [str(error)]
+
+    def parsed(files):
+        found = (GRAPH_NAME.match(Path(file).name) for file in files)
+        return {(name["runner"], name["variant"], int(name["size"])) for name in found if name}
+
+    captured = parsed(one["file"] for one in manifest.get("graph_captures") or [])
+    refused = parsed(one["file"] for one in (manifest.get("capture_stacks") or {}).get("refused") or [])
+    begun, ended, listing, sizes, dual = set(), set(), set(), {}, False
+    with open(log, errors="replace") as lines:
+        for line in lines:
+            dual = dual or DUAL_GRAPHS[0] in line.lower()
+            if said := GRAPHS_SAID.search(line):
+                what = (said["what"] or said["whole"]).lower()
+                (begun if said["edge"].lower() == "begin" else ended).add(what)
+                if said["whole"] is None and "step=" not in said["rest"]:
+                    listing.add(what)
+                if listed := re.search(r"\bbs=\[([\d, ]+)\]", said["rest"]):
+                    sizes.setdefault(what, set()).update(int(size) for size in re.findall(r"\d+", listed[1]))
+    wrong = []
+    if replays and not captured | refused:
+        wrong.append(
+            "the server's arguments say it replays decode steps from graphs, and the profile holds no trace of the "
+            "capture of one"
+        )
+    if captured and not begun | ended:
+        wrong.append(
+            "the server says nothing of the graphs it captured, so the traces of them cannot be held to it"
+        )
+    for what in sorted((begun | ended) - UNTRACED_GRAPHS):
+        if what not in GRAPH_RUNNERS:
+            wrong.append(f"the server says it captured the {what} graphs, which this check does not know")
+            continue
+        if what not in ended:
+            wrong.append(f"the server began to capture the {what} graphs and does not say it ended")
+        if what in SIZED_GRAPHS & listing and not sizes.get(what):
+            wrong.append(f"the batch sizes of the {what} graphs cannot be read from what the server says")
+        mine = {one for one in captured if re.fullmatch(GRAPH_RUNNERS[what], one[0])}
+        if not mine:
+            wrong.append(
+                f"the server says it captured the {what} graphs, and the profile holds no trace of one"
+            )
+            continue
+        moved = {one for one in refused if re.fullmatch(GRAPH_RUNNERS[what], one[0])}
+        due = sizes.get(what, set()).union(*(sizes.get(other, set()) for other in SIZED_AS.get(what, ())))
+        if unchecked is not None and not due and what not in SIZED_GRAPHS & listing:
+            unchecked.append(
+                f"the batch sizes of the {what} graphs are not checked: the server's log lists none"
+            )
+        # which of the two a trace is named for, if either, comes first in what is behind its batch size
+        named = {(variant or "").split("_")[0] for _, variant, _ in mine | moved}
+        two = (dual and what.startswith("target ")) or bool(named & set(DUAL_GRAPHS[1]))
+        for kind in DUAL_GRAPHS[1] if two else (None,):
+            held = {
+                size
+                for _, variant, size in mine | moved
+                if kind is None or (variant or "").split("_")[0] == kind
+            }
+            if lacked := sorted(due - held):
+                which = f"{kind} {what}" if kind else what
+                wrong.append(
+                    f"no trace of the {which} graphs at the batch sizes {lacked} the server says it captured"
+                )
+        if beyond := sorted({size for _, _, size in mine} - due if due else ()):
+            wrong.append(
+                f"traces of {what} graphs at the batch sizes {beyond}, which the server does not name"
+            )
     return wrong
 
 
@@ -1143,8 +1265,58 @@ def copy_files(source, target, only=None):
                 raise ValueError(f"{path.relative_to(source)} is neither a file nor a directory")
 
 
-def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None):
-    """Write <out>/baseline and then <out>/capture, each whole or not at all."""
+def keep_records(run, work, records):
+    """Hold the two servers' dispatch lines to one another, and leave the profiled server's call records in its output
+    for the sample only if they may stand for the service: ``records`` says which, and why not."""
+
+    def lines(top, wanted):
+        for relative, file in plain_files(top):
+            if relative.name == "server.log" and wanted(relative.parts):
+                yield from (line.decode(errors="replace") for line in file)
+
+    profiled = lines(work / "profile", lambda parts: parts[0] == "server")
+    records |= dispatch_records.compare(
+        profiled, lines(work / "baseline", lambda parts: parts[0] == "repetitions")
+    )
+    top = work / "profile" / dispatch_records.RECORDS
+    sizes = [os.fstat(file.fileno()).st_size for _, file in plain_files(top)]  # none where top is a link
+    size, left_out = sum(sizes), None
+    if not sizes:
+        left_out = "the profiled server wrote none"
+    elif size > dispatch_records.RECORDS_LIMIT:
+        left_out = f"{size} bytes, over the limit of {dispatch_records.RECORDS_LIMIT}"
+    elif records["compared"] == "differs":
+        left_out = "the two servers dispatch differently; kept with the run's logs alone"
+        for relative, file in plain_files(top):
+            save_file(file, run.logs / "call_records_not_the_services" / relative)
+    if left_out:
+        records["records_left_out"] = left_out
+        if top.is_symlink() or not top.is_dir():
+            top.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(top)
+    else:
+        records["records"] = dispatch_records.RECORDS
+    if records["compared"] != "same":
+        why = records.get("why", "they differ")
+        run.said["warnings"].append(f"the call records were not held to the timed server: {why}")
+
+
+def assemble(
+    work,
+    out,
+    framework,
+    aiter,
+    launch,
+    commit,
+    tracelens,
+    warm=None,
+    unchecked=(),
+    registered=None,
+    records=None,
+):
+    """Write <out>/baseline and then <out>/capture, each whole or not at all. ``registered``: (what the plan took of
+    a runner's registration, its digest); the sample holds it, as whoever reads the sample does not have that file."""
     capture, baseline = out / "capture.partial", out / "baseline.partial"
     for partial in (capture, baseline):
         shutil.rmtree(partial, ignore_errors=True)
@@ -1153,6 +1325,14 @@ def assemble(work, out, framework, aiter, launch, commit, tracelens, warm=None):
     manifest = json.loads((capture / "manifest.json").read_text())
     added = {"aiter": aiter, "launch": launch, "tracelens_commit": tracelens}
     added |= {"warm_cache": warm} if warm else {}
+    added |= {"graphs_unchecked": list(unchecked)} if unchecked else {}
+    added |= {"dispatch_records": records} if records else {}
+    if registered:
+        record, sha256 = registered
+        (capture / "registered").mkdir()
+        write_json(capture / "registered/record.json", record)
+        write_json(capture / "registered/recipe.json", record["recipe"])
+        added["registered"] = {"sha256": sha256}
     if draft := launch.get("reported_arguments", {}).get("draft_config"):
         data = Path(draft["file"]).read_bytes()
         if hashlib.sha256(data).hexdigest() != draft["sha256"]:
@@ -1329,6 +1509,12 @@ def sample(run, plan, args, work):
         raise Stopped("setup", f"the tree is at {head}, not the planned {plan['commit']}")
     if said_by(["git", "-C", str(tree), "status", "--porcelain"], env, tree):
         raise Stopped("setup", "the tree has uncommitted changes")
+    dispatches = {"on": args.dispatch_records}  # AKLR's own record of them, where asked for
+    if args.dispatch_records and (why := dispatch_records.unfit(tree, framework)):
+        dispatches = {"on": False, "why": why}
+        run.said["warnings"].append(f"no dispatch records: {why}")
+    run.said["dispatch_records"] = dispatches
+    traced = ["--trace-dispatch"] if dispatches["on"] else []
     said = resolve(tree, plan, env)
     of_recipe = {
         "recipe_sha256": (said["recipe_sha256"], plan["recipe_sha256"]),
@@ -1336,9 +1522,11 @@ def sample(run, plan, args, work):
         "framework": (said["framework"]["id"], framework),
         "AITER source": (said["recipe"].get("aiter", "image"), plan["aiter_stack"]),
         "GPUs": (said["recipe"]["gpus"], plan["gpus"]),
+        "registration": (said["registered_sha256"], plan.get("registered_sha256")),
     }
     if differing := [name for name, (mine, planned) in of_recipe.items() if mine != planned]:
         raise Stopped("setup", f"the tree's recipe differs from the plan in: {', '.join(differing)}")
+    taken = (said["registered"], said["registered_sha256"]) if said["registered_sha256"] else None
     request = json.loads(args.request.read_text())
     asked = (request.get("purpose"), request.get("image"), Path(str(request.get("aklr"))).resolve())
     if asked != ("capture", plan["image"], tree):
@@ -1462,6 +1650,7 @@ def sample(run, plan, args, work):
         argv = [sys.executable, "-B", "-m", "workload", command, "--workload", plan["workload"]]
         argv += ["--concurrency", plan["concurrency"], "--version", version, "--out", out, "--work", shared]
         argv += ["--grant", args.grant.resolve()] if args.grant else []
+        argv += ["--registered", plan["registered"]] if plan.get("registered") else []
         try:
             run.call([*argv, *more], with_path(env, tree / "benchmarks"), tree / "benchmarks")
         except Stopped as stopped:
@@ -1476,6 +1665,7 @@ def sample(run, plan, args, work):
 
     run.step("profile")
     probes = ["--tracelens", tool, "--keep-sources", "--route-record", "--waves-before-window", "1"]
+    probes += [*traced, "--call-records"] if dispatches["on"] else []
     profiled = workload("profile", work / "profile", *probes)
     # held at once: what fails here would fail again after both measurements
     command = profiled["versions"]["A"]["launch"]["command"]
@@ -1506,6 +1696,13 @@ def sample(run, plan, args, work):
             wrong += unlike or unlike_ranks(work / "profile", ranks, plan["gpus"] // replicas)
         except (OSError, ValueError, KeyError, TypeError) as error:
             wrong.append(f"the traces and route records cannot be held to the ranks: {error}")
+    unchecked = []
+    if framework == "sglang":  # before the baseline: a profile that lacks a graph is not worth its time
+        try:
+            wrong += unlike_graphs(work / "profile", unchecked)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            wrong.append(f"the graph captures cannot be held to the server's log: {error}")
+        run.said["warnings"] += unchecked
     # an AITER without the plugin interface is sampled only where the request says that the image's is meant
     aiter |= served | {"stack_commit": stack_commit, "stated": request.get("aiter_stack") == "image"}
     if not wrong and not served["interface"] and not (aiter["source"] == "image" and aiter["stated"]):
@@ -1521,7 +1718,7 @@ def sample(run, plan, args, work):
 
     run.step("baseline")
     shutil.rmtree(shared / "versions")  # made again by the measurement, under the same names
-    measured = workload("measure", work / "baseline", "--repeats", str(REPEATS))
+    measured = workload("measure", work / "baseline", "--repeats", str(REPEATS), *traced)
 
     run.step("launch")
     launch, differing = launches(profiled, measured)
@@ -1536,8 +1733,13 @@ def sample(run, plan, args, work):
         raise Stopped("launch", f"the profiled server and the measured ones {'; and '.join(why)}")
 
     run.step("assemble")
+    if dispatches["on"]:
+        keep_records(run, work, dispatches)
     warm = run.warm and run.warm.count()
-    assemble(work, run.out, framework, aiter, launch, plan["commit"], run.said["tracelens_commit"], warm)
+    tracelens = run.said["tracelens_commit"]
+    assemble(
+        work, run.out, framework, aiter, launch, plan["commit"], tracelens, warm, unchecked, taken, dispatches
+    )
     run.done(ok=True)
 
 
@@ -1570,6 +1772,12 @@ def main(argv=None):
     parser.add_argument("--tracelens", type=Path, help=f"default: a clone at {TRACELENS_COMMIT[:12]}")
     parser.add_argument("--grant", type=Path, help="what the workload's owner allows to override")
     parser.add_argument("--warm-cache", type=Path, help="kept kernels and modules, restored and saved")
+    parser.add_argument(
+        "--dispatch-records",
+        action="store_true",
+        help="have the servers log what AKLR dispatches (AKLR_TRACE=op) and the profiled one keep its calls "
+        "(AKLR_EXPORT); not turned on where a plugin reads AKLR_EXPORT",
+    )
     args = parser.parse_args(argv)
     out = args.out.resolve()
     try:

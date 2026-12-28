@@ -25,7 +25,19 @@ if os.environ.get("AKLR_TRACE") == "all":
 if "--enable-profile-cuda-graph" in sys.argv:
     graphs = Path(os.environ["SGLANG_TORCH_PROFILER_DIR"], "graph_capture_profile")
     graphs.mkdir(parents=True)
-    (graphs / "DecodeCudaGraphRunner_bs_1_rank0.json.gz").write_bytes(gzip.compress(b"{{}}"))
+    for rank in range(4):  # each rank's process records its own, and the stack probe mounted on it says how
+        said = os.environ.get("PS_CAPTURE_STACKS_DIR")
+        records = []
+        for size in options.get("graph_sizes", [1]):
+            name = f"DecodeCudaGraphRunner_bs_{{size}}_rank{{rank}}.json.gz"
+            launch = {{"cat": "cuda_runtime", "name": "hipLaunchKernel", "ts": 1, "args": {{"kernel": "gemm"}}}}
+            (graphs / name).write_bytes(gzip.compress(json.dumps({{"traceEvents": [launch]}}).encode()))
+            how = {{"by": "none", "why": "no stacks"}} if name in options.get("refused_files", []) else {{"by": "thread"}}
+            records.append({{"file": name, **how}})
+        if said and rank != options.get("silent_rank"):
+            status = {{"pid": 100 + rank, "problems": [], "graph_captures": records}}
+            Path(said).mkdir(parents=True, exist_ok=True)
+            Path(said, f"status_{{rank}}.json").write_text(json.dumps(status))
 
 
 VLLM = Path(sys.argv[0]).name == "vllm"
@@ -104,11 +116,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/start_profile":
             step = "EXTEND" if body["profile_id"] == "prefill" else "DECODE"
             for rank in range(4):
-                events = [f'"cat": "user_annotation", "name": "step[{{step}} bs=48]"'] * body["num_steps"]
-                events += ['"cat": "kernel", "name": "gemm"'] * options.get("kernels", 3)
+                events = [{{"cat": "user_annotation", "name": f"step[{{step}} bs=48]"}}] * body["num_steps"]
+                events += [{{"cat": "kernel", "name": "gemm"}}] * options.get("kernels", 3)
+                if options.get("replay") and step == "EXTEND":
+                    # a step that replays a graph of one kernel
+                    at = {{"ph": "X", "pid": 1, "tid": 1, "ts": 0, "dur": 100}}
+                    events += [
+                        {{**at, "cat": "user_annotation", "name": "step[EXTEND bs=1 toks=100]"}},
+                        {{**at, "cat": "cuda_runtime", "name": "hipGraphLaunch", "args": {{"correlation": 7}}}},
+                        {{"cat": "kernel", "name": "gemm.kd", "ts": 1, "args": {{"correlation": 7}}}},
+                    ]
                 path = Path(body["output_dir"], f"{{body['profile_id']}}-TP-{{rank}}.trace.json.gz")
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(gzip.compress("\\n".join(events).encode()))
+                text = '{{"traceEvents": [\\n' + ",\\n".join(map(json.dumps, events)) + "\\n]}}"
+                path.write_bytes(gzip.compress(text.encode()))
         # As SGLang answers when num_steps has already ended the profile.
         self.answer(500 if self.path == "/stop_profile" else 200, {{}})
 

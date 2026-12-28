@@ -33,7 +33,7 @@ diff $OUT/decode/report.md example/expected/decode.md && diff $OUT/overview.md e
 |---|---|---|
 | `reuse` | a measured, passing point exists for these sizes, and `--compared` shows its error is not above the native kernel's | yes |
 | `kernel` | the contract takes the call, a kernel or its measurement is missing | yes, with the accuracy condition |
-| `check` | as `reuse`, and nobody compared the two kernels yet | the comparison, not the wiring |
+| `check` | as `reuse`, and nobody compared the two kernels yet; or the two sides' floors and epsilons differ or were not read, and no record of `--verified` settles them | the comparison, not the wiring |
 | `hold` | it is disputed, the review did not confirm it, or the kernel is less exact than the native one; the report says why | no |
 | `low` | the most it could gain is under 0.1% of the step | no |
 
@@ -68,12 +68,30 @@ diff $OUT/decode/report.md example/expected/decode.md && diff $OUT/overview.md e
 - The metrics are `max_abs` and one of `mean_abs`, `rmse` and `relative_l2`: a kernel can be better in one and worse in
   the other. `max_ulp` and `mismatches` may be added. The kernel must be no worse in every metric given.
 - `inputs`, `reference` and `source`: which inputs both kernels ran on, what both were compared with, where the numbers are.
+- `reaches`: needed where the checker found that the two sides differ in a floor or an epsilon. The values that the inputs
+  reach, written as the report writes them (`"1e-10"`, `"finfo.tiny"`): all that only one side has.
 
 A question of several parts is handed out as one, so every part whose kernel exists is compared first, also where another
 part still needs its kernel.
 
 The program checks that the entry is of this call and complete, and that no error is above the native one. It cannot see
 whether the numbers were measured as said: whoever hands the work out reads `source`.
+
+## What a person read in both sources
+
+A floor or an epsilon on one side only holds a question until the errors are compared. Often the source settles it: the
+branch that has it is not taken, or the value is passed by the call. `--verified` names a file of such readings, so that
+nobody reads the same pair twice ([format](verified.py)). Each record names the contract, the framework's function, the
+digest of every source file read on both sides, the functions the sampled calls pass and do not pass, and the constants
+it settles. It applies only while all of that holds. A source that changes, a call that goes another way or a constant
+the record does not name leaves the question to be compared, and the report says why the record did not apply.
+
+- `agree`: the constants are settled. Rounding and the order of sums are not part of a record, so a kernel that exists
+  still waits for the comparison of errors.
+- `differ`: the question is held, with what differs and by how much: whoever takes it on changes the contract or writes
+  a new one.
+
+The file is the runner's: the jobs that answer do not get it, and nothing an answer says is read as a record.
 
 ## Packs from other people
 

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("yaml")  # the recipes are read for the workload
+yaml = pytest.importorskip("yaml")  # the recipes are read for the workload
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 SCRIPTS = REPOSITORY / "harness/automations/shepherd/scripts"
@@ -110,6 +110,10 @@ def checkout(root):
     )
     write(root / "stack.json", (REPOSITORY / "stack.json").read_text())
     write(root / "benchmarks/workload/preflight.py", PREFLIGHT)
+    cli = Path(
+        "benchmarks/workload/__main__.py"
+    )  # read for the switches it takes; the commands are this repository's
+    write(root / cli, (REPOSITORY / cli).read_text())
     record = PROCESS_RECORD / "ps_process_record.py"
     if record.is_file():
         write(root / record.relative_to(REPOSITORY), record.read_text())
@@ -267,7 +271,11 @@ def stated(command):
         for name, words in vars(parser.parse_args(words)).items()
         if words is not None
     }
-    said = {"tp_size": 1, "chunked_prefill_size": 8192, "cuda_graph_config": {"decode": [1, 2]}}
+    said = {
+        "tp_size": 1,
+        "chunked_prefill_size": 8192,
+        "cuda_graph_config": {"decode": {"backend": "full", "bs": [1, 2]}},
+    }
     said |= {
         name: True if not words else words[0] if len(words) == 1 else words for name, words in given.items()
     }
@@ -317,6 +325,7 @@ class Sampling:
             "measure": {},
         }  # what a server says of its arguments beside the common ones
         self.ran = []
+        self.asked = []  # what the sampling is asked for beside its files
         self.fail = None
         # what the server of a failing command leaves in its log
         self.last_words = "the server's last words\n"
@@ -400,6 +409,7 @@ class Sampling:
         out = Path(argv[argv.index("--out") + 1])
         if command == "profile":
             self._records(out, Path(argv[argv.index("--work") + 1]))
+            self._says_its_graphs(out)
         for found in out.glob(
             "repetitions/*/*/c*/result.json"
         ):  # as the real client, which also says what it asked
@@ -409,6 +419,16 @@ class Sampling:
         if command in self.tamper:
             self.tamper[command](out)
         return code
+
+    def _says_its_graphs(self, out):
+        """What an SGLang server writes of the graphs it captured: those the stand-in wrote traces of."""
+        names = [file.name for file in out.glob("traces/graph_capture_profile/*.json*")]
+        if sizes := sorted({int(found[1]) for name in names if (found := re.search(r"_bs_(\d+)_", name))}):
+            with open(out / "server/server.log", "a") as lines:
+                lines.write(
+                    "[t] Capture target decode CUDA graph begin. backend=full, num_tokens_per_req=1\n"
+                )
+                lines.write(f"[t] Capture target decode CUDA graph end. bs={sizes}, elapsed=1.00 s\n")
 
     def _says_its_arguments(self, command, out):
         """The line an SGLang server writes at its start, in the log of each server of the command."""
@@ -500,6 +520,7 @@ class Sampling:
         asked = write(self.out / "preflight_request.json", json.dumps(asked | request))
         argv = [plan, self.out, "--tree", self.tree, "--request", asked, "--tracelens", self.tracelens]
         argv += ["--warm-cache", self.warm] if self.warm else []
+        argv += self.asked
         return capture.main([str(word) for word in argv])
 
     def said(self):
@@ -602,6 +623,75 @@ def test_the_stacks_aiter_is_recorded_as_the_stacks(sampling):
     assert (aiter["source"], aiter["commit"], aiter["replaced_by_install"]) == ("stack", STACK_COMMIT, True)
     assert aiter["stack_commit"] == STACK_COMMIT
     assert json.loads((sampling.out / "capture/sources.json").read_text())["aiter_stack"] == "stack"
+
+
+# a model e2e.yaml does not have: the daily four-card one under another name, served by a copy of its recipe
+REGISTERED = "dsv41flash-again/mi355x/sglang/8k1k"
+
+
+def registration(sampling, revision="abc123"):  # the snapshot the stand-in's hub holds
+    """Write a runner's file of that model and give its path."""
+    from_the_tree = REPOSITORY / "benchmarks/e2e_perf"
+    model = yaml.safe_load((from_the_tree / "e2e.yaml").read_text())["models"]["dsv41flash-fp4-tp4"]
+    model["weights"] = model["weights"] | {"revision": revision}
+    model["recipes"] = {"mi355x/sglang": {"file": "serving.json", "aiter": "image"}}
+    recipe = from_the_tree / "recipes/DeepSeek/mi355x/sglang/serving.dsv41flash-fp4-tp4.json"
+    write(sampling.root / "runner/serving.json", recipe.read_text())
+    given = {"models": {REGISTERED.partition("/")[0]: model}}
+    return write(sampling.root / "runner/registered.yaml", yaml.safe_dump(given))
+
+
+def planned_with(sampling, file):
+    """Make the plan of the run one of the registered model, as new_sample does with the runner's file."""
+    asked = {"workload": REGISTERED, "concurrency": CONCURRENCY, "registered": str(file)}
+    said = capture.resolve(sampling.tree, asked, dict(os.environ))
+    sampling.plan |= asked | {
+        "recipe_file": said["recipe_file"],
+        "recipe_sha256": said["recipe_sha256"],
+        "registered_sha256": said["registered_sha256"],
+        "weights": said["weights"],
+    }
+
+
+@needs_187
+def test_a_registered_models_sample_holds_what_was_registered(sampling, tmp_path):
+    file = registration(sampling)
+    planned_with(sampling, file)
+    assert sampling.run() == 0
+    assert all(argv[argv.index("--registered") + 1] == str(file) for _, argv, _ in sampling.ran)
+    made = sampling.out / "capture"
+    manifest = json.loads((made / "manifest.json").read_text())
+    assert manifest["workload"] == REGISTERED
+    assert manifest["registered"] == {"sha256": sampling.plan["registered_sha256"]}
+    from utils.files import sha256_json
+
+    record = json.loads((made / "registered/record.json").read_text())
+    assert sha256_json(record) == sampling.plan["registered_sha256"]
+    assert record["weights"]["revision"] == "abc123"
+    assert json.loads((made / "registered/recipe.json").read_text()) == record["recipe"]
+
+    # the registry lists it under the digest, and gives it to a plan of the same registration alone
+    out = sampling.out
+    (out / "baseline/step_time.json").write_text(json.dumps({"usable": True, "share_denominator_ms": 10.0}))
+    assert admitted.main([str(out / "plan.json"), str(out), str(out / "admission.json")]) == 0
+    listed = tmp_path / "samples.json"
+    entry = registry.add(listed, tmp_path / "keep", out, sampling.plan, sampling.tree)
+    assert entry["registered_sha256"] == sampling.plan["registered_sha256"]
+    assert registry.find(listed, sampling.plan) == (entry, [])
+    for other in ("0" * 64, None):
+        assert registry.find(listed, sampling.plan | {"registered_sha256": other}) == (None, [])
+    with pytest.raises(registry.Refused, match="not of the registration"):
+        registry.add(
+            listed, tmp_path / "keep", out, sampling.plan | {"registered_sha256": "0" * 64}, sampling.tree
+        )
+
+
+@needs_187
+def test_a_registration_that_changed_after_the_plan_stops_before_anything_runs(sampling):
+    planned_with(sampling, registration(sampling))
+    registration(sampling, revision="d" * 40)  # the same file, the same recipe, other weights
+    stops(sampling, "setup", "differs from the plan in: registration")
+    assert not sampling.ran and not (sampling.out / "logs/preflight.log").exists()
 
 
 def stops(sampling, step, message, code=None, **run):
@@ -1952,6 +2042,215 @@ def stopped_over_ranks(sampling, match):
     assert match in sampling.said()["failed"]["why"], sampling.said()["failed"]["why"]
 
 
+def graph_log(*captured, extra=()):
+    """The lines of an SGLang server that captured the graphs ``captured`` names, each with the batch sizes 1 and 2."""
+    lines = [
+        "[t] Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8], avail mem=1.00 GB",
+        "[t] Capture target prefill CUDA graph end. elapsed=1.00 s, avail mem=1.00 GB.",
+    ]
+    for what in captured:
+        # the target's sizes are said at the end, a draft's at the beginning
+        begin, end = ("", "bs=[1, 2], ") if what.startswith("target ") else (", bs=[1, 2]", "")
+        lines.append(f"[t] Capture {what} CUDA graph begin. backend=full{begin}, avail mem=1.00 GB")
+        lines.append(f"[t] Capture {what} CUDA graph end. {end}elapsed=1.00 s, avail mem=1.00 GB.")
+    return [*lines, *extra]
+
+
+def said_graphs(backend="full", **said):
+    """The statement of an SGLang server's arguments, as far as its graphs go."""
+    held = {"cuda_graph_config": {"decode": {"backend": backend, "bs": [1, 2]}}} | said
+    return f"[t] server_args={held!r}"
+
+
+def graph_profile(root, names, log, refused=(), arguments=None, unchecked=None):
+    listed = [{"file": f"traces/graph_capture_profile/{name}_rank0.json.gz"} for name in names]
+    moved = [{"file": f"{name}_rank0.json.gz"} for name in refused]
+    write(
+        root / "manifest.json", json.dumps({"graph_captures": listed, "capture_stacks": {"refused": moved}})
+    )
+    stated = said_graphs() if arguments is None else arguments
+    write(root / "server/server.log", "\n".join([stated, *log]) + "\n")
+    return capture.unlike_graphs(root, unchecked)
+
+
+SPECULATIVE = ("target verify", "draft decode", "draft extend")
+RUNNERS = ("DecodeCudaGraphRunner", "EAGLEDraftCudaGraphRunner", "EAGLEDraftExtendCudaGraphRunner")
+WHOLE = [f"{runner}_bs_{size}" for runner in RUNNERS for size in (1, 2)]
+
+
+def test_the_graphs_a_server_says_it_captured_are_all_there(tmp_path):
+    assert graph_profile(tmp_path, WHOLE, graph_log(*SPECULATIVE)) == []
+    plain = ["DecodeCudaGraphRunner_bs_1", "DecodeCudaGraphRunner_bs_2"]
+    assert graph_profile(tmp_path, plain, graph_log("target decode")) == []
+
+
+@pytest.mark.parametrize("what, runner", list(zip(SPECULATIVE, RUNNERS)))
+def test_a_whole_kind_of_graph_that_is_not_there_is_found(tmp_path, what, runner):
+    names = [name for name in WHOLE if not name.startswith(runner + "_")]
+    (wrong,) = graph_profile(tmp_path, names, graph_log(*SPECULATIVE))
+    assert f"the {what} graphs" in wrong and "no trace of one" in wrong
+
+
+def test_a_batch_size_that_is_not_there_is_found_unless_the_profile_moved_it_aside(tmp_path):
+    lacked = "EAGLEDraftCudaGraphRunner_bs_2"
+    names = [name for name in WHOLE if name != lacked]
+    (wrong,) = graph_profile(tmp_path, names, graph_log(*SPECULATIVE))
+    assert "draft decode" in wrong and "[2]" in wrong
+    assert graph_profile(tmp_path, names, graph_log(*SPECULATIVE), refused=[lacked]) == []
+
+
+def test_a_kind_all_of_which_was_moved_aside_is_lacked(tmp_path):
+    moved = [name for name in WHOLE if name.startswith("EAGLEDraftExtend")]
+    names = [name for name in WHOLE if name not in moved]
+    (wrong,) = graph_profile(tmp_path, names, graph_log(*SPECULATIVE), refused=moved)
+    assert "draft extend" in wrong
+
+
+def test_each_of_the_two_decode_graphs_has_to_be_there(tmp_path):
+    dual = graph_log(
+        "target verify", extra=["[t] [dense-decode] DSA dual-graph enabled: capturing dense + sparse"]
+    )
+    both = [f"DecodeCudaGraphRunner_bs_{size}_{kind}" for size in (1, 2) for kind in ("dense", "sparse")]
+    assert graph_profile(tmp_path, both, dual) == []
+    (wrong,) = graph_profile(tmp_path, [name for name in both if "sparse" not in name], dual)
+    assert "sparse target verify" in wrong and "[1, 2]" in wrong
+
+
+@pytest.mark.parametrize(
+    "names, log, match",
+    [
+        ([*WHOLE, "DecodeCudaGraphRunner_bs_3"], graph_log(*SPECULATIVE), "the server does not name"),
+        (WHOLE, ["[t] ready"], "says nothing of the graphs"),
+        (WHOLE, graph_log(*SPECULATIVE, "tree draft"), "does not know"),
+        (WHOLE, graph_log(*SPECULATIVE)[:-1], "does not say it ended"),
+    ],
+)
+def test_graph_traces_that_cannot_be_held_to_the_server_are_said(tmp_path, names, log, match):
+    wrong = graph_profile(tmp_path, names, log)
+    assert any(match in one for one in wrong), wrong
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        said_graphs("disabled"),
+        said_graphs(disable_decode_cuda_graph=True),
+        said_graphs(disable_cuda_graph=True),
+    ],
+)
+def test_a_server_that_replays_no_graph_owes_none(tmp_path, arguments):
+    assert graph_profile(tmp_path, [], ["[t] ready"], arguments=arguments) == []
+
+
+def test_a_server_that_replays_graphs_owes_traces_whatever_its_log_says(tmp_path):
+    (wrong,) = graph_profile(tmp_path, [], ["[t] ready"])
+    assert "holds no trace of the capture of one" in wrong
+
+
+@pytest.mark.parametrize(
+    "arguments, match",
+    [
+        ("[t] ready", "does not say the server's arguments"),
+        ("[t] server_args={'tp_size': 1}", "do not say whether it captures graphs"),
+        (said_graphs().replace("'backend'", "'engine'"), "do not say whether it captures graphs"),
+    ],
+)
+def test_arguments_that_do_not_say_whether_graphs_are_captured_are_refused(tmp_path, arguments, match):
+    (wrong,) = graph_profile(tmp_path, WHOLE, graph_log(*SPECULATIVE), arguments=arguments)
+    assert match in wrong
+
+
+@pytest.mark.parametrize(
+    "what, said",
+    [
+        ("frozen-kv mtp draft", "Capture Frozen-KV MTP draft cuda graph"),
+        ("draft extend", "Capture single-CG draft extend"),
+    ],
+)
+def test_a_kind_said_in_other_words_of_the_engine_is_held_too(tmp_path, what, said):
+    target = ["DecodeCudaGraphRunner_bs_1", "DecodeCudaGraphRunner_bs_2"]
+    log = graph_log("target verify", extra=[f"[t] {said} begin.", f"[t] {said} end."])
+    wrong = graph_profile(tmp_path, target, log)
+    assert any(f"captured the {what} graphs" in one and "no trace of one" in one for one in wrong), wrong
+
+
+@pytest.mark.parametrize(
+    "said",
+    [("Capture draft extend CUDA graph", " step=1,"), ("Capture single-CG draft extend", "")],
+)
+def test_a_draft_extend_that_lists_no_batch_size_is_held_to_its_traces(tmp_path, said):
+    kind, step = said
+    log = [f"[t] {kind} begin.{step} avail mem=1.00 GB", f"[t] {kind} end.{step} elapsed=1.00 s"]
+    extend = ["MultiLayerEagleDraftExtendCudaGraphRunner_bs_1"]
+    assert graph_profile(tmp_path, extend, log) == []
+    (wrong,) = graph_profile(tmp_path, ["DecodeCudaGraphRunner_bs_1"], log)
+    assert "the draft extend graphs" in wrong and "no trace of one" in wrong
+
+
+@pytest.mark.parametrize("other", ["draft decode", "draft verify"])
+@pytest.mark.parametrize(
+    "said",
+    [("Capture draft extend CUDA graph", " step=1,"), ("Capture single-CG draft extend", "")],
+)
+def test_a_draft_extend_is_held_to_the_batch_sizes_the_draft_drafts_at(tmp_path, said, other):
+    kind, step = said
+    lines = [f"[t] {kind} begin.{step} avail mem=1.00 GB", f"[t] {kind} end.{step} elapsed=1.00 s"]
+    log = graph_log(other, extra=lines)
+    draft = [f"EAGLEDraftCudaGraphRunner_bs_{size}" for size in (1, 2)]
+    extend = [f"MultiLayerEagleDraftExtendCudaGraphRunner_bs_{size}" for size in (1, 2)]
+    assert graph_profile(tmp_path, draft + extend, log) == []
+    (wrong,) = graph_profile(tmp_path, draft + extend[:1], log)
+    assert "draft extend graphs" in wrong and "[2]" in wrong
+    assert graph_profile(tmp_path, draft + extend[:1], log, refused=extend[1:]) == []
+
+
+def test_graphs_no_line_gives_the_batch_sizes_of_are_said_to_be_unchecked(tmp_path):
+    lines = [
+        "[t] Capture single-CG draft extend begin. avail mem=1.00 GB",
+        "[t] Capture single-CG draft extend end.",
+    ]
+    extend = ["MultiLayerEagleDraftExtendCudaGraphRunner_bs_1"]
+    target = [f"DecodeCudaGraphRunner_bs_{size}" for size in (1, 2)]
+    unchecked = []
+    assert (
+        graph_profile(tmp_path, target + extend, graph_log("target verify", extra=lines), unchecked=unchecked)
+        == []
+    )
+    assert unchecked == [
+        "the batch sizes of the draft extend graphs are not checked: the server's log lists none"
+    ]
+    draft = [f"EAGLEDraftCudaGraphRunner_bs_{size}" for size in (1, 2)]
+    log = graph_log("target verify", "draft decode", extra=lines)
+    unchecked = []
+    assert graph_profile(tmp_path, target + draft + extend, log, unchecked=unchecked) != []
+    assert unchecked == []  # the draft's sizes are listed: the extend is held to them
+
+
+def test_the_traces_names_say_there_are_two_graphs_where_the_log_does_not(tmp_path):
+    dense = [f"DecodeCudaGraphRunner_bs_{size}_dense" for size in (1, 2)]
+    (wrong,) = graph_profile(tmp_path, dense, graph_log("target verify"))
+    assert "sparse target verify" in wrong and "[1, 2]" in wrong
+
+
+@pytest.mark.parametrize("listed", ["bs=(1, 2)", "batch_sizes=[1, 2]", "bs=[1, 2, ...]", "bs=[]"])
+def test_batch_sizes_that_cannot_be_read_are_refused(tmp_path, listed):
+    log = [line.replace("bs=[1, 2]", listed) for line in graph_log("target verify")]
+    wrong = graph_profile(tmp_path, ["DecodeCudaGraphRunner_bs_1"], log)
+    assert any("batch sizes of the target verify graphs cannot be read" in one for one in wrong), wrong
+
+
+@needs_187
+def test_a_profile_without_a_graph_its_server_captured_stops_before_the_baseline(sampling):
+    def lose(out):
+        manifest = json.loads((out / "manifest.json").read_text())
+        (out / "manifest.json").write_text(json.dumps(manifest | {"graph_captures": []}))
+
+    sampling.tamper["profile"] = lose
+    assert sampling.run() == capture.EXIT["versions"], sampling.said()["failed"]
+    assert "the target decode graphs" in sampling.said()["failed"]["why"]
+    assert "measure" not in [command for command, *_ in sampling.ran]
+
+
 def without_process(out, rank):
     (out / f"processes/process.{PIDS[rank]}.json").unlink()
 
@@ -2392,3 +2691,143 @@ def test_a_run_that_stops_still_saves_what_was_built(warming):
     warming.fail = "measure"
     stops(warming, "baseline", "exit code 1")
     assert warming.said()["warm_cache"]["saved"]["entries"]["aklr-kernels/hip"] == 1
+
+
+DISPATCH = {"AKLR_TRACE", "AKLR_EXPORT", "AKLR_EXPORT_DIR"}
+
+
+def started(monkeypatch):
+    """(its log, its AKLR variables) of each server a run starts."""
+    from e2e_perf import runtime
+
+    seen, real = [], runtime.start_server
+
+    def start_server(command, env, log, cwd=None):
+        seen.append((Path(log), {name: value for name, value in env.items() if name.startswith("AKLR_")}))
+        return real(command, env, log, cwd)
+
+    monkeypatch.setattr(runtime, "start_server", start_server)
+    return seen
+
+
+def said_of(reason):
+    result = "served" if reason == "-" else "fallback"
+    return (
+        f"[aklr op] pid=7 contract=moe@1.0 scenario=moe point=n=8 result={result} kernel=- reason={reason}\n"
+    )
+
+
+def dispatching(sampling, profiled="-", timed="-", records="{}\n"):
+    """Both servers log one dispatch, with the reason given (None: no line), and the profiled one writes ``records``."""
+    sampling.asked = ["--dispatch-records"]
+
+    def say(log, reason):
+        if reason is not None:
+            with open(log, "a") as lines:
+                lines.write(said_of(reason))
+
+    def of_the_profiled(out):
+        say(out / "server/server.log", profiled)
+        write(out / "call_records/calls.pid7.run.jsonl", records)
+
+    def of_the_timed(out):
+        for log in out.glob("repetitions/*/server.log"):
+            say(log, timed)
+
+    sampling.tamper = {"profile": of_the_profiled, "measure": of_the_timed}
+
+
+def recorded(sampling):
+    return json.loads((sampling.out / "capture/manifest.json").read_text())["dispatch_records"]
+
+
+@needs_187
+def test_no_server_logs_or_keeps_its_dispatches_unless_asked(sampling, monkeypatch):
+    seen = started(monkeypatch)
+    assert sampling.run() == 0
+    assert len(seen) == 3  # the profiled server and two timed ones
+    assert not any(DISPATCH & set(env) for _, env in seen)
+    assert not {"--trace-dispatch", "--call-records"} & {
+        word for _, words, _ in sampling.ran for word in words
+    }
+    assert recorded(sampling) == {"on": False}
+    assert "extra_env" not in json.loads((sampling.out / "capture/results.json").read_text())
+
+
+@needs_187
+def test_both_servers_log_their_dispatches_and_the_profiled_one_alone_keeps_them(sampling, monkeypatch):
+    seen = started(monkeypatch)
+    dispatching(sampling)
+    assert sampling.run() == 0
+    (first, profiled), *timed = seen
+    assert (profiled["AKLR_TRACE"], profiled["AKLR_EXPORT"]) == ("op", "1")
+    assert Path(profiled["AKLR_EXPORT_DIR"]) == first.parents[1] / "call_records"
+    assert [sorted(DISPATCH & set(env)) for _, env in timed] == [["AKLR_TRACE"]] * 2
+    assert recorded(sampling) == {"on": True, "compared": "same", "distinct": 1, "records": "call_records"}
+    assert (sampling.out / "capture/call_records/calls.pid7.run.jsonl").read_text() == "{}\n"
+    assert sampling.said()["warnings"] == []
+
+
+@needs_187
+def test_records_of_a_server_that_dispatches_otherwise_are_not_the_samples(sampling):
+    dispatching(sampling, profiled="no_workload")
+    assert sampling.run() == 0  # the rest of the sample is judged as before
+    said = recorded(sampling)
+    assert said["compared"] == "differs" and "records" not in said
+    assert said["only_profiled"] == ["moe@1.0 moe fallback no_workload"]
+    assert said["only_timed"] == ["moe@1.0 moe served -"]
+    assert not (sampling.out / "capture/call_records").exists()
+    assert (sampling.out / "logs/call_records_not_the_services/calls.pid7.run.jsonl").is_file()
+    assert "were not held to the timed server" in sampling.said()["warnings"][-1]
+
+
+@needs_187
+@pytest.mark.parametrize("silent", ["profiled", "timed"])
+def test_records_that_could_not_be_held_to_the_timed_server_say_so(sampling, silent):
+    dispatching(sampling, **{silent: None})
+    assert sampling.run() == 0
+    said = recorded(sampling)
+    assert said["compared"] == "unchecked" and silent in said["why"]
+    assert said["records"] == "call_records" and (sampling.out / "capture/call_records").is_dir()
+    assert "were not held to the timed server" in sampling.said()["warnings"][-1]
+
+
+@needs_187
+def test_records_over_their_limit_are_left_out(sampling, monkeypatch):
+    monkeypatch.setattr(capture.dispatch_records, "RECORDS_LIMIT", 2)
+    dispatching(sampling)
+    assert sampling.run() == 0
+    assert recorded(sampling)["records_left_out"] == "3 bytes, over the limit of 2"
+    assert not (sampling.out / "capture/call_records").exists()
+
+
+@needs_187
+def test_nothing_is_turned_on_where_a_plugin_reads_the_export_flag(sampling, monkeypatch):
+    write(
+        sampling.tree / "aklr/plugins/sglang/route.py",
+        "from aklr.core.platform import env\nX = env.AKLR_EXPORT\n",
+    )
+    git(sampling.tree, "add", "-A")
+    git(sampling.tree, "commit", "-qm", "a route that reads it")
+    sampling.plan["commit"] = git(sampling.tree, "rev-parse", "HEAD")
+    seen = started(monkeypatch)
+    sampling.asked = ["--dispatch-records"]
+    assert sampling.run() == 0
+    assert not any(DISPATCH & set(env) for _, env in seen)
+    assert recorded(sampling) == {
+        "on": False,
+        "why": "a plugin this server loads reads AKLR_EXPORT: aklr/plugins/sglang/route.py:2",
+    }
+    assert any(warning.startswith("no dispatch records") for warning in sampling.said()["warnings"])
+
+
+@needs_187
+def test_nothing_is_turned_on_in_a_tree_whose_workload_does_not_take_the_switches(sampling, monkeypatch):
+    write(sampling.tree / "benchmarks/workload/__main__.py", 'command.add_argument("--route-record")\n')
+    git(sampling.tree, "commit", "-qam", "an older workload")
+    sampling.plan["commit"] = git(sampling.tree, "rev-parse", "HEAD")
+    seen = started(monkeypatch)
+    sampling.asked = ["--dispatch-records"]
+    assert sampling.run() == 0
+    assert not any(DISPATCH & set(env) for _, env in seen)
+    assert recorded(sampling)["on"] is False and "does not take --trace-dispatch" in recorded(sampling)["why"]

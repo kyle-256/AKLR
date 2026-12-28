@@ -17,6 +17,7 @@ import fnmatch
 import functools
 import gzip
 import hashlib
+import importlib.util
 import json
 import queue
 import re
@@ -40,6 +41,11 @@ import parallel  # noqa: E402
 import routes  # noqa: E402
 import takeover  # noqa: E402
 import untool  # noqa: E402
+
+# coverage.py goes onto a node by itself, so what both of them nest by lives there; "coverage" alone names a package
+_spec = importlib.util.spec_from_file_location("aklr_arg_coverage", FIND / "coverage.py")
+ARGS = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ARGS)
 
 FRAME = re.compile(r"^(.*)\((\d+)\): (.+)$")
 PACKAGES = ("aklr", "aiter", "sglang", "vllm")
@@ -225,37 +231,20 @@ def launches_of(path, sources, seen):
             if cat == "cpu_op" and "External id" in args:
                 by_id[args["External id"]] = e
     del events
-    starts, parents = {}, {}
-    for key, found in spans.items():
-        found.sort(key=lambda e: (e["ts"], -e["dur"]))
-        starts[key] = [e["ts"] for e in found]
-        above, held = parents.setdefault(key, []), []
-        for i, e in enumerate(found):
-            while held and found[held[-1]]["ts"] + found[held[-1]]["dur"] < e["ts"] + e["dur"]:
-                held.pop()
-            above.append(held[-1] if held else -1)
-            held.append(i)
+    nested = {key: ARGS.Around(found) for key, found in spans.items()}
 
     def chain(launch):
         """The spans open around a launch, innermost first."""
         key = launch.get("pid"), launch.get("tid")
-        found = spans.get(key, [])
-        i, end, out = (
-            bisect.bisect_right(starts.get(key, []), launch["ts"]) - 1,
-            launch["ts"] + launch.get("dur", 0),
-            [],
-        )
-        while i >= 0:
-            if found[i]["ts"] + found[i]["dur"] >= end:
-                out.append(found[i])
-            i = parents[key][i]
-        return out
+        return nested[key](launch) if key in nested else []
 
     # the shape profiler writes a launch's record before the launch, not around it: a launch owns the records
     # written on its thread since the launch before
     records, launched = collections.defaultdict(list), collections.defaultdict(list)
-    for key, found in spans.items():
-        records[key] = [e for e in found if e["cat"] == "cpu_op" and e["name"].startswith("kernel_shapes::")]
+    for key, held in nested.items():
+        records[key] = [
+            e for e in held.events if e["cat"] == "cpu_op" and e["name"].startswith("kernel_shapes::")
+        ]
     for correlation, launch in runtime.items():
         if correlation in kernels or launch["args"].get("kernel"):
             launched[launch.get("pid"), launch.get("tid")].append(launch["ts"])
@@ -805,6 +794,32 @@ def dispatcher_frame(rel):
     return str(rel).startswith("aklr/core/runtime/") and not str(rel).endswith("/_vllm_hook_registry.py")
 
 
+kernel_sources = functools.cache(capture.kernel_hashes)
+
+
+def borrowers(root, stacks):
+    """Who of AKLR's had torch emit a library kernel: the innermost frame of AKLR's own, in its tree or in a kernel
+    package built from it (with a schema of the tree that holds that package), and the torch operator it called."""
+    found = collections.Counter()
+    for stack in stacks:
+        frame = next(
+            (
+                f
+                for f in stack["frames"]
+                if f["file"] and (f["package"] == "aklr" or capture.CACHED.search(f["file"]))
+            ),
+            None,
+        )
+        by = schema = None
+        if frame and (cached := capture.CACHED.search(frame["file"])):
+            schema = kernel_sources(root).get(cached[1])
+            by = f"kernel package {cached[1]} {Path(frame['file']).name}:{frame['line']} {frame['function']}"
+        elif frame:
+            by = f"{frame['rel']}:{frame['line']} {frame['function']}"
+        found[by, schema, stack["ops"][0]] += stack["launches"]
+    return [{"by": b, "schema": s, "operator": o, "launches": n} for (b, s, o), n in found.most_common()]
+
+
 def dispatched_source(root, walker, contracts, stacks, raw, full):
     """For a kernel that ran through AKLR's dispatcher: the contracts the calling plugin function can call, and which of
     their schemas write a kernel of this name. None: it never ran through the dispatcher."""
@@ -829,6 +844,8 @@ def dispatched_source(root, walker, contracts, stacks, raw, full):
     names = sorted({c for _, cs in called for c in cs})
     paths = [x["path"] for c in names for x in contracts.get(c, [])]
     by = [p for p in paths if writes(root, p, raw, locate.symbol_of(full))]
+    # a library's kernel, borrowed: the operator nearest every dispatched launch of it is torch's, whatever its name
+    library = not by and all(s["ops"] and s["ops"][0].startswith("aten::") for s in through)
     return {
         "launches_dispatched": sum(s["launches"] for s in through),
         "called_from": [
@@ -837,7 +854,8 @@ def dispatched_source(root, walker, contracts, stacks, raw, full):
         "schemas_checked": len(paths),
         "written_by": by[:8],
         "written_by_count": len(by),
-        "library_kernel": full.replace("void ", "").startswith("at::"),
+        "library_kernel": library,
+        "borrowed_by": borrowers(root, through) if library else [],
     }
 
 
@@ -1603,6 +1621,11 @@ def main(argv=None):
         "its calling plugin function can call",
         "dispatched_kernels": len(in_tree),
         "library_kernels": [plain.get(n, n) for n, f in in_tree.items() if f["library_kernel"]],
+        "borrowed": [
+            {"kernel": plain.get(n, n), "borrowed_by": f["borrowed_by"]}
+            for n, f in in_tree.items()
+            if f["library_kernel"]
+        ],
         "without_source": lost,
         "tree_may_be_wrong": bool(lost),
     }

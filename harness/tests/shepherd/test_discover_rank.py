@@ -1,5 +1,6 @@
 """What must never be handed out, what comes first, and that nothing an agent wrote can act on GitHub."""
 
+import hashlib
 import itertools
 import json
 import sys
@@ -908,3 +909,192 @@ def test_a_directory_that_is_no_tree_stops_it(tmp_path, capsys):
     assert "is no AKLR tree" in capsys.readouterr().err
     with pytest.raises(SystemExit, match="cannot be read"):
         rank.facts_of(tmp_path)
+
+
+APART = {"status": "differ", "native_only": ["1e-30"], "contract_only": ["1e-10"]}
+
+
+def held_for_constants(constants=APART, ready="ready"):
+    dispatch = {"to": "hold", "holds": ["constants"], "said": []}
+    return question("Q1", ["h2"], ready=ready, one={"constants": constants}, dispatch=dispatch)
+
+
+def test_constants_that_differ_send_a_question_to_be_compared_first(world):
+    got = world(held_for_constants(), compared={})[0]
+    assert ids(got, "check") == ["Q1"] and not ids(got, "reuse") and not ids(got, "hold")
+
+
+@pytest.mark.parametrize(
+    "reaches, listed", [(None, "check"), (["1e-10"], "check"), (["1e-10", "1e-30"], "reuse")]
+)
+def test_only_a_comparison_that_reaches_the_values_settles_them(world, reaches, listed):
+    said = comparison() | ({"reaches": reaches} if reaches else {})
+    got = world(held_for_constants(), compared={"g1:Q1": said})[0]
+    assert ids(got, listed) == ["Q1"]
+
+
+def test_constants_that_were_not_read_are_settled_by_a_comparison_alone(world):
+    one = held_for_constants({"status": "unchecked", "why": "no reference"})
+    assert ids(world(one, compared={})[0], "check") == ["Q1"]
+    assert ids(world(one, compared={"g1:Q1": comparison()})[0], "reuse") == ["Q1"]
+
+
+def test_a_missing_kernel_is_not_handed_out_while_the_constants_differ(world):
+    got = world(held_for_constants(ready="needs_points"), compared={})[0]
+    assert ids(got, "check") == ["Q1"] and not ids(got, "kernel")
+
+
+def test_a_worse_kernel_is_held_whatever_it_reaches(world):
+    said = comparison(native=0.01, aklr=0.02, reaches=["1e-10", "1e-30"])
+    got = world(held_for_constants(), compared={"g1:Q1": said})[0]
+    assert ids(got, "hold") == ["Q1"]
+
+
+def test_a_missing_kernel_is_not_handed_out_while_the_constants_are_not_read(world):
+    one = held_for_constants({"status": "unchecked", "why": "no reference"}, ready="needs_points")
+    got = world(one, compared={})[0]
+    assert ids(got, "check") == ["Q1"] and not ids(got, "kernel")
+
+
+def test_the_report_does_not_ask_to_compare_a_kernel_that_is_not_there(world):
+    one = held_for_constants(ready="needs_points")
+    one["originals"][0]["needs"] = ["kernel"]
+    text = world(one, compared={})[1]
+    assert "No kernel at this point can be compared yet" in text and "Constants differ" in text
+    one["originals"].append(one["originals"][0] | {"id": "g2:A", "after_wiring": "ready", "needs": []})
+    assert "No kernel at this point can be compared yet" not in world(one, compared={})[1]
+
+
+# what a person read in both sources
+
+READ_FILES = {
+    "sglang": {"sglang/srt/m.py": "FLOOR = 1e-30\n"},
+    "aklr": {"aklr/reference.py": "FLOOR = 1e-10\n"},
+}
+
+
+def record(**more):
+    sources = {
+        package: {file: hashlib.sha256(text.encode()).hexdigest() for file, text in files.items()}
+        for package, files in READ_FILES.items()
+    }
+    return {
+        "contract": "gemm@1.0",
+        "native": {"package": "sglang", "file": SITE["file"], "function": "forward"},
+        "sources": sources,
+        "constants": ["1e-30", "1e-10"],
+        "verdict": "agree",
+        "basis": ["m.py:1 the floor is never reached"],
+        "by": "a reader",
+    } | more
+
+
+@pytest.fixture
+def read(world, tmp_path):
+    """The world, with the sources on disk; ``read(*records)`` gives the arguments that pass records to rank."""
+    tree = tmp_path / "tree"
+    roots = {"sglang": tmp_path / "sglang", "aiter": tmp_path / "aiter", "aklr": tree}
+    for package, files in READ_FILES.items():
+        for file, text in files.items():
+            (roots[package] / file).parent.mkdir(parents=True, exist_ok=True)
+            (roots[package] / file).write_text(text)
+    sources = {name: {"root": str(roots[name])} for name in ("sglang", "aiter")}
+    (world.pack / "index.json").write_text(json.dumps({"inputs": {"sources": sources}}))
+
+    def given(*records, schema="aklr-verified-constants/1"):
+        said = tmp_path / "records.json"
+        said.write_text(json.dumps({"schema": schema, "records": list(records)}))
+        return ["--tree", str(tree), "--verified", str(said)]
+
+    given.roots = roots
+    return given
+
+
+def test_a_record_that_the_two_sides_agree_settles_the_constants(world, read):
+    got, report = world(held_for_constants(), extra=read(record()))
+    assert ids(got, "reuse") == ["Q1"] and "**Read by hand**" in report and "a reader" in report
+    got, _ = world(held_for_constants(), compared={}, extra=read(record()))
+    assert ids(got, "check") == ["Q1"]  # the errors of the two kernels are still not known
+
+
+@pytest.mark.parametrize("constants", [APART, {"status": "none"}])
+def test_a_record_that_they_differ_holds_the_question_and_says_how(world, read, constants):
+    said = record(verdict="differ", difference="11873 of 32640 scale bytes, below 5.1e-11")
+    got, report = world(held_for_constants(constants), extra=read(said))
+    assert ids(got, "hold") == ["Q1"] and got["hold"][0]["holds"]["other_arithmetic"] == said["difference"]
+    assert "11873 of 32640" in report
+
+
+def test_of_two_records_that_apply_the_one_that_says_they_differ_is_taken(world, read):
+    apart = record(verdict="differ", difference="a floor")
+    got = world(held_for_constants(), extra=read(record(), apart))[0]
+    assert ids(got, "hold") == ["Q1"]
+
+
+PASSED = {"package": "aiter", "file": "aiter/ops/gemm.py", "function": "mm"}
+
+
+@pytest.mark.parametrize(
+    "more, why",
+    [
+        ({"through": [PASSED | {"function": "other"}]}, "does not pass other"),
+        ({"not_through": [PASSED]}, "passes mm"),
+        ({"params": {"a": "quantized"}}, "the params a are not as they were read"),
+        ({"constants": ["1e-30"]}, "the program reads 1e-10"),
+    ],
+)
+def test_a_record_applies_only_while_all_of_it_holds(world, read, more, why):
+    read_by_program = APART | {"native": {"1e-30": ["m.py:1"]}, "reference": {"1e-10": ["r.py:1"]}}
+    got, report = world(held_for_constants(read_by_program), extra=read(record(**more)))
+    assert ids(got, "check") == ["Q1"] and "**A record does not apply**: " in report and why in report
+
+
+@pytest.mark.parametrize("package, file", [("sglang", "sglang/srt/m.py"), ("aklr", "aklr/reference.py")])
+def test_a_source_that_changed_on_either_side_voids_the_record(world, read, package, file):
+    arguments = read(record())
+    (read.roots[package] / file).write_text("FLOOR = 1e-20\n")
+    got, report = world(held_for_constants(), extra=arguments)
+    assert ids(got, "check") == ["Q1"] and "is not the file that was read" in report
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        {"contract": "other@1.0"},
+        {"native": {"package": "sglang", "file": SITE["file"], "function": "backward"}},
+    ],
+)
+def test_a_record_of_another_contract_or_function_says_nothing(world, read, more):
+    got, report = world(held_for_constants(), extra=read(record(**more)))
+    assert ids(got, "check") == ["Q1"] and "record does not apply" not in report
+
+
+def test_nothing_an_answer_carries_is_taken_as_a_reading(world, read):
+    one = held_for_constants()
+    one["originals"][0]["source_reading"] = {"record": record()}
+    assert ids(world(one, compared={})[0], "check") == ["Q1"]
+    assert ids(world(one, compared={}, extra=read())[0], "check") == ["Q1"]
+
+
+@pytest.mark.parametrize(
+    "more, fault",
+    [
+        ({"by": " "}, "contract or by is empty"),
+        ({"verdict": "close"}, "verdict is none of"),
+        ({"verdict": "differ"}, "says in difference what"),
+        ({"basis": []}, "basis is empty"),
+        ({"sources": {"sglang": {SITE["file"]: "0"}}}, "files of both sides"),
+        ({"sources": {"sglang": {"other.py": "0"}, "aklr": {"a.py": "0"}}}, "not among its sources"),
+        ({"note": "x"}, "it has note"),
+    ],
+)
+def test_a_record_that_cannot_be_read_stops_the_ranking(world, read, more, fault):
+    with pytest.raises(SystemExit, match=fault):
+        world(held_for_constants(), extra=read(record(**more)))
+
+
+def test_a_file_of_another_schema_stops_it_and_records_need_the_tree(world, read):
+    with pytest.raises(SystemExit, match="is not aklr-verified-constants/1"):
+        world(held_for_constants(), extra=read(schema="other"))
+    with pytest.raises(SystemExit, match="needs --tree"):
+        world(held_for_constants(), extra=read()[2:])

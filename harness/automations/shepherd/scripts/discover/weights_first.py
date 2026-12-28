@@ -3,7 +3,7 @@ here, and sample only where the look ends with 0 and shows a licence for each re
 it. The look prints what ``preflight.py weights`` prints:
 
     weights: <status>
-      <status> <repository>: <what was found>, license <identifiers>
+      <status> <repository>: <what was found>, admitted: <what admitted it>, license <identifiers>
 
 <record> gets what the look ended with and the status of its first line; where the licences are what stops the run, the
 status is "restricted".
@@ -26,17 +26,21 @@ REPOSITORY_LINE = re.compile(r"  (\S+) +(.+?): (.*)")
 
 
 def unlicensed(printed, accepted):
-    """The repositories of ``printed``, what the look said, that may not be sampled: their line names no licence and
-    ``accepted`` does not have them. ``["the weights"]`` where no repository is said to be present."""
+    """The repositories of ``printed``, what the look said, that may not be sampled: their line does not say they are
+    present and admitted (``verdicts.licence_taken``). ``["the weights"]`` where no repository is said to be present."""
     found = [match.groups() for line in printed.split("\n") if (match := REPOSITORY_LINE.fullmatch(line))]
     if not found:
         return ["the weights"]
-    return [
-        repo
-        for status, repo, why in found
-        if repo not in accepted
-        and (status != "present" or not verdicts.names_a_licence(why.partition(", license ")[2]))
-    ]
+    records = verdicts.recorded(accepted)
+
+    def taken(status, repo, why):
+        # what follows ", license " is the model card's own names: what admitted the weights is read before it
+        facts, _, licence = why.removesuffix(", the cache names no license").partition(", license ")
+        _, _, admitted = facts.rpartition(", admitted: ")
+        said = admitted if ", admitted: " in facts else None
+        return status == "present" and verdicts.licence_taken(said, licence, repo, records)
+
+    return [repo for status, repo, why in found if not taken(status, repo, why)]
 
 
 def main(argv=None):

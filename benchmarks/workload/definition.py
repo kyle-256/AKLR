@@ -5,7 +5,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from e2e_perf.model_config import PLUGIN_SWITCHES, TP_FLAGS, group_key, groups, load_config
+from e2e_perf.model_config import (
+    PLUGIN_SWITCHES,
+    TP_FLAGS,
+    group_key,
+    groups,
+    load_config,
+    register,
+    registered_record,
+)
 from e2e_perf.plan import serving_plan
 from e2e_perf.runtime import switches
 from utils.files import read_json
@@ -35,9 +43,14 @@ def workload_ids(config: dict) -> list[str]:
     return [_workload_id(group, workload) for group in groups(config) for workload in group["workloads"]]
 
 
-def resolve(workload_id: str, concurrency: list[int] | None = None) -> dict:
-    """The e2e_perf plan of one workload, at the chosen concurrencies or at all it defines."""
+def resolve(
+    workload_id: str, concurrency: list[int] | None = None, registered: str | Path | None = None
+) -> dict:
+    """The e2e_perf plan of one workload, at the chosen concurrencies or at all it defines. ``registered``: a runner's
+    registration of models e2e.yaml does not have; the plan of one holds what it took from it."""
     config = load_config()
+    if registered:
+        config = register(config, registered)
     for group in groups(config):
         for workload in group["workloads"]:
             if _workload_id(group, workload) != workload_id:
@@ -48,7 +61,10 @@ def resolve(workload_id: str, concurrency: list[int] | None = None) -> dict:
                     f"{workload_id} defines concurrency {', '.join(map(str, defined))}, not {unknown}"
                 )
             chosen = [conc for conc in defined if concurrency is None or conc in concurrency]
-            return serving_plan({**group, "workloads": [{**workload, "concurrency": chosen}]}, config)
+            plan = serving_plan({**group, "workloads": [{**workload, "concurrency": chosen}]}, config)
+            if "recipe_file" in group:
+                plan["registered"] = registered_record(group, plan["recipe"])
+            return plan
     raise Refused(f"unknown workload {workload_id!r}; the workloads are {', '.join(workload_ids(config))}")
 
 

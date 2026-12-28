@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -14,10 +15,11 @@ import types
 from pathlib import Path
 
 import pytest
+import yaml
 from e2e_perf import model_config
 from e2e_perf.runtime import switches
 from workload import __main__ as cli
-from workload import definition, measure, profile, profile_vllm, served, version
+from workload import definition, measure, prefill_graphs, profile, profile_vllm, served, version
 
 from tests.benchmarks import fake_serving
 
@@ -454,8 +456,11 @@ def test_a_profile_captures_both_phases_of_every_rank_under_load(
     assert server["env"]["SGLANG_GRAPH_BATCH_CAPTURE"] == "1"
     assert server["env"]["TRACELENS_SHAPE_DISCOVERY"] == "1"
     assert server["env"]["PS_PROCESS_RECORD_DIR"] == str(tmp_path / "out/processes")
-    # the route probe's and the process record's sitecustomize first: each runs the next, the shape tool's last
-    assert server["env"]["PYTHONPATH"].startswith(f"{profile.ROUTE_PROBE}:{profile.PROCESS_RECORD}:{tool}:")
+    assert server["env"]["PS_CAPTURE_STACKS_DIR"] == str(tmp_path / "out/capture_stacks")
+    assert server["env"]["PS_PREFILL_CAPTURE_DIR"] == str(tmp_path / "out/prefill_capture_raw")
+    # our probes' sitecustomize first: each runs the next, the shape tool's last
+    hooks = (profile.ROUTE_PROBE, profile.PROCESS_RECORD, profile.STACK_PROBE, profile.PREFILL_PROBE, tool)
+    assert server["env"]["PYTHONPATH"].startswith(":".join(map(str, hooks)) + ":")
     prefill, stop, decode, _ = host.posts
     assert (prefill["path"], stop["path"]) == ("/start_profile", "/stop_profile")
     assert (decode["body"]["profile_id"], decode["body"]["num_steps"]) == ("decode", 16)
@@ -477,7 +482,12 @@ def test_a_profile_captures_both_phases_of_every_rank_under_load(
     assert [window["steps"] for window in manifest["windows"]] == [4, 16] and manifest[
         "requests_in_flight"
     ] == 48
-    assert [Path(trace["file"]).parts[0] for trace in manifest["graph_captures"]] == ["traces"]
+    assert [Path(trace["file"]).parts[0] for trace in manifest["graph_captures"]] == ["traces"] * 4
+    stacks = manifest["capture_stacks"]
+    assert [(one["ranks"], one["by"]) for one in stacks["processes"]] == [
+        ([n], {"thread": 1}) for n in range(4)
+    ]
+    assert (stacks["asked"], stacks["missing"]) == ("thread", [])
     assert manifest["switches"]["AKLR_AITER_PLUGIN"] == "1" and manifest["switches"]["AKLR_DISABLE"] == "0"
     assert manifest["sources"] == {"sglang": "sources/sglang", "aiter": "sources/aiter"}
     assert json.loads((tmp_path / "out/sources.json").read_text()) == manifest["sources"]
@@ -503,8 +513,11 @@ def test_a_profile_asks_the_server_for_nothing_new_unless_told_to(tmp_path, vers
     assert results["capture"]["env"] == {
         "SGLANG_TORCH_PROFILER_DIR": traces,
         "SGLANG_GRAPH_BATCH_CAPTURE": "1",
+        "PS_PREFILL_CAPTURE_DIR": str(tmp_path / "out/prefill_capture_raw"),
+        "PS_PREFILL_CAPTURE_BUDGET_S": "120",
         "TRACELENS_SHAPE_DISCOVERY": "1",
-        "PYTHONPATH": str(tool),
+        "PS_CAPTURE_STACKS_DIR": str(tmp_path / "out/capture_stacks"),
+        "PYTHONPATH": f"{profile.STACK_PROBE}:{profile.PREFILL_PROBE}:{tool}",
     }
     assert results["capture"]["arguments"] == ["--enable-profile-cuda-graph"]
     assert results["capture"]["request"] == {
@@ -521,6 +534,7 @@ def test_a_profile_asks_the_server_for_nothing_new_unless_told_to(tmp_path, vers
     assert str(profile.PROCESS_RECORD) not in server["env"]["PYTHONPATH"]
     manifest = json.loads((tmp_path / "out/manifest.json").read_text())
     assert "sources" not in manifest and manifest["switches"]["AKLR_AITER_PLUGIN"] == "1"
+    assert manifest["prefill_graph_captures"]["status"] == "not needed"
     assert not (tmp_path / "out/sources").exists() and not (tmp_path / "out/sources.json").exists()
 
 
@@ -532,6 +546,51 @@ def test_only_a_profile_that_asks_mounts_the_route_probe(tmp_path, versions, hos
         assert not {"PS_ROUTE_ATTRS_DIR", "PS_PROCESS_RECORD_DIR"} & set(server["env"])
         assert str(profile.ROUTE_PROBE) not in server["env"].get("PYTHONPATH", "")
         assert str(profile.PROCESS_RECORD) not in server["env"].get("PYTHONPATH", "")
+        assert str(profile.PREFILL_PROBE) not in server["env"].get("PYTHONPATH", "")
+        assert "PS_PREFILL_CAPTURE_DIR" not in server["env"]
+
+
+def test_a_profile_fails_when_one_process_says_nothing_of_its_captures(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    host.server_options["silent_rank"] = 3
+    code, results = run(tmp_path, "profile", "--version", versions["new"])
+    assert (code != 0, results["outcome"]) == (True, "failed")
+    assert results["error"].startswith(
+        "rank 3: the stack probe reported nothing of 1 of its 1 graph captures"
+    )
+    manifest = json.loads((tmp_path / "out/manifest.json").read_text())
+    assert [one["ranks"] for one in manifest["capture_stacks"]["processes"]] == [[0], [1], [2]]
+
+
+def test_a_capture_without_stacks_is_set_aside_and_fails_only_a_run_that_needs_it(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    host.server_options["graph_sizes"] = [1, 2]
+    host.server_options["refused_files"] = ["DecodeCudaGraphRunner_bs_1_rank3.json.gz"]
+    code, results = run(tmp_path, "profile", "--version", versions["new"])
+    # one of the eight captures of its kind is more than a tenth
+    assert (code != 0, results["outcome"]) == (True, "failed")
+    assert results["error"].startswith("1 of the 8 captures of DecodeCudaGraphRunner have no Python stacks")
+    manifest = json.loads((tmp_path / "out/manifest.json").read_text())
+    # only rank 3's capture was refused, and the graph goes with every rank's
+    moved = [f"DecodeCudaGraphRunner_bs_1_rank{rank}.json.gz" for rank in range(4)]
+    assert [(one["file"], one["refused"]) for one in manifest["capture_stacks"]["refused"]] == [
+        (name, name == moved[3]) for name in moved
+    ]
+    assert all((tmp_path / "out/traces/capture_stacks_refused" / name).is_file() for name in moved)
+    assert [one["file"] for one in manifest["graph_captures"]] == [
+        f"traces/graph_capture_profile/DecodeCudaGraphRunner_bs_2_rank{rank}.json.gz" for rank in range(4)
+    ]
+
+
+def test_a_profile_asked_for_torchs_stacks_mounts_no_stack_probe(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    code, results = run(tmp_path, "profile", "--version", versions["new"], "--capture-stacks", "torch")
+    assert (code, results["outcome"], results["error"]) == (0, "captured", None)
+    (server,) = host.servers
+    assert "PS_CAPTURE_STACKS_DIR" not in server["env"]
+    assert str(profile.STACK_PROBE) not in server["env"].get("PYTHONPATH", "")
+    manifest = json.loads((tmp_path / "out/manifest.json").read_text())
+    assert manifest["capture_stacks"]["asked"] == "torch" and not manifest["capture_stacks"]["processes"]
 
 
 def test_a_profile_of_the_steps_times_alone_leaves_off_what_slows_the_engine(tmp_path, versions, host):
@@ -540,11 +599,20 @@ def test_a_profile_of_the_steps_times_alone_leaves_off_what_slows_the_engine(tmp
     assert (code, results["outcome"], results["error"]) == (0, "captured", None)
     (server,) = host.servers
     assert "--enable-profile-cuda-graph" not in server["argv"]
-    assert not {"SGLANG_GRAPH_BATCH_CAPTURE", "PS_ROUTE_ATTRS_DIR", "PS_PROCESS_RECORD_DIR"} & set(
-        server["env"]
-    )
-    assert str(profile.ROUTE_PROBE) not in server["env"]["PYTHONPATH"]
+    probes = {
+        "SGLANG_GRAPH_BATCH_CAPTURE",
+        "PS_ROUTE_ATTRS_DIR",
+        "PS_PROCESS_RECORD_DIR",
+        "PS_CAPTURE_STACKS_DIR",
+    }
+    assert not probes & set(server["env"])
+    assert str(profile.ROUTE_PROBE) not in server["env"].get("PYTHONPATH", "")
     assert results["capture"]["arguments"] in ([], ())
+    # nothing is added to the server whose steps are only timed: not the prefill graphs' probe either
+    assert results["capture"]["env"] == {"SGLANG_TORCH_PROFILER_DIR": str(tmp_path / "out/traces")}
+    assert "PS_PREFILL_CAPTURE_DIR" not in server["env"]
+    assert str(profile.PREFILL_PROBE) not in server["env"]["PYTHONPATH"]
+    assert "prefill_graph_captures" not in json.loads((tmp_path / "out/manifest.json").read_text())
     for window in (host.posts[0], host.posts[2]):
         body = window["body"]
         assert (body["with_stack"], body["record_shapes"]) == (False, False)
@@ -571,6 +639,44 @@ def test_a_profile_that_missed_the_load_or_the_gpu_fails(
     code, results = run(tmp_path, "profile", "--version", versions["old"])
     assert (code, results["outcome"]) == (cli.EXIT_CODES["failed"], "failed")
     assert message in results["error"]
+
+
+def test_a_prefill_graph_without_a_capture_fails_the_profile_and_says_why(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    host.server_options.update({"replay": True})
+    code, results = run(tmp_path, "profile", "--version", versions["new"])
+    assert (code, results["outcome"]) == (cli.EXIT_CODES["failed"], "failed")
+    assert f"prefill graph capture: {prefill_graphs.NOTHING_SAID}" in results["error"]
+    record = json.loads((tmp_path / "out/manifest.json").read_text())["prefill_graph_captures"]
+    assert record["status"] == "failed"
+    assert any(
+        "graph replays of EXTEND steps (1 kernels) have no capture" in line for line in record["problems"]
+    )
+
+
+def test_the_time_of_the_prefill_graphs_traces_is_the_commands(tmp_path, versions, host):
+    host.set_client(point_s=30)
+    code, results = run(tmp_path, "profile", "--version", versions["new"], "--prefill-capture-seconds", "45")
+    assert (code, results["capture"]["env"]["PS_PREFILL_CAPTURE_BUDGET_S"]) == (0, "45")
+    assert host.servers[0]["env"]["PS_PREFILL_CAPTURE_BUDGET_S"] == "45"
+
+
+def test_the_prefill_graphs_captures_do_not_stand_for_the_engines(tmp_path, versions, host, monkeypatch):
+    """The engine's decode captures are all missing and the files made of the prefill graphs are there. The profile
+    fails, which stops a sample before its baseline."""
+    host.set_client(point_s=30)
+
+    def only_the_prefill_graphs(raw, windows, folder):
+        for file in folder.glob("*.json.gz"):
+            file.unlink()
+        (folder / "PrefillCudaGraphRunner_num_tokens_32_seg000_rank0.json.gz").write_bytes(b"made here")
+        return {"status": "captured", "problems": []}
+
+    monkeypatch.setattr(prefill_graphs, "make", only_the_prefill_graphs)
+    code, results = run(tmp_path, "profile", "--version", versions["new"])
+    assert (code, results["outcome"]) == (cli.EXIT_CODES["failed"], "failed")
+    # (the stack probe's account also says that no rank wrote a capture)
+    assert results["error"].split("; ")[0] == "no trace of the CUDA graphs' capture"
 
 
 def test_a_profile_takes_one_version_and_one_concurrency(versions, tmp_path, capsys):
@@ -827,3 +933,81 @@ def test_every_e2e_group_is_a_workload():
     config = model_config.load_config()
     ids = definition.workload_ids(config)
     assert WORKLOAD in ids and len(ids) == len(model_config.groups(config)) == len(set(ids))
+
+
+# A runner's own models.
+
+REGISTERED = "glm53-fp8/mi355x/sglang/8k1k"
+
+
+def registration(tmp_path, *, change=lambda model: None, recipe_change=lambda recipe: None, name="glm53-fp8"):
+    """A registration of GLM-5.3 as problem_points.yaml has it, serving on stack.json's AITER by a copy of the tree's
+    recipe of it."""
+    public = model_config.APP_DIR / "recipes/GLM/mi355x/sglang/serving.glm53-fp8.json"
+    recipe = json.loads(public.read_text()) | {"aiter": "stack"}
+    recipe_change(recipe)
+    write_json(tmp_path / "serving.json", recipe)
+    model = dict(yaml.safe_load(model_config.PROBLEM_POINTS.read_text())["models"]["glm53-fp8"])
+    held = hashlib.sha256(public.read_bytes()).hexdigest()
+    model["recipes"] = {"mi355x/sglang": {"file": "serving.json", "aiter": "stack"}}
+    if name == "glm53-fp8":
+        model["recipes"]["mi355x/sglang"]["public_sha256"] = held
+    change(model)
+    file = tmp_path / "registered.yaml"
+    file.write_text(yaml.safe_dump({"models": {name: model}}))
+    return file
+
+
+def test_a_registered_model_is_resolved_with_its_own_recipe(tmp_path, capsys):
+    file = registration(tmp_path)
+    plan = definition.resolve(REGISTERED, [48], file)
+    assert plan["recipe"]["aiter"] == "stack" and plan["recipe_file"] == str(tmp_path / "serving.json")
+    assert plan["workloads"][0]["concurrency"] == [48]
+    record = plan["registered"]
+    assert record["recipe"] == plan["recipe"] and record["concurrency"] == [1, 2, 8, 16, 48]
+    assert record["weights"]["repo"] == "zai-org/GLM-5.3"
+    assert cli.main(["show", "--workload", REGISTERED, "--registered", str(file)]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert "registered" not in shown["definition"] and "zai-org/GLM-5.3" in shown["launch"]["command"]
+    # the daily points are resolved as ever, and hold nothing of a registration
+    daily = definition.resolve(WORKLOAD, [48], file)
+    assert "registered" not in daily and "recipe_file" not in daily
+    assert daily == definition.resolve(WORKLOAD, [48])
+
+
+def test_a_model_the_runner_did_not_register_is_unknown(capsys):
+    assert cli.main(["show", "--workload", REGISTERED]) == cli.EXIT_CODES["refused"]
+    assert "unknown workload" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "kwargs, said",
+    [
+        ({"name": "glm52-fp8"}, "is e2e.yaml's: a registration adds models, it changes none"),
+        (
+            {"change": lambda m: m["weights"].update(revision="0" * 40)},
+            "has other weights than problem_points.yaml",
+        ),
+        (
+            {"change": lambda m: m["recipes"]["mi355x/sglang"].update(aiter="image")},
+            "names the AITER 'image'",
+        ),
+        (
+            {"change": lambda m: m["recipes"]["mi355x/sglang"].pop("public_sha256")},
+            "the registration says None",
+        ),
+        (
+            {"change": lambda m: m["recipes"]["mi355x/sglang"].update(public_sha256="0" * 64)},
+            "has the sha256",
+        ),
+        ({"change": lambda m: m.update(recipes={})}, "needs one recipe for each of mi355x/sglang"),
+        ({"change": lambda m: m.update(isl=8)}, "and nothing else"),
+        ({"recipe_change": lambda r: r.update(gpus=4)}, "gpus must equal"),
+    ],
+)
+def test_a_registration_that_does_not_hold_together_is_refused(tmp_path, capsys, kwargs, said):
+    file = registration(tmp_path, **kwargs)
+    assert (
+        cli.main(["show", "--workload", REGISTERED, "--registered", str(file)]) == cli.EXIT_CODES["refused"]
+    )
+    assert said in capsys.readouterr().err

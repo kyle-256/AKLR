@@ -17,7 +17,9 @@ Credentials reach a provider through the environment alone: the handle is writte
 
 import importlib.util
 import json
+import os
 import signal
+import tempfile
 import time
 from pathlib import Path
 
@@ -49,8 +51,35 @@ def load(name, settings):
     return module.provider(settings)
 
 
+def remove(path):
+    """Leave nothing at ``path``. The machine that samples writes where this is called: a link there is removed and never
+    followed, and a directory is moved aside, as a tree it made can be deeper than a removal by recursion goes."""
+    path = Path(path)
+    if path.is_dir() and not path.is_symlink():
+        os.rename(path, tempfile.mkdtemp(prefix=f".{path.name}.was-", dir=path.parent))  # onto an empty one
+    else:
+        path.unlink(missing_ok=True)
+
+
+def put(path, data):
+    """``data``, bytes or text, as the whole of the file ``path``. The machine that samples writes in the directory of a
+    run too: what stands at ``path`` is replaced and never written through."""
+    path = Path(path)
+    descriptor, part = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as held:
+            os.fchmod(held.fileno(), 0o644)
+            held.write(data.encode(errors="replace") if isinstance(data, str) else data)
+        if path.is_dir() and not path.is_symlink():
+            remove(path)
+        os.replace(part, path)
+    except BaseException:
+        Path(part).unlink(missing_ok=True)
+        raise
+
+
 def keep(path, record):
-    Path(path).write_text(json.dumps(record, indent=1))
+    put(path, json.dumps(record, indent=1))
 
 
 def release(provider, record, path, between=BETWEEN):

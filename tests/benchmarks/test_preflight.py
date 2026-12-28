@@ -684,12 +684,18 @@ def test_the_document_names_the_request_file_it_answers(tmp_path, request_of):
     assert json.loads(out.read_text())["request_file_sha256"] == hashlib.sha256(written).hexdigest()
 
 
+def offered(doc, repo="org/model"):
+    """The acceptance record the check prints for a repository it does not take."""
+    (why,) = [found["why"] for found in doc["weights"]["repos"] if found["repo"] == repo]
+    return json.loads(why.partition("put into accepted_licenses: ")[2])
+
+
 def test_a_gated_model_card_stops_the_run_until_the_request_accepts_it(tmp_path, request_of):
     cached(tmp_path, card="---\nlicense: other\nlicense_name: vendor-terms\nextra_gated_prompt: agree\n---\n")
     doc = with_weights(tmp_path, request_of)
     assert doc["verdict"] == "blocked" and doc["weights"]["status"] == "restricted", doc["weights"]
     assert "accept_license" in [fix["code"] for fix in doc["fixes"]]
-    accepted = with_weights(tmp_path, request_of, accepted_licenses=["org/model"])
+    accepted = with_weights(tmp_path, request_of, accepted_licenses=[offered(doc)])
     assert accepted["verdict"] == "pass" and accepted["weights"]["repos"][0]["license"] == "vendor-terms"
 
 
@@ -1087,21 +1093,20 @@ def test_weights_whose_license_is_not_verified_are_not_taken_until_accepted(
     request = request_of(weights={"repo": "org/model"}, hub=str(tmp_path / "hub"))
     assert command(tmp_path, request, "weights") != 0
     assert "org/model: " in (said := capsys.readouterr().out) and "license is not verified" in said, said
-    accepted = with_weights(tmp_path, request_of, accepted_licenses=["org/model"])
+    records = [offered(doc)]
+    accepted = with_weights(tmp_path, request_of, accepted_licenses=records)
     assert accepted["verdict"] == "pass" and accepted["weights"]["repos"][0]["license"] is None, accepted[
         "why"
     ]
-    assert command(tmp_path, request | {"accepted_licenses": ["org/model"]}, "weights") == 0
+    assert command(tmp_path, request | {"accepted_licenses": records}, "weights") == 0
 
 
 VERIFIED = {
     "named": (front("license: mit"), "mit"),
     "quoted with a comment": (front('license: "apache-2.0"  # as upstream'), "apache-2.0"),
     "plain with a comment": (front("license: mit  # as upstream"), "mit"),
-    "other, named": (front("license: other\nlicense_name: vendor-terms"), "vendor-terms"),
     "block list": (front("license:\n- apache-2.0\n- mit"), "apache-2.0, mit"),
     "inline list": (front("license: [mit, 'apache-2.0']"), "mit, apache-2.0"),
-    "list with a placeholder": (front("license:\n - other\n - mit"), "mit"),
     "same entry twice": (front("license: mit\nlicense: mit"), "mit"),
     "beside nested fields": (front("model-index:\n- name: a\n  license: unknown\nlicense: mit"), "mit"),
     "byte order mark and CRLF": ("\ufeff" + front("license: mit").replace("\n", "\r\n"), "mit"),
@@ -1113,6 +1118,279 @@ def test_a_license_the_model_card_names_is_enough(tmp_path, request_of, card, na
     cached(tmp_path, card=card)
     doc = with_weights(tmp_path, request_of)
     assert doc["verdict"] == "pass" and doc["weights"]["repos"][0]["license"] == name, doc["why"]
+
+
+# a name is read, and is not one that needs no acceptance, or stands beside one that does
+NEEDS_ACCEPTANCE = {
+    "other, named": (front("license: other\nlicense_name: vendor-terms"), "vendor-terms"),
+    "other, named as one that needs none": (front("license: other\nlicense_name: mit"), "mit"),
+    "one that needs none, named otherwise": (
+        front("license: mit\nlicense_name: vendor-terms"),
+        "vendor-terms",
+    ),
+    "list with a placeholder": (front("license:\n - other\n - mit"), "mit"),
+    "two, one of which needs it": (front("license: [mit, cc-by-nc-4.0]"), "mit, cc-by-nc-4.0"),
+    "its own terms": (front("license: llama3.1"), "llama3.1"),
+}
+
+
+@pytest.mark.parametrize("card, name", NEEDS_ACCEPTANCE.values(), ids=NEEDS_ACCEPTANCE.keys())
+def test_a_license_that_is_not_one_of_the_standard_ones_needs_acceptance(tmp_path, request_of, card, name):
+    cached(tmp_path, card=card)
+    doc = with_weights(tmp_path, request_of)
+    (found,) = doc["weights"]["repos"]
+    assert doc["verdict"] == "blocked" and found["status"] == "restricted", found
+    assert found["license"] == name and found["admitted"] is None and "need no acceptance" in found["why"]
+    assert with_weights(tmp_path, request_of, accepted_licenses=[offered(doc)])["verdict"] == "pass"
+
+
+MIT = """MIT License
+
+Copyright (c) 2025 Someone, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+"""
+
+
+MIT_CARD = "---\nlicense: mit\n---\n"
+
+
+def licensed(tmp_path, request_of, files, card=MIT_CARD, accepted=(), revision="1" * 40):
+    """The check of a snapshot that holds ``files``, ``{name: text}``."""
+    snapshot = cached(tmp_path, revision=revision, card=card)
+    for name, text in files.items():
+        put(snapshot, name, text)
+    return with_weights(tmp_path, request_of, accepted_licenses=list(accepted))
+
+
+@pytest.mark.parametrize(
+    "files, card",
+    [
+        ({"LICENSE": MIT}, front("license: mit")),
+        ({"LICENSE.md": "# The MIT License (MIT)\n\n" + MIT.replace('"', "\u201d")}, front("license: MIT")),
+        ({"LICENSE": MIT.replace("\n", " \n  ").replace(" (c) 2025 Someone, Inc.", " \u00a9 2019-2024 A B")},
+         front('license: " mit "')),
+        ({"LICENSE": MIT, "NOTICE": "made with care"}, front("license: [mit, Apache-2.0]")),
+    ],
+)  # fmt: skip
+def test_the_standard_text_of_a_license_that_needs_no_acceptance_is_taken(tmp_path, request_of, files, card):
+    doc = licensed(tmp_path, request_of, files, card)
+    (found,) = doc["weights"]["repos"]
+    assert doc["verdict"] == "pass" and found["admitted"] == "standard license text", found["why"]
+    assert "admitted: standard license text" in found["why"]
+
+
+def test_a_license_taken_on_the_cards_word_says_that_no_text_was_checked(tmp_path, request_of):
+    doc = licensed(tmp_path, request_of, {})
+    (found,) = doc["weights"]["repos"]
+    assert doc["verdict"] == "pass" and found["license_sha256"] is None, found["why"]
+    assert found["admitted"] == "model card alone (no license text checked)"
+    assert found["admitted"] in found["why"]
+
+
+@pytest.mark.parametrize(
+    "files",
+    [{}, {"LICENSE": MIT}],
+    ids=["the card alone", "a standard text"],
+)
+def test_what_follows_the_first_license_mark_of_a_line_is_the_cards_names(tmp_path, request_of, files):
+    # a reader of the printed line, as a sampling is, takes everything after ", license " for the identifiers
+    doc = licensed(tmp_path, request_of, files, front("license: mit"))
+    (found,) = doc["weights"]["repos"]
+    assert doc["verdict"] == "pass" and found["why"].partition(", license ")[2] == "mit", found["why"]
+
+
+@pytest.mark.parametrize(
+    "files, card, said",
+    [
+        ({"LICENSE": MIT + "\nThe Software may not be used commercially."}, "mit", "not the standard text"),
+        ({"LICENSE": "Vendor Model License\n\nResearch only."}, "mit", "not the standard text"),
+        (
+            {"LICENSE": MIT.replace("Someone, Inc.", "X. Non-commercial use only.")},
+            "mit",
+            "not the standard text",
+        ),
+        ({"LICENSE": MIT}, "apache-2.0", "not the standard text"),
+        (
+            {"LICENSE": MIT, "LICENSE-WEIGHTS": "Ask first."},
+            "mit",
+            "LICENSE-WEIGHTS is not the standard text",
+        ),
+        ({"LICENSE": MIT, "USE_POLICY.md": "Be good."}, "mit", "other terms (USE_POLICY.md)"),
+        ({"COPYING": MIT}, "mit", "other terms (COPYING)"),
+        ({"Acceptable-Use-Policy.txt": "Be good."}, "mit", "other terms"),
+        ({}, "apache 2.0", "need no acceptance"),
+        ({}, "mit license", "need no acceptance"),
+    ],
+)
+def test_terms_beside_the_cards_word_need_acceptance(tmp_path, request_of, files, card, said):
+    doc = licensed(tmp_path, request_of, files, front(f"license: {card}"))
+    (found,) = doc["weights"]["repos"]
+    assert doc["verdict"] == "blocked" and found["status"] == "restricted", found
+    assert said in found["why"] and str(tmp_path) not in found["why"], found["why"]
+    assert licensed(tmp_path, request_of, {}, front(f"license: {card}"), [offered(doc)])["verdict"] == "pass"
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_the_digest_is_of_the_license_file_or_of_the_files_of_terms(tmp_path, request_of):
+    one = licensed(tmp_path, request_of, {"LICENSE": "Ask first."})
+    assert offered(one) == {"repo": "org/model", "revision": "1" * 40, "license_sha256": sha("Ask first.")}
+    two = licensed(tmp_path, request_of, {"USE_POLICY.md": "Be good."})
+    lines = f"LICENSE {sha('Ask first.')}\nUSE_POLICY.md {sha('Be good.')}\n"
+    assert offered(two)["license_sha256"] == sha(lines)
+
+
+RECORD = {"repo": "org/model", "revision": "1" * 40, "license_sha256": sha("Ask first.")}
+
+
+@pytest.mark.parametrize(
+    "records, said",
+    [
+        (["org/model"], "its name alone in accepted_licenses no longer accepts it"),
+        ([RECORD | {"license_sha256": RECORD["license_sha256"][:32]}], "no usable license_sha256"),
+        ([{k: v for k, v in RECORD.items() if k != "license_sha256"}], "no usable license_sha256"),
+        ([RECORD | {"revision": "1" * 12}], "no usable revision"),
+        (
+            [RECORD | {"revision": None, "license_sha256": "A" * 64}],
+            "no usable revision and no usable license",
+        ),
+        ([RECORD, RECORD], "has 2 records"),
+        ([RECORD, RECORD | {"revision": "2" * 40}], "has 2 records"),
+        ([RECORD | {"revision": "2" * 40}], "changed: the snapshot is not the accepted one"),
+        ([RECORD | {"license_sha256": "f" * 64}], "changed: the license files are not the accepted ones"),
+        ([RECORD | {"license_sha256": None}], "changed: the license files are not the accepted ones"),
+        (
+            [RECORD | {"revision": "2" * 40, "license_sha256": "f" * 64}],
+            "the snapshot is not the accepted one and the license files are not the accepted ones",
+        ),
+        ([RECORD | {"repo": "org/model-large"}], "the request does not accept it"),
+    ],
+)
+def test_a_record_accepts_one_snapshot_and_its_terms(tmp_path, request_of, records, said):
+    doc = licensed(tmp_path, request_of, {"LICENSE": "Ask first."}, accepted=records)
+    (found,) = doc["weights"]["repos"]
+    assert doc["verdict"] == "blocked" and said in found["why"], found["why"]
+    assert offered(doc) == RECORD and "f" * 64 not in found["why"] and "model-large" not in found["why"]
+    accepted = licensed(tmp_path, request_of, {}, accepted=[RECORD])
+    assert accepted["verdict"] == "pass", accepted["why"]
+    assert accepted["weights"]["repos"][0]["admitted"] == "accepted by the request"
+
+
+def test_what_was_accepted_stops_the_run_when_it_changes_even_to_a_standard_license(tmp_path, request_of):
+    record = offered(licensed(tmp_path, request_of, {"LICENSE": "Ask first."}))
+    assert licensed(tmp_path, request_of, {}, accepted=[record])["verdict"] == "pass"
+    changed = licensed(tmp_path, request_of, {"LICENSE": MIT}, accepted=[record])
+    assert changed["verdict"] == "blocked" and "the license files are not the accepted ones" in changed["why"]
+    moved = licensed(tmp_path, request_of, {"LICENSE": "Ask first."}, accepted=[record], revision="2" * 40)
+    assert moved["verdict"] == "blocked" and "the snapshot is not the accepted one" in moved["why"]
+    assert "license files are not" not in moved["why"]
+
+
+def test_a_directory_is_accepted_for_what_it_holds_and_its_path_is_not_said(tmp_path, request_of):
+    directory = tmp_path / "kept" / "model"
+    put(directory, "config.json", "{}")
+    safetensors(directory / "model.safetensors")
+    doc = with_weights(tmp_path, request_of, {"repo": str(directory)})
+    (found,) = doc["weights"]["repos"]
+    assert found["status"] == "restricted" and str(tmp_path) not in found["why"], found["why"]
+    record = offered(doc, str(directory))
+    assert record["repo"] == "<the directory, as the request names it>" and len(record["revision"]) == 40
+    accepted = [record | {"repo": str(directory)}]
+
+    def seen():
+        return with_weights(tmp_path, request_of, {"repo": str(directory)}, accepted_licenses=accepted)
+
+    assert seen()["weights"]["repos"][0]["status"] == "present"
+    # a record with no revision was taken for a directory before, whatever the directory held
+    unpinned = [accepted[0] | {"revision": None}]
+    assert (
+        "no usable revision"
+        in with_weights(tmp_path, request_of, {"repo": str(directory)}, accepted_licenses=unpinned)["why"]
+    )
+    safetensors(directory / "model.safetensors", size=8)
+    changed = seen()
+    assert changed["verdict"] == "blocked" and "the snapshot is not the accepted one" in changed["why"]
+
+
+# the names i4 and the recipes' repositories give their terms
+OTHER_NAMES = (
+    "MODEL_LICENSE", "MODEL_LICENSE.txt", "LICENSE.model", "LICENSE.llama", "Llama_Community_License.txt",
+    "WEIGHTS_LICENSE.md", "ACCEPTABLE_USE.md", "AGREEMENT.md", "EULA.txt", "LICENSE_ADDENDUM.docx",
+    "terms_of_service.rtf", "COPYING.weights", "LICENSES/weights.txt", "legal-agreement/one.md",
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("name", OTHER_NAMES)
+def test_terms_under_another_name_or_in_a_folder_need_acceptance(tmp_path, request_of, name):
+    doc = licensed(tmp_path, request_of, {"LICENSE": MIT, name: "Research only."})
+    assert doc["verdict"] == "blocked", doc["weights"]
+    assert licensed(tmp_path, request_of, {}, accepted=[offered(doc)])["verdict"] == "pass"
+
+
+def test_weights_named_like_terms_are_weights(tmp_path, request_of):
+    snapshot = cached(tmp_path, card=MIT_CARD)
+    safetensors(snapshot / "policy.safetensors", size=1 << 21, name="policy")
+    assert with_weights(tmp_path, request_of)["verdict"] == "pass"
+
+
+BSD = """Redistribution and use in source and binary forms, with or without modification, are permitted."""
+
+RESTRICTING_NOTICES = (
+    "Copyright 2024 Acme. Military applications are forbidden.",
+    "Copyright (c) 2024 Acme. Above 100 million monthly users, ask Acme for a separate agreement.",
+    "Copyright (c) 2024 Acme. Commercialisation is prohibited.",
+    "Copyright (c) 2024 Acme\nCopyright (c) 2024 and never for military ends",
+    "Copyright (c) 2024 Acme, commercial use prohibited",
+    "BSD 3-Clause Non-Military License",
+    "BSD 3-Clause Academic Research License",
+)
+
+
+@pytest.mark.parametrize("notice", RESTRICTING_NOTICES)
+def test_a_condition_written_as_a_notice_or_a_title_stays_in_the_text(tmp_path, request_of, notice):
+    doc = licensed(tmp_path, request_of, {"LICENSE": MIT.replace("Copyright (c) 2025 Someone, Inc.", notice)})
+    assert doc["verdict"] == "blocked" and "not the standard text" in doc["why"], doc["weights"]
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        "Copyright (c) 2023 DeepSeek",
+        "Copyright (c) 2013 Amazon.com, Inc. or its affiliates.  All Rights Reserved",
+        "Copyright 2020-present The Team\nCopyright (c) 2024, Acme Corp. All rights reserved.",
+    ],
+)
+def test_a_year_and_a_holder_are_a_notice(tmp_path, request_of, notice):
+    doc = licensed(tmp_path, request_of, {"LICENSE": MIT.replace("Copyright (c) 2025 Someone, Inc.", notice)})
+    assert doc["verdict"] == "pass", doc["why"]
+
+
+def test_a_notice_below_the_text_has_begun_is_part_of_it(tmp_path, request_of):
+    doc = licensed(tmp_path, request_of, {"LICENSE": MIT + "\nCopyright (c) 2025 Nobody Else\n"})
+    assert doc["verdict"] == "blocked", doc["weights"]
+
+
+def test_a_file_of_terms_that_cannot_be_read_is_not_passed_over(tmp_path, request_of):
+    snapshot = cached(tmp_path, card=front("license: mit"))
+    (snapshot / "LICENSE").symlink_to(tmp_path / "gone")
+    doc = with_weights(tmp_path, request_of)
+    (found,) = doc["weights"]["repos"]
+    assert found["status"] == "restricted" and "cannot be read" in found["why"], found["why"]
+    assert str(tmp_path) not in found["why"]
 
 
 @pytest.mark.parametrize(
@@ -1141,7 +1419,9 @@ def test_a_draft_model_needs_a_license_too(tmp_path, request_of):
         ("model", "present"),
         ("draft", "restricted"),
     ]
-    assert with_weights(tmp_path, request_of, accepted_licenses=["org/draft"])["verdict"] == "pass"
+    assert (
+        with_weights(tmp_path, request_of, accepted_licenses=[offered(doc, "org/draft")])["verdict"] == "pass"
+    )
 
 
 @pytest.mark.parametrize("paths", [None, [{"routes": "sglang"}]], ids=["every path", "routes only"])

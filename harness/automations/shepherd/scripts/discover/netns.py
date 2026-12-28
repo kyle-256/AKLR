@@ -9,7 +9,14 @@ separates those, and a key the starter holds would be read through them. A new s
 starter's behind, and where there is a /proc of the sandbox's own, its lists of keys are covered: they name every key
 the command's user may view, whatever keyrings the command holds.
 
-    python3 -I netns.py LANDLOCK SOCKET PORT READABLE:READABLE:... WRITABLE COMMAND...
+    python3 -I netns.py [--keyring=NUMBER] LANDLOCK SOCKET PORT READABLE:READABLE:... WRITABLE COMMAND...
+    python3 -I netns.py --new-keyring COUNT ARGUMENT...
+
+A keyring is counted against the user who joins it, and a user may hold only a few: where the sandbox's user holds that
+many already, none can be joined for it. Where the job is root, the second form therefore joins the keyring first, so
+that it is root's, and runs the ARGUMENTs, whose first COUNT start this file again as the sandbox's user in its
+namespaces, with --keyring=NUMBER after those. The first form joins a keyring itself; told a NUMBER, it joins none and
+starts only if its session keyring is that one, anonymous and empty.
 
 LANDLOCK is kernel/landlock.py. sandbox.py starts this as the first process of the namespaces. An empty SOCKET: the
 command reaches nothing at all. A READABLE may be a directory or one file.
@@ -25,13 +32,14 @@ import errno
 import importlib.util
 import os
 import platform
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import threading
 
-PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 22, 2
+PR_SET_PDEATHSIG, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 1, 22, 2
 # how a launch that could not confine its command ends, and how the line that says why begins
 NOT_STARTED, SAID = 97, "sandbox not started: "
 AUDIT_ARCH_X86_64, X32_SYSCALL = 0xC000003E, 0x40000000
@@ -40,7 +48,9 @@ NR_SOCKET, NR_SOCKETPAIR, NR_IO_URING_SETUP = 41, 53, 425
 # utimensat, fchmodat2, setxattrat, removexattrat (x86_64)
 ATTRIBUTES = (90, 91, 92, 93, 94, 132, 188, 189, 190, 197, 198, 199, 235, 260, 261, 268, 280, 452, 463, 466)
 KEYRINGS = (248, 249, 250)  # add_key, request_key, keyctl
-JOIN_SESSION_KEYRING, MS_BIND = 1, 4096
+# of keyctl, and the number that stands for the caller's session keyring
+GET_KEYRING_ID, JOIN_SESSION_KEYRING, DESCRIBE, READ, SESSION_KEYRING = 0, 1, 6, 11, -3
+MS_BIND = 4096
 # names and descriptions of keys, one line each
 KEY_LISTS = ("/proc/keys", "/proc/key-users")
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK, SOCK_STREAM = 1, 2, 10, 16, 1
@@ -116,17 +126,70 @@ def only_ip_sockets(libc):
 
 
 def leave_keyrings(libc):
-    """Join a new, anonymous session keyring: what the starter's holds is not this process's any more."""
+    """Join a new, anonymous session keyring: what the starter's holds is not this process's any more. Its number; None
+    where the calls on keyrings are refused, which must then hold for reading the starter's too."""
     arguments = (ctypes.c_long(JOIN_SESSION_KEYRING), ctypes.c_long(0))
-    if libc.syscall(ctypes.c_long(KEYRINGS[2]), *arguments) < 0:
+    if (number := libc.syscall(ctypes.c_long(KEYRINGS[2]), *arguments)) < 0:
         # where the calls are refused or the kernel has no keys, there is nothing this process can reach by them
-        if (code := ctypes.get_errno()) not in (errno.EPERM, errno.ENOSYS):
+        code = ctypes.get_errno()
+        if code not in (errno.EPERM, errno.ENOSYS):
             full = (
                 ": the user holds as many kernel keys as it may (/proc/key-users)"
                 if code == errno.EDQUOT
                 else ""
             )
             raise OSError(code, f"no new session keyring could be joined{full}")
+        # nothing was left behind: that the starter's is out of reach is looked at, not supposed
+        reading = (ctypes.c_long(READ), ctypes.c_long(SESSION_KEYRING), ctypes.c_long(0), ctypes.c_long(0))
+        if libc.syscall(ctypes.c_long(KEYRINGS[2]), *reading) >= 0:
+            raise OSError(code, "no new session keyring could be joined, and the starter's can still be read")
+        return None
+    return number
+
+
+def check_keyring(libc, told):
+    """The session keyring must be the one joined for this sandbox before the change of user: the number told, anonymous
+    and empty. OSError for anything else."""
+
+    def ask(operation, *arguments):
+        session = ctypes.c_long(SESSION_KEYRING)
+        found = libc.syscall(ctypes.c_long(KEYRINGS[2]), ctypes.c_long(operation), session, *arguments)
+        if found < 0:
+            raise OSError(ctypes.get_errno(), "the session keyring could not be looked at")
+        return found
+
+    if ask(GET_KEYRING_ID, ctypes.c_long(0)) != told:
+        raise OSError("the session keyring is not the one joined for this sandbox")
+    # type;uid;gid;permissions;description
+    described = ctypes.create_string_buffer(256)
+    ask(DESCRIBE, described, ctypes.c_long(len(described)))
+    if described.value.split(b";")[4:] != [b"_ses"]:
+        raise OSError("the session keyring joined for this sandbox is not an anonymous one")
+    if ask(READ, ctypes.c_long(0), ctypes.c_long(0)):
+        raise OSError("the session keyring joined for this sandbox holds a key")
+
+
+def own_keyring(libc, told):
+    """See that the session keyring is the sandbox's own: join one, or check the one told of."""
+    if told is None:
+        leave_keyrings(libc)
+    else:
+        check_keyring(libc, told)
+
+
+def join_then_run(count, words):
+    """The second form above. OSError is said as any sandbox that could not be set up is."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        # the job's death ends this process too, until the change of user sets that again
+        libc.prctl(PR_SET_PDEATHSIG, ctypes.c_ulong(signal.SIGKILL), 0, 0, 0)
+        number = leave_keyrings(libc)
+        # None: there is no keyring to be had here, which the next one finds for itself
+        told = [] if number is None else [f"--keyring={number}"]
+        os.execvp(words[0], [*words[:count], *told, *words[count:]])
+    except OSError as error:
+        print(f"{SAID}{error}", file=sys.stderr, flush=True)
+        sys.exit(NOT_STARTED)
 
 
 def cover_key_lists(libc):
@@ -178,12 +241,12 @@ def start_relay(server, path):
         os._exit(1)
 
 
-def main(landlock_file, socket_path, port, readable, writable, *command):
+def main(landlock_file, socket_path, port, readable, writable, *command, keyring=None):
     spec = importlib.util.spec_from_file_location("landlock", landlock_file)
     landlock = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(landlock)
     try:
-        leave_keyrings(landlock.libc)
+        own_keyring(landlock.libc, keyring)
         readable = readable.split(":")
         # this /proc is the namespace's own (sandbox.own_proc)
         if os.readlink("/proc/self") == str(os.getpid()):
@@ -204,4 +267,10 @@ def main(landlock_file, socket_path, port, readable, writable, *command):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    first, *others = sys.argv[1:]
+    if first == "--new-keyring":
+        join_then_run(int(others[0]), others[1:])
+    elif first.startswith("--keyring="):
+        main(*others, keyring=int(first.removeprefix("--keyring=")))
+    else:
+        main(first, *others)
