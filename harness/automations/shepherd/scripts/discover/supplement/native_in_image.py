@@ -24,6 +24,12 @@ from urllib.parse import unquote, urlparse
 
 # the languages whose launches the stand-in holds back: a kernel of another compiles for a card as it is built or run
 PROBED = ("triton",)
+# what the stand-in replaces and trying a kernel puts back for that while
+HELD_BACK = {}
+
+
+class FrontEndDone(Exception):
+    """Raised once the compiler's front end has run: nothing after it is wanted, and nothing is launched."""
 
 
 def installed_aiter():
@@ -50,6 +56,10 @@ def stand_in(target, compute_units, imports):
     import torch
 
     torch.set_grad_enabled(False)
+    with contextlib.suppress(ImportError):
+        from triton.runtime.jit import JITFunction
+
+        HELD_BACK["run"] = JITFunction.run
     failed = verify_in_image.import_on_the_card(["aiter", *imports])
     print("IMPORTS " + json.dumps(failed), file=sys.stderr, flush=True)
     torch.cuda.is_current_stream_capturing = lambda: False
@@ -88,9 +98,64 @@ def said_of(tree, entry, axes):
         return baseline_check(contract, fake, entry["native"])
 
 
+@contextlib.contextmanager
+def compiling():
+    """Within it a launch of a Triton or Gluon kernel runs the compiler's front end, which is where a kernel's
+    static_assert is, and launches nothing."""
+    from triton.compiler.compiler import ASTSource
+    from triton.runtime import driver
+    from triton.runtime.jit import JITFunction
+
+    sources = [ASTSource]
+    with contextlib.suppress(ImportError):
+        from triton.experimental.gluon._runtime import GluonASTSource
+
+        sources.append(GluonASTSource)
+
+    def front_end(make_ir):
+        def only(self, *args, **kwargs):
+            make_ir(self, *args, **kwargs)
+            raise FrontEndDone
+
+        return only
+
+    def compile_only(self, key, signature, device, constexprs, options, attrs, warmup):
+        target = self.device_caches[device][2]
+        source = self.ASTSource(self, signature, constexprs, attrs)
+        with contextlib.suppress(FrontEndDone):
+            self.compile(source, target=target, options=options.__dict__)
+        # the launch returns here where there is no kernel to launch
+
+    held = [(JITFunction, name, getattr(JITFunction, name)) for name in ("run", "_do_compile")]
+    held += [(source, "make_ir", source.__dict__["make_ir"]) for source in sources]
+    JITFunction.run, JITFunction._do_compile = HELD_BACK["run"], compile_only
+    for source in sources:
+        source.make_ir = front_end(source.__dict__["make_ir"])
+    driver.active.get_current_device = lambda: 0
+    driver.active.get_current_stream = lambda device=None: 0
+    try:
+        yield
+    finally:
+        for owner, name, value in held:
+            setattr(owner, name, value)
+
+
+def asserted_at_compile(error):
+    """The line of the static_assert that ``error`` comes from, or None. The compiler raises it as itself or, from a
+    function the kernel calls, as the cause of another error."""
+    while error is not None:
+        if type(error).__name__ == "CompileTimeAssertionFailure":
+            lines, at = (error.src or "").split("\n"), getattr(error.node, "lineno", 0)
+            return lines[at - 1].strip() if 0 < at <= len(lines) else "static_assert"
+        error = error.__cause__
+    return None
+
+
 def refusal(error, root):
-    """``error`` as said where it is an assert or a raise written in the kernel's own files, below ``root``; else
-    None."""
+    """``error`` as said where it is a kernel's own refusal: a static_assert met as it compiles, or an assert or a
+    raise written in its own files, below ``root``; else None."""
+    if line := asserted_at_compile(error):
+        return f"CompileTimeAssertionFailure as it is compiled ({line[:200]})"
     frames = traceback.extract_tb(error.__traceback__)
     last = frames[-1] if frames else None
     if not (root and last and last.filename.startswith(root + os.sep)):
@@ -102,8 +167,9 @@ def refusal(error, root):
 
 
 def tried(tree, name, axes):
-    """What the kernel of a schema file does with a call of these sizes, on fake tensors with nothing launched: "" where
-    it takes it, the line of its own that refuses it, or None where nothing can be told."""
+    """What the kernel of a schema file does with a call of these sizes, on fake tensors with its launches compiled as
+    far as the front end and nothing launched: "" where it takes it, the line of its own that refuses it, or None
+    where nothing can be told."""
     import torch
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -125,7 +191,7 @@ def tried(tree, name, axes):
         root = sys.modules[runnable.metadata.misc["module_name"].split(".")[0]].__path__[0]
         built = BuiltKernel.build(schema, "cuda:0")
         drawn = ContractWorkload.of(schema, axes).draw("compare 0", "cpu")
-        with contextlib.redirect_stdout(sys.stderr), FakeTensorMode(allow_non_fake_inputs=True):
+        with contextlib.redirect_stdout(sys.stderr), compiling(), FakeTensorMode(allow_non_fake_inputs=True):
             fake = {
                 k: torch.empty(v.shape, dtype=v.dtype, device="cuda") if isinstance(v, torch.Tensor) else v
                 for k, v in drawn.items()

@@ -138,6 +138,25 @@ def run(*, a, b, trans_b, bias, out_dtype, out):
     assert a.shape[0] in (64, 128)
     _copy[(a.shape[0] // 64,)](a, 64)
 """
+# one whose rows are limited only as it compiles, by a function its kernel calls
+COMPILING = """
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+
+
+@gluon.jit
+def _rows(M: gl.constexpr):
+    gl.static_assert(M % 32 == 0)
+
+
+@gluon.jit
+def _copy(a_ptr, M: gl.constexpr):
+    _rows(M)
+
+
+def run(*, a, b, trans_b, bias, out_dtype, out):
+    _copy[(1,)](a, a.shape[0])
+"""
 # the stand-in replaces torch's functions for good, so a process of its own
 TRIED = """
 import json, sys
@@ -189,7 +208,7 @@ def test_a_size_the_kernels_own_code_refuses_is_said_and_nothing_else_is(tmp_pat
     monkeypatch.syspath_prepend(str(REPO))
     tree = tmp_path / "tree"
     cases = []
-    for name, content in (KERNELS | {"launches": LAUNCHING}).items():
+    for name, content in (KERNELS | {"launches": LAUNCHING, "compiles": COMPILING}).items():
         entry = {
             "from": schema_file(tree, f"from/{name}.json", content, 50016, [64], measured=[64]),
             "schema": schema_file(tree, f"at/{name}.json", content, 46080, [48]),
@@ -205,9 +224,11 @@ def test_a_size_the_kernels_own_code_refuses_is_said_and_nothing_else_is(tmp_pat
     done = subprocess.run([*argv, json.dumps(cases)], capture_output=True, text=True, env=env)
     assert done.returncode == 0, done.stderr[-3000:]
     [line] = [x for x in done.stdout.splitlines() if x.startswith("SAID ")]
-    tuned, *others, launches, not_proven = json.loads(line.removeprefix("SAID "))
+    tuned, *others, launches, compiles, not_proven = json.loads(line.removeprefix("SAID "))
     assert tuned.startswith("AssertionError at kernel.py:2 (assert a.shape[0] in (64, 128)")
     # at a size it takes, the launch is stood in for: so its refusal of another counts
     assert launches.startswith("AssertionError at kernel.py:12 (assert a.shape[0] in (64, 128))")
+    # no card: the launch is compiled as far as the front end, which is where a static_assert is
+    assert compiles == "CompileTimeAssertionFailure as it is compiled (gl.static_assert(M % 32 == 0))"
     assert (others, not_proven) == ([None] * (len(KERNELS) - 1), None)
     assert "FACTS" not in done.stdout

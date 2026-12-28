@@ -72,9 +72,10 @@ fills `torch.cuda.graph` makes on entry. Where launches are given they have to m
 `native_check.py` runs the commit of `--tree` in the image, confined as `discover/patch/verify.py` confines a patch,
 with no card. It also runs the kernel of each entry taken from another point, on fake tensors with nothing launched:
 where the kernel's own code asserts or raises at one of the sizes, and takes a call of a size it passed at, `seal`
-leaves the entry out and says the line. Only Triton kernels are tried so, and what a compiler would refuse (a
-`static_assert`) shows on the card. The image has to hold the AITER that the tree's `stack.json` names: another one dispatches otherwise, and
-the program stops instead of answering. `--import` names another engine module that binds its GPU names on import.
+leaves the entry out and says the line. Only Triton kernels are tried so. Their launches are compiled as far as the
+compiler's front end, so a `static_assert` counts as well; what only a later pass of the compiler refuses shows on the
+card. The image has to hold the AITER that the tree's `stack.json` names: another one dispatches otherwise, and the
+program stops instead of answering. `--import` names another engine module that binds its GPU names on import.
 
 `seal` records the check's and the matcher's version, the AITER and the commit of `--tree`, and the image. `run`
 measures nothing where one of these is another one. It asks the check again on the card before it measures the first
