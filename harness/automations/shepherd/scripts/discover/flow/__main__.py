@@ -123,7 +123,7 @@ def main(argv=None):
             raise engine.Refused(stop.why) from stop
         after = None
         if args.after:
-            after = rounds.follow(args.after, config, args.out, args.resume, runner["rehearsal"])
+            after = rounds.follow(args.after, config, args.out, args.resume, runner)
         fixed = {
             "config": state.digest(args.config),
             "runner": state.digest(config["runner"]),

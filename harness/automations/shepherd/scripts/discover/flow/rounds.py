@@ -13,9 +13,12 @@
 A commit is put together in an index, so nothing of a candidate is written out as a file and nothing is imported. The
 next round (--after) takes it as its tree only on a person's record that names the commit and every patch by digest,
 and only after making the same tree again from the base and the patches. For now it does so in a rehearsal alone: the
-later stages import a run's tree on this machine, and a kept tree of a real run holds what a model wrote. A run that kept nothing and held candidates
-back for the limit on their number is gone on with on the same sample and the same list, and nobody has to say yes: the
-tree does not change.
+later stages import a run's tree on this machine, and a kept tree of a real run holds what a model wrote. Of such a tree
+this machine runs benchmarks/ as it is (①), so before any stage that part has to be, byte for byte, what the commit the
+first round was started on holds (as_reviewed).
+
+A run that kept nothing and held candidates back for the limit on their number is gone on with on the same
+sample and the same list, and nobody has to say yes: the tree does not change.
 
 Counted over all rounds: rounds, machine starts, card hours and model use. The limits are those of the round's own
 configuration, so a raised one is written there. What an earlier round judged is not done again unless the sample, the
@@ -36,6 +39,7 @@ from discover.flow.interface import JUDGED, Outcome
 
 SCHEMA = "discover-flow-next/1"
 MAY_CHANGE = ("aklr/plugins/", "tests/")  # where a kept change may lie
+HOST_RUNS = "benchmarks"  # what of a run's tree is run on this machine as it is (①)
 # judged, and there is still something for somebody to do
 OPEN = ("to_measure", "kernel_target", "waits_for_person", "cannot_judge")
 NOBODY = ("discover.flow", "discover-flow@localhost")  # where the runner's checkout names no author
@@ -292,6 +296,8 @@ def write(context, complete):
         run["retried"] = retried
         said |= {
             "base_commit": context.fixed["tree"],
+            # the commit the first round was started on, which a person chose
+            "reviewed_commit": context.after["reviewed"] if context.after else context.fixed["tree"],
             "sample": context.facts("sample")["sample"],
             "target": {name: context.config[name] for name in ("workload", "concurrency", "goal")},
             "used": run["used"],
@@ -396,7 +402,36 @@ def _from(directory, entry):
     return entry | {"files": files}
 
 
-def follow(previous, config, out, resume, rehearsal):
+def as_reviewed(tree, reviewed):
+    """Raises Refused unless ``tree``/benchmarks, as it lies on disk, is byte for byte what the commit ``reviewed``
+    holds. ① runs it on this machine, so of a tree with kept changes it has to be what a person chose: a kept change
+    may not lie there (MAY_CHANGE), and this looks."""
+    held = {}
+    for entry in _git(tree, "ls-tree", "-r", "-z", reviewed, "--", HOST_RUNS).split("\0"):
+        if entry:
+            said, name = entry.split("\t", 1)
+            mode, _, blob = said.split()
+            held[name] = (mode == "120000", blob)
+    found, top = {}, Path(tree) / HOST_RUNS
+    for directory, folders, files in os.walk(top):  # which follows no link
+        for one in files + [folder for folder in folders if Path(directory, folder).is_symlink()]:
+            path = Path(directory, one)
+            link, data = path.is_symlink(), None
+            if link:
+                data = os.readlink(path).encode()
+            elif path.is_file():
+                data = path.read_bytes()
+            blob = None if data is None else _git(tree, "hash-object", "--no-filters", "--stdin", data=data)
+            found[path.relative_to(tree).as_posix()] = (link, blob)
+    other = sorted(name for name in held.keys() | found.keys() if held.get(name) != found.get(name))
+    if top.is_symlink() or other:
+        raise Refused(
+            f"{Path(tree) / (other[0] if other else HOST_RUNS)} is not what commit {reviewed[:12]} holds: this "
+            "machine runs that part of the tree, and only as a person chose it"
+        )
+
+
+def follow(previous, config, out, resume, runner):
     """What the round in ``out`` takes over from the run in ``previous``; raises Refused where it may not start."""
     previous, out = Path(previous).resolve(), Path(out).resolve()
     if out == previous or previous in out.parents:
@@ -411,8 +446,12 @@ def follow(previous, config, out, resume, rehearsal):
         raise Refused(f"{previous} holds no run that ended: {type(error).__name__}: {error}") from error
     if said["kind"] == "none":
         raise Refused(f"nothing comes after that run: {said['why']}")
-    if said["kind"] == "merge" and not (rehearsal and said["rehearsal"]):
+    if said["kind"] == "merge" and not (runner["rehearsal"] and said["rehearsal"]):
         raise Refused(NOT_SHUT_IN)
+    if not (reviewed := said.get("reviewed_commit")):
+        raise Refused(
+            "that run does not say which commit a person chose to start from: older programs wrote it"
+        )
     round_ = said["round"] + 1
     if round_ > config["limits"]["rounds"]:
         raise Refused(
@@ -434,10 +473,12 @@ def follow(previous, config, out, resume, rehearsal):
     if said["kind"] == "merge":
         _approval(previous, said)
         _approved_tree(previous, said)
+    if wanted["base_commit"] != reviewed:  # the round's tree holds what was kept
+        as_reviewed(runner["tree"], reviewed)
     state.write_json(taken, {"out": str(out)})
     after = {name: said[name] for name in ("kind", "used")}
     after["decided"] = [_from(previous / "next", entry) for entry in said["decided"]]
-    after |= {"round": round_, "previous": str(previous), "sha256": run["next"]}
+    after |= {"round": round_, "previous": str(previous), "sha256": run["next"], "reviewed": reviewed}
     after["raised"] = sorted(n for n, v in config["limits"].items() if v != said["limits"].get(n))
     if said["kind"] == "continue":
         after["candidates"] = said["candidates"] | {"path": str(previous / said["candidates"]["path"])}

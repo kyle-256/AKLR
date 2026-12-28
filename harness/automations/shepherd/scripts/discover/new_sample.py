@@ -234,7 +234,8 @@ def plan_of(request, settings):
         )
     command = [sys.executable, "-B", "-c", RESOLVE, request["workload"], str(request["concurrency"])]
     command += [settings["registered"]] if settings.get("registered") else []
-    env = run.quiet_environment() | {"PYTHONPATH": str(Path(tree, "benchmarks"))}
+    # with -c the working directory, which is the tree's root, would be searched first: benchmarks/ alone is to be
+    env = run.quiet_environment() | {"PYTHONPATH": str(Path(tree, "benchmarks")), "PYTHONSAFEPATH": "1"}
     done = subprocess.run(command, capture_output=True, text=True, timeout=300, env=env, cwd=tree)
     if done.returncode:
         raise Stop("plan", "The tree defines no such workload at this concurrency.", done.stderr[-600:])

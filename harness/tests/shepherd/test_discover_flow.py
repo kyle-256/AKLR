@@ -3,6 +3,7 @@ each of the ten stages of the acceptance rules, going on after it, and what a re
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -614,8 +615,60 @@ def test_the_next_round_waits_for_a_person_who_names_what_was_kept(tmp_path):
     assert ran.returncode == 2 and "a directory of its own" in ran.stderr
     ran = flow("--config", config, "--out", tmp_path / "run-2", "--resume")
     assert ran.returncode == 2 and "give --after again" in ran.stderr, ran.stderr[-2000:]
+    planted = run / "next/approved/benchmarks/json.py"  # which a program ① runs would import first
+    planted.write_text("")
+    ran = following(tmp_path, "run", "run-2", "--resume")
+    assert ran.returncode == 2 and str(planted) in ran.stderr, ran.stderr[-2000:]
+    planted.unlink()
     ran = following(tmp_path, "run", "run-2", "--resume")
     assert ran.returncode in (0, 3), ran.stdout[-3000:] + ran.stderr[-3000:]
+
+
+def test_the_benchmarks_of_a_tree_are_held_to_the_commit_a_person_chose(tmp_path):
+    from discover.flow import rounds
+
+    tree = tmp_path / "tree"
+    git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    script, plugin = tree / "benchmarks/workload/check.py", tree / "aklr/plugins/a.py"
+    for path in (script, plugin):
+        path.parent.mkdir(parents=True)
+        path.write_text("chosen\n")
+
+    def commit(*first):
+        for command in (*first, ["add", "-A"], ["commit", "-q", "-m", "c"]):
+            subprocess.run([*git, *command], check=True, capture_output=True)
+
+    commit(["init", "-q"])
+    chosen = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    plugin.write_text("kept\n")
+    commit()
+    rounds.as_reviewed(tree, chosen)  # what was kept lies elsewhere
+
+    def refused(path):
+        with pytest.raises(rounds.Refused, match=re.escape(f"{path} is not what commit")):
+            rounds.as_reviewed(tree, chosen)
+
+    script.write_text("other\n")
+    refused(script)
+    script.unlink()
+    refused(script)
+    (tmp_path / "same").write_text("chosen\n")
+    script.symlink_to(tmp_path / "same")  # the same bytes, from somewhere that can change
+    refused(script)
+    script.unlink()
+    script.write_text("chosen\n")
+    rounds.as_reviewed(tree, chosen)
+    for added in ("benchmarks/json.py", "benchmarks/workload/__pycache__/check.pyc"):
+        (tree / added).parent.mkdir(exist_ok=True)
+        (tree / added).write_text("")
+        refused(tree / added)
+        (tree / added).unlink()
+    (tree / "benchmarks/more").symlink_to(tmp_path)
+    refused(tree / "benchmarks/more")
+    (tree / "benchmarks/more").unlink()
+    script.write_text("committed\n")  # not only what lies uncommitted
+    commit()
+    refused(script)
 
 
 def test_what_is_left_over_the_limit_is_gone_on_with_on_the_same_sample(tmp_path):
@@ -683,7 +736,7 @@ def test_the_kept_tree_of_a_real_run_is_not_gone_on_from(tmp_path):
         state.write_json(previous / "next/next.json", said | {"rehearsal": earlier})
         state.write_json(previous / "flow.json", {"next": state.digest(previous / "next/next.json")})
         with pytest.raises(rounds.Refused, match="has to run shut in"):
-            rounds.follow(previous, {"limits": {"rounds": 2}}, tmp_path / "out", False, this)
+            rounds.follow(previous, {"limits": {"rounds": 2}}, tmp_path / "out", False, {"rehearsal": this})
         assert not (previous / "next/taken.json").exists()
 
 
