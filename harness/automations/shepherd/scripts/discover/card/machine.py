@@ -196,6 +196,10 @@ class Broke(Exception):
     """A step of the machine that did not come to its end."""
 
 
+class Stop(Exception):
+    """What no later run on this machine could be measured after: nothing more is run."""
+
+
 def git_settings(env):
     """(the KEY names that are shown to hold no credential, what the isolation record says of git's variables).
 
@@ -233,16 +237,13 @@ def git_settings(env):
     return proven, said | {"ok": True, "names": names, "all_safe_directory": True}
 
 
-def holds_something(path):
-    """A file or a link, or a directory with one below it or that cannot be listed: an image's empty ~/.ssh holds no
-    credential."""
-    if os.path.islink(path) or not os.path.isdir(path):
-        return os.path.lexists(path)
-    unread = []
-    for folder, directories, files in os.walk(path, onerror=unread.append):
-        if files or any(os.path.islink(os.path.join(folder, name)) for name in directories):
-            return True
-    return bool(unread)
+def empty_directory(path):
+    """A directory, not a link to one, that can be listed and has no entry at all: an image's ~/.ssh is one and holds
+    no credential. Anything else where a credential is kept counts as one."""
+    try:
+        return not os.path.islink(path) and os.path.isdir(path) and not os.listdir(path)
+    except OSError:
+        return False
 
 
 PR_SET_CHILD_SUBREAPER = 36
@@ -340,8 +341,13 @@ class Machine:
             self.env["AKLR_EXECUTION_FILE"] = str(self.trusted / "execution.json")
         self.cover = True
         self.toolchain_read = []
-        # the server without any change, as read before anything of one ran
-        self.reference = None
+        # the server without any change, as read before anything of one ran, and how its run was set up
+        self.reference, self.set_up = None, {}
+        # the radix tree core every server has to take: the sample's, else that of the run before anything was shut in
+        self.core = None
+        if log := (self.job.get("sample") or {}).get("server_log"):
+            found = crosscheck.tree_cores(self.path(log).read_text(errors="replace"))
+            self.core = found[0] if len(found) == 1 else None
 
     def path(self, name):
         return (self.at / name).resolve()
@@ -511,9 +517,11 @@ class Machine:
         named = sorted(k for k in os.environ if shut.CREDENTIAL.search(k) and k not in proven)
         git_holds = git.pop("ok")
         check("credentials_environment", not named and git_holds, {"names": named, "git_settings": git})
-        places = (home / name for home in self.homes for name in CREDENTIAL_FILES)
-        held = sorted({str(place) for place in places if holds_something(place)})
-        check("credentials_disk", not held, {"present": held})
+        places = sorted({str(home / name) for home in self.homes for name in CREDENTIAL_FILES})
+        there = [place for place in places if os.path.lexists(place)]
+        empty = [place for place in there if empty_directory(place)]
+        held = [place for place in there if place not in empty]
+        check("credentials_disk", not held, {"present": held, "empty_directory": empty})
         shared_needed = self.on_the_shared_disk()
         check("nothing_needed_on_the_shared_disk", not shared_needed, {"on_it": shared_needed})
         canary = self.base / "canary"
@@ -641,8 +649,20 @@ class Machine:
         env = self.env | {"PYTHONPATH": str(self.tree / "benchmarks")}
         looked, total, _ = self.watched("warm", words, env)
         if results := read(out / "results.json"):
-            side = memory.record(looked, results, logs_of(out, results), 0, with_it="A")
+            logs = logs_of(out, results)
+            side = memory.record(looked, results, logs, 0, with_it="A")
             self.reference = {name: side[name] for name in REFERENCE if name in side} | {"total_gb": total}
+            self.set_up = crosscheck.configured(results, "A")
+            self.same_core(logs)
+
+    def same_core(self, logs):
+        """Stop where a server took another radix tree core than the sample's: another engine than the one the
+        hotspots were read from. SGLang takes its Python one without failing where the Rust one cannot be had."""
+        found = crosscheck.tree_cores("\n".join(text for texts in logs.values() for text in texts))
+        if self.core is None and len(found) == 1:
+            self.core = found[0]
+        elif found and found != [self.core]:
+            raise Stop(f"a server took the tree core {', '.join(found)}, not {self.core}")
 
     def measured_words(self, versions, repeats, out):
         """The arguments of `workload measure`."""
@@ -745,10 +765,15 @@ class Machine:
         unserved = crosscheck.unserved(out, results, plan)
         for version, why in crosscheck.restarted(logs).items():
             unserved.setdefault(version, []).extend(why)
+        self.same_core(logs)
         # with no change at all, the run is its own reference
-        reference = self.reference if b_tree else vram
+        reference, differs = vram, []
+        if b_tree:
+            reference = self.reference
+            mine = [crosscheck.configured(results, version) for version in "AB"]
+            differs = sorted({name for one in mine for name in crosscheck.unlike(self.set_up, one)})
         load = crosscheck.load_tokens(plan, self.job["concurrency"])
-        vram = crosscheck.judged(vram, reference, unserved.get(with_it, []), load)
+        vram = crosscheck.judged(vram, reference, unserved.get(with_it, []), load, differs)
         if b_tree:
             vram["without"] = reference
             vram["more"] = {
@@ -762,7 +787,7 @@ class Machine:
         ]
         if faults and results.get("outcome") == "measured":
             results |= {"outcome": "unverified", "error": "; ".join(faults)[:2000]}
-        return results, vram, logs
+        return results | {"checked": crosscheck.CHECKED}, vram, logs
 
     def candidate(self, item, files, weights, plan):
         patch = self.path(files["patch"])
@@ -802,7 +827,8 @@ class Machine:
             "error": results.get("error"),
             "vram": {name: value for name, value in vram.items() if name not in ("without", "more")},
             "tree_core": {
-                "took": sorted(set(re.findall(r"Tree Core: (\w+)", said))),
+                "took": crosscheck.tree_cores(said),
+                "expected": self.core,
                 "python_because": sorted(set(re.findall(r"Using the Python TreeCore: (.+)", said))),
             },
             "compiled": self.compiled(said),
@@ -867,6 +893,15 @@ class Machine:
         if not self.isolation(weights):
             print("the isolation check did not pass: no server is started", flush=True)
             return 0
+        try:
+            self.run_workload(plan, weights)
+        except Stop as stop:
+            print(f"stopped: {stop}", flush=True)
+            write(self.out / "stopped.json", {"why": str(stop), "stand_in": self.stand_in})
+        return 0
+
+    def run_workload(self, plan, weights):
+        """Steps 2 to 4."""
         self.install(plan)
         self.toolchain()
         if self.job["candidates"]:
@@ -881,7 +916,7 @@ class Machine:
                 self.baseline(plan)
             except (Broke, OSError, ValueError, KeyError) as error:
                 print(f"no baseline record: {type(error).__name__}: {error}", flush=True)
-            return 0
+            return
         done = {}
         for item, files in sorted(self.job["candidates"].items()):
             try:
@@ -892,7 +927,6 @@ class Machine:
             self.combined(done, plan)
         except (Broke, OSError, ValueError, KeyError) as error:
             print(f"no combined measurement: {type(error).__name__}: {error}", flush=True)
-        return 0
 
 
 def served_calls(verdict):

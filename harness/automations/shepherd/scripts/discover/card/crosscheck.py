@@ -4,10 +4,16 @@ A server with a change in it writes its own log, and can write every file of the
 it here is only what agrees with readings it could not write: the cards' own, the time the run took as seen from
 outside, the workload's plan, and the server without the change as it was read before anything of the change ran.
 These find numbers that are wrong or do not belong together. They do not stop code that sets out to make every record
-of a run agree: that takes a load client outside what is shut in, which this is not.
+of a run agree: that takes a load client outside what is shut in, which this is not. The limits that follow:
+a duration is only held to the time its server ran, so one that was made shorter is not found; the client keeps no
+time of each request, so the latency percentiles cannot be made again (CHECKED says so in every comparison); a server
+with the change that holds device memory it has no use for can make the cards' readings agree with a KV pool it does
+not have, which is for the review of the patch to find; and the bytes a KV token takes are those of the server without
+the change, so a change that makes a token smaller or larger is not judged by what it really holds.
 """
 
 import json
+import re
 from datetime import datetime
 
 RECORDS_BYTES = 4 * 1024 * 1024
@@ -28,6 +34,16 @@ SOURCES = {
 }
 
 
+# what every comparison says of itself
+CHECKED = {
+    "throughput": "recomputed from the client's lengths and duration",
+    "latency": "as the run said it, not recomputed",
+}
+# of results.json's "run", what two runs have to have alike for one to be read against the other: the request set, the
+# cards, the weights, the image and what is installed in it
+ALIKE = ("workloads", "gpus", "weights", "image", "client", "recipe_sha256", "server_packages")
+
+
 def read(path):
     """A record a shut-in process may have written, or None: a plain file of a sane size that holds an object."""
     try:
@@ -41,6 +57,25 @@ def read(path):
 
 def epoch(stamp):
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def configured(results, version):
+    """How a version's server and load were set up, by the run's own results.json: what ALIKE names, the launch
+    command and the launch environment but the module path, which is the checkout's."""
+    run = results.get("run") or {}
+    launch = ((results.get("versions") or {}).get(version) or {}).get("launch") or {}
+    env = {name: value for name, value in (launch.get("env") or {}).items() if name != "PYTHONPATH"}
+    return {name: run.get(name) for name in ALIKE} | {"command": launch.get("command"), "env": env}
+
+
+def unlike(reference, other):
+    """The names of what two configured() differ in."""
+    return sorted(name for name in reference.keys() | other.keys() if reference.get(name) != other.get(name))
+
+
+def tree_cores(text):
+    """The radix tree cores a server's log says it took."""
+    return sorted(set(re.findall(r"Tree Core: (\w+)", text)))
 
 
 def workload_of(plan, name):
@@ -139,11 +174,15 @@ def unadded(out, results, window):
     return faults
 
 
-def judged(vram, reference, faults, load):
+def judged(vram, reference, faults, load, differs=()):
     """``vram`` of memory.record with what it may be believed for. ``reference``: the same of the server without the
     change, read before anything of the change ran; ``faults``: why the load was not served whole; ``load``: the tokens
-    it holds at once. ``fits`` is True, False, or None where a number is not borne out, with why under "unproven"."""
+    it holds at once; ``differs``: what the run of the reference was set up differently in, which makes it none.
+    ``fits`` is True, False, or None where a number is not borne out, with why under "unproven"."""
     no, unproven = list(faults), []
+    if differs:
+        reference = None
+        unproven.append(f"the server without the change was set up otherwise: {', '.join(differs)}")
     if vram.get("out_of_memory"):
         no.append("the server says it ran out of memory")
     peak, total = vram.get("peak_gb"), vram.get("total_gb")

@@ -210,3 +210,28 @@ def test_a_point_that_names_a_file_outside_the_run_is_not_read(tmp_path):
     results = run_of(tmp_path / "out")
     results["repetitions"][0]["points"][0]["workload"] = "../../../secret/x/.."
     assert all(said is None for _, _, said in crosscheck.points(tmp_path / "out", results))
+
+
+def test_two_runs_are_set_up_alike_but_for_the_module_path():
+    run = {"workloads": [{"id": "w", "concurrency": [48]}], "gpus": 1, "started_at": "then"}
+    launch = {"command": ["serve", "--mem-fraction-static", "0.9"], "env": {"A": "1", "PYTHONPATH": "/a"}}
+    said = {"run": run, "versions": {"A": {"launch": launch}, "B": {"launch": launch}}}
+    mine = crosscheck.configured(said, "A")
+    moved = launch | {"env": {"A": "1", "PYTHONPATH": "/b"}}
+    other = said | {"run": run | {"started_at": "now"}, "versions": {"B": {"launch": moved}}}
+    assert crosscheck.unlike(mine, crosscheck.configured(other, "B")) == []
+    for name, changed in (
+        ("command", {"versions": {"A": {"launch": launch | {"command": ["serve"]}}}}),
+        ("env", {"versions": {"A": {"launch": launch | {"env": {}}}}}),
+        ("workloads", {"run": run | {"workloads": []}}),
+        ("server_packages", {"run": run | {"server_packages": {"sglang": "2"}}}),
+    ):
+        assert crosscheck.unlike(mine, crosscheck.configured(said | changed, "A")) == [name]
+    assert judged(vram(), load=LOAD)["fits"] is True
+    found = crosscheck.judged(vram(), REFERENCE, [], LOAD, ["command"])
+    assert found["fits"] is None and "set up otherwise: command" in found["unproven"][0]
+
+
+def test_the_tree_core_is_read_from_the_servers_line():
+    log = "x Init Unified Radix Cache. Components: (a). Tree Core: RustUnifiedTreeCore\n"
+    assert crosscheck.tree_cores(log + log) == ["RustUnifiedTreeCore"]

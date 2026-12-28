@@ -49,7 +49,14 @@ given = lambda name: [words[k + 1] for k, word in enumerate(words) if word == na
 out, repeats = Path(given("--out")[0]), int(given("--repeats")[0])
 versions = [json.loads(Path(p).read_text()) for p in given("--version")]
 assert all(Path(v["checkout"], "aklr").is_dir() for v in versions)
-patched = [(Path(v["checkout"]) / "aklr/plugins/routes/decode_q1.py").is_file() for v in versions]
+def changes(version):
+    plugins = Path(version["checkout"]) / "aklr/plugins"
+    return [p.name for p in [*plugins.glob("routes/decode_q1.py"), *plugins.glob("rehearsal_*.py")]]
+
+
+patched = [bool(changes(v)) for v in versions]
+conc = int(given("--concurrency")[0])
+asked = max(conc, 4)
 work = Path(given("--work")[0])
 alone = len(versions) == 1
 assert patched == ([False] if alone else [False, True]), patched
@@ -73,6 +80,9 @@ else:
         assert (work / "compiled-before").is_file()
         assert not list((work / "inferencex").rglob("__pycache__"))
 gain = float(os.environ.get("STAND_IN_GAIN", "0.1"))
+# a change that gains nothing, for the flow's candidate that is to be rolled back
+if not alone and all("q2" in name for name in changes(versions[1])):
+    gain = 0.001
 wrong = os.environ.get("STAND_IN_WRONG", "")
 stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 repetitions = []
@@ -83,15 +93,16 @@ for repeat in range(repeats):
         time.sleep(1.2)
         duration = 1.0 / (1 + repeat / 100) / (1 + gain if label == "B" else 1)
         lied = label == "B" and wrong
-        returned = [100, 100, 100, 7 if lied == "failed requests" else 100]
-        raw = {"total_token_throughput": (3600 + sum(returned)) / duration, "p90_ttft_ms": 1.0, "p90_tpot_ms": 1.0}
+        returned = [100] * (asked - 1) + [7 if lied == "failed requests" else 100]
+        total = 900 * asked + sum(returned)
+        raw = {"total_token_throughput": total / duration, "p90_ttft_ms": 1.0, "p90_tpot_ms": 1.0}
         if lied == "throughput":
             raw["total_token_throughput"] *= 1.5
         repetitions.append({"version": label, "started_at": stamp(began), "finished_at": stamp(time.time()),
-                            "error": None, "points": [{"workload": "w", "conc": 4, "status": "ok",
+                            "error": None, "points": [{"workload": "w", "conc": conc, "status": "ok",
                                                        "started_at": stamp(began), "raw": raw}]})
         folder = out / "repetitions" / f"{n + 1}-{label}"
-        (folder / "w/c4").mkdir(parents=True)
+        (folder / f"w/c{conc}").mkdir(parents=True)
         tokens = 1100000 if lied == "bigger pool" else 1000000
         (folder / "server.log").write_text(
             "server_args={}\\n"
@@ -100,11 +111,16 @@ for repeat in range(repeats):
             f"max_total_num_tokens={tokens}, chunked_prefill_size=16384, available_gpu_mem=8.0 GB\\n"
             "Init Unified Radix Cache. Components: (x). Tree Core: RustUnifiedTreeCore\\n"
             "[pid=1] start build [module_a] under /x\\n\\x1b[32mfinish build [module_a], cost 1.0s \\x1b[0m\\n")
-        said = {"duration": duration, "input_lens": [900] * 4, "output_lens": returned, "num_prompts": 4,
-                "completed": 4, "total_output_tokens": sum(returned), "benchmark_outcome": {"failed": 0}}
-        (folder / "w/c4/result.json").write_text(json.dumps(said))
+        said = {"duration": duration, "input_lens": [900] * asked, "output_lens": returned, "num_prompts": asked,
+                "completed": asked, "total_output_tokens": sum(returned), "benchmark_outcome": {"failed": 0}}
+        (folder / f"w/c{conc}/result.json").write_text(json.dumps(said))
 out.mkdir(parents=True, exist_ok=True)
-(out / "results.json").write_text(json.dumps({"outcome": "measured", "repetitions": repetitions}))
+run = {"workloads": [{"id": "w"}], "gpus": 1, "server_packages": {"sglang": "1"}}
+fraction = "0.5" if wrong == "set up otherwise" and not warming else "0.9"
+launch = {"command": ["serve", "--mem-fraction-static", fraction], "env": {"PYTHONPATH": str(versions[0])}}
+said = {"outcome": "measured", "repetitions": repetitions, "run": run,
+        "versions": {label: {"launch": launch} for label in ("A" if alone else "AB")}}
+(out / "results.json").write_text(json.dumps(said))
 (out / "not-a-record").symlink_to("/etc/hostname")
 """
 # job.py, leaving something behind that the next shut-in run must not find
@@ -255,6 +271,7 @@ def test_a_served_kernel_gets_its_record_the_comparison_and_the_memory(real_worl
 @pytest.mark.parametrize(
     ("wrong", "fits", "compared"),
     [
+        ("set up otherwise", None, "measured"),
         ("bigger pool", None, "measured"),
         ("failed requests", False, "unverified"),
         ("throughput", True, "unverified"),
@@ -360,7 +377,8 @@ def test_a_credential_file_on_the_disk_stops_it_too(world):
     code, said, out = on_the_machine(world, job)
     assert code == 0, said
     found = json.loads((out / "isolation_check.json").read_text())["checks"]["credentials_disk"]
-    assert found == {"ok": False, "evidence": {"present": [str(world / "home/.netrc")]}}
+    evidence = {"present": [str(world / "home/.netrc")], "empty_directory": []}
+    assert found == {"ok": False, "evidence": evidence}
 
 
 @pytest.mark.parametrize("reached", [False, True], ids=["unreached", "reached"])
@@ -650,20 +668,55 @@ def test_what_a_shut_in_run_left_is_taken_without_following_it(tmp_path, monkeyp
     shutil.rmtree(made.base)
 
 
-def test_an_empty_directory_holds_no_credential(tmp_path):
+def test_only_a_directory_with_no_entry_at_all_holds_no_credential(tmp_path):
     ssh = tmp_path / ".ssh"
-    assert not machine.holds_something(ssh)
-    (ssh / "sockets").mkdir(parents=True)
-    assert not machine.holds_something(ssh)
-    (ssh / "sockets/key").write_text("k")
-    assert machine.holds_something(ssh)
-    (ssh / "sockets/key").unlink()
-    for link in ("to-a-directory", "to-nothing"):
-        (ssh / "sockets" / link).symlink_to(tmp_path if link == "to-a-directory" else tmp_path / "none")
-        assert machine.holds_something(ssh), link
-        (ssh / "sockets" / link).unlink()
-    (tmp_path / ".netrc").write_text("")
-    assert machine.holds_something(tmp_path / ".netrc")
+    ssh.mkdir()
+    assert machine.empty_directory(ssh)
+    for name in ("id_rsa", ".hidden"):
+        (ssh / name).write_text("")
+        assert not machine.empty_directory(ssh), name
+        (ssh / name).unlink()
+    (ssh / "sockets").mkdir()
+    assert not machine.empty_directory(ssh)
+    (ssh / "sockets").rmdir()
+    (tmp_path / "link").symlink_to(ssh)
+    (tmp_path / "file").write_text("")
+    assert not machine.empty_directory(tmp_path / "link") and not machine.empty_directory(tmp_path / "file")
+
+
+def test_an_empty_ssh_directory_is_said_and_passes(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    made = a_machine(tmp_path, monkeypatch, programs={"homes": [str(home)], "shared": str(tmp_path / "none")})
+    monkeypatch.setattr(made, "look", lambda argv: "LOOK {}")
+    made.isolation(tmp_path)
+    found = json.loads((made.out / "isolation_check.json").read_text())["checks"]["credentials_disk"]
+    assert found == {"ok": True, "evidence": {"present": [], "empty_directory": [str(home / ".ssh")]}}
+    shutil.rmtree(made.base)
+
+
+@pytest.mark.parametrize(
+    ("sampled", "said", "stops"),
+    [
+        ("Tree Core: RustUnifiedTreeCore", "RustUnifiedTreeCore", False),
+        ("Tree Core: RustUnifiedTreeCore", "UnifiedTreeCore", True),
+        ("", "UnifiedTreeCore", False),
+    ],
+    ids=["the sample's", "another than the sample's", "no sample's: the first one seen"],
+)
+def test_a_server_that_took_another_tree_core_stops_the_job(tmp_path, monkeypatch, sampled, said, stops):
+    (tmp_path / "server.log").write_text(sampled + "\n")
+    made = a_machine(tmp_path, monkeypatch, {"sample": {"server_log": "server.log"}})
+    logs = {"A": [f"Init Unified Radix Cache. Tree Core: {said}\n"]}
+    if stops:
+        with pytest.raises(machine.Stop, match=f"took the tree core {said}, not RustUnifiedTreeCore"):
+            made.same_core(logs)
+    else:
+        made.same_core(logs)
+        # and from then on it is what every other server has to take
+        with pytest.raises(machine.Stop):
+            made.same_core({"A": ["Tree Core: SomethingElse\n"]})
+    shutil.rmtree(made.base)
 
 
 def test_what_sglang_looks_for_below_home_is_there_where_it_is_shut_in(tmp_path, monkeypatch):
