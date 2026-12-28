@@ -1,14 +1,30 @@
 """What the card check is to run, written before a card is asked for and not changed after.
 
-    python3 -I plan.py --chain OUT --tree AKLR --reviewed FILE --out NEW_DIR [--measured DIR] [--concurrency N]
-        [--settle SECONDS] [--image-env config.json]
+    python3 -I plan.py --tree AKLR --reviewed FILE --out NEW_DIR [--chain OUT]
+        [--schemas DIR --site CONTRACT=module.Class.method ...] [--server case.json] [--tokens N,N]
+        [--measured DIR] [--concurrency N] [--settle SECONDS] [--glue FAR] [--every N] [--compared N] [--image-env config.json]
 
-``OUT`` is what patch/chain.py wrote. A question goes on a card only with a patch that applies, changes the plugins
-and their tests alone, passed its tests, was found "taken" without a card with its numbers matching, has no number the
-question and the engine disagree on, and whose sha256 a reviewer put in ``FILE``, one a line. ``NEW_DIR`` gets plan.json, the patches
-and the requests: the machine needs it and the base checkout. ``--measured`` holds the schemas with measurements that
-the new kernels need to be served (benchmarks/README.md). ``--image-env`` is the config of the serving image, whose
-environment a server is given.
+Two kinds of change go on a card, in one plan or each in its own:
+
+- a patch of the plugins, from ``OUT``, what patch/chain.py wrote. It has to apply, change the plugins and their tests
+  alone, have passed its tests with no unheld double, have been found "taken" without a card with its numbers matching,
+  and hold no number that the question and the engine disagree on.
+- schema files with their measurements and no change of code, from ``DIR``, what supplement/measure.py wrote: the files
+  it suggests, under accepted/. ``--site`` names the function whose route asks each contract. A file that the tree
+  already has may differ from it in its measurements alone.
+
+Every patch and every schema file has to be in ``FILE``, one sha256 a line, put there by a reviewer. The server is the
+sample's: the one the handed-over questions name, or that of ``--server``, a case.json of the sample.
+
+Changes that can share a server do, and where there is more than one, each also gets a server of its own, which job.py
+runs when they do not pass together. ``NEW_DIR`` gets plan.json, the patches, the schema files and the requests; the
+machine needs it and the base checkout. ``--tokens`` adds a prompt of each of those token counts to the requests, as do
+the sizes of the schema files' rows: a kernel is served at its listed sizes alone. ``--measured`` holds the schemas with
+measurements that a patch's new kernels need to be served (benchmarks/README.md). ``--image-env`` is the config of the
+serving image, whose environment a server is given. ``--glue`` is how far what a sampled function returns with a kernel
+serving may be from what it returns without AKLR: the relative L2 of a floating tensor, the share of differing elements
+of any other. It is there to catch a route that does other than the engine around the op; implementations that differ by
+more on their own, as 4-bit activations do, need it raised.
 """
 
 import argparse
@@ -23,8 +39,11 @@ import tempfile
 from pathlib import Path
 
 ALLOWED = ("aklr/plugins/", "tests/")
-GRAPH_SEED = 20261228
+SEED = 20261228
 WORDS = "model kernel batch token layer weight cache stream shard node graph tensor vector matrix logit head".split()
+# prompts of set token counts: ids any tokenizer of a large model knows
+IDS = range(100, 30000)
+MOST_SIZES, LARGEST = 8, 65536
 
 
 def read(path):
@@ -41,12 +60,19 @@ def git(tree, *words, env=None):
     )
 
 
-def patch_faults(tree, patch):
-    """What keeps ``patch`` off a card by what it is: the files it changes and their kinds."""
+def changed(tree, patch):
+    """The files ``patch`` changes, or None where it cannot be read."""
     listed = git(tree, "apply", "--numstat", str(patch))
     if listed.returncode:
-        return [f"the patch cannot be read: {listed.stderr.strip()[:200]}"]
-    names = [line.split("\t")[2] for line in listed.stdout.splitlines() if line.count("\t") >= 2]
+        return None
+    return [line.split("\t")[2] for line in listed.stdout.splitlines() if line.count("\t") >= 2]
+
+
+def patch_faults(tree, patch):
+    """What keeps ``patch`` off a card by what it is: the files it changes and their kinds."""
+    names = changed(tree, patch)
+    if names is None:
+        return ["the patch cannot be read"]
     faults = [f"the patch changes {name}" for name in names if not name.startswith(ALLOWED) or ".." in name]
     if not names:
         faults.append("the patch changes no file")
@@ -65,8 +91,11 @@ def question_faults(row, handed, verdict):
         faults.append(f"without a card its call was not found taken: {found or 'not checked'}")
     if (status := (verdict.get("numbers") or {}).get("status")) != "match":
         faults.append(f"without a card its numbers were not found to match: {status or 'not compared'}")
-    if (row.get("tests") or {}).get("exit") != 0:
+    tests = row.get("tests") or {}
+    if tests.get("exit") != 0:
         faults.append("its tests did not pass")
+    if tests.get("doubles_unheld"):
+        faults.append("its tests stand in for AKLR in a way nothing held to the op's contract")
     if "constants" in (handed.get("holds") or []):
         faults.append("the question holds a number that was not read or does not agree")
     if fixed := (verdict.get("values") or {}).get("fixed_constants"):
@@ -78,8 +107,8 @@ def target_of(site):
     return f"{site['file'].removesuffix('.py').replace('/', '.')}.{site['function']}"
 
 
-def questions_of(chain, tree, reviewed):
-    """{id: what the plan says of the question}, {sha256: patch file}, the server the sample ran."""
+def patch_questions(chain, tree, reviewed):
+    """{id: what the plan says of the question}, {sha256: patch file}, the servers the sample ran."""
     questions, patches, servers = {}, {}, []
     for row in read(chain / "summary.json")["rows"]:
         name = row["id"]
@@ -87,13 +116,14 @@ def questions_of(chain, tree, reviewed):
         index = chain / "handoff" / side / "index.json"
         handed = next((r for r in read(index) if r["id"] == name), {}) if index.is_file() else {}
         case = chain / "handoff" / side / name / "case.json"
-        said = {"refused": []}
+        said = {"kind": "patch", "schemas": {}, "rows": [], "refused": []}
         questions[name] = said
         if not case.is_file():
             said["refused"] = ["it was not handed over"]
             continue
         case = read(case)
         said |= {"target": target_of(case["call_site"]), "contract": case["takeover"]["contract"]}
+        said["native"] = case.get("native")  # what the sample launched for the call
         write = chain / "write" / name
         verdict = next(
             (read(p) for p in (write / "verify_built.json", write / "verify.json") if p.is_file()), {}
@@ -110,6 +140,73 @@ def questions_of(chain, tree, reviewed):
             patches[said["patch"]] = patch
             servers.append(case["server"])
     return questions, patches, servers
+
+
+def baseline_shown(result):
+    """Whether measure.py found, on a card, that the contract's Baseline runs what the sample ran."""
+    checks = result.get("native_check")
+    return (
+        bool(checks)
+        and isinstance(checks, list)
+        and all((one.get("said") or {}).get("status") == "same" for one in checks)
+    )
+
+
+def schema_faults(tree, base, contract, name, given, reviewed):
+    """What keeps one suggested schema file off a card."""
+    parts = Path(name).parts
+    if not (
+        name.startswith("aklr/plugins/") and "impls" in parts and name.endswith(".json") and ".." not in parts
+    ):
+        return [f"{name} is not a schema file of a plugin"]
+    if given.is_symlink() or not given.is_file():
+        return [f"{name} was suggested and is not under accepted/"]
+    data = given.read_bytes()
+    try:
+        said = json.loads(data)
+        found = said.get("contract_id")
+    except (ValueError, AttributeError):
+        return [f"{name} is not a schema file"]
+    faults = [] if found == contract else [f"{name} is a schema of {found}"]
+    held = git(tree, "show", f"{base}:{name}")
+    if not held.returncode:
+        before = json.loads(held.stdout)
+        kept = {k: v for k, v in before.items() if k != "workloads"}
+        if kept != {k: v for k, v in said.items() if k != "workloads"}:
+            faults.append(f"{name} changes more than the measurements of the tree's file")
+    if sha256(data) not in reviewed:
+        faults.append(f"no reviewer passed {name}")
+    return faults
+
+
+def schema_questions(directory, tree, base, sites, reviewed):
+    """{id: what the plan says of each contract measure.py tried}, {path in the tree: the file to put there}."""
+    results = read(directory / "results.json")
+    questions, files = {}, {}
+    for contract in sorted({one["contract"] for one in results}):
+        suggested = [one for one in results if one["contract"] == contract and one.get("suggested")]
+        said = {"kind": "schema", "contract": contract, "schemas": {}, "rows": [], "refused": []}
+        questions[f"schema:{contract}"] = said
+        if not suggested:
+            said["refused"].append("measure.py suggested no schema file of it")
+            continue
+        if contract in sites:
+            said["target"] = sites[contract]
+        else:
+            said["refused"].append("no function was named for its contract (--site)")
+        for one in suggested:
+            name, given = one["schema"], directory / "accepted" / one["schema"]
+            faults = schema_faults(tree, base, contract, name, given, reviewed)
+            if not baseline_shown(one):
+                faults.append(f"nothing shows that the Baseline {name} was measured against is the engine's")
+            if faults:
+                said["refused"] += faults
+                continue
+            said["schemas"][name] = sha256(given.read_bytes())
+            said["rows"] += [row for row in one["rows"] if row not in said["rows"]]
+        if not said["refused"]:
+            files |= {name: directory / "accepted" / name for name in said["schemas"]}
+    return questions, files
 
 
 def grouped(tree, base, patches):
@@ -132,73 +229,140 @@ def grouped(tree, base, patches):
     return [members for _, members in groups]
 
 
-def requests(concurrency):
-    """The prompts, the same for every server. ``serial`` go one at a time, so that two servers see the same calls in
-    the same order; ``load`` go ``concurrency`` at once, so that the batched shapes are reached."""
-    said = random.Random(GRAPH_SEED)
+def group_of(questions, names, **said):
+    """One server: what it takes to serve the questions ``names``."""
+    held = [questions[name] for name in names]
+    return {
+        "patches": sorted({q["patch"] for q in held if q["kind"] == "patch"}),
+        "schemas": {path: digest for q in held for path, digest in q["schemas"].items()},
+        "questions": sorted(names),
+        "targets": sorted({q["target"] for q in held}),
+        "contracts": sorted({q["contract"] for q in held}),
+    } | said
+
+
+def groups_of(tree, base, questions, patches):
+    """The shared servers, then one for each question that shares one."""
+    carded = {name for name, q in questions.items() if not q["refused"]}
+    shared = [
+        [n for n in carded if questions[n]["kind"] == "patch" and questions[n]["patch"] in members]
+        for members in grouped(tree, base, patches)
+    ]
+    if schemas := [n for n in carded if questions[n]["kind"] == "schema"]:
+        shared = shared or [[]]
+        shared[0] += schemas
+    groups = [group_of(questions, names) for names in shared]
+    groups += [group_of(questions, [name], alone=name) for g in shared if len(g) > 1 for name in sorted(g)]
+    return groups
+
+
+def sizes_of(questions, tokens):
+    """The token counts to send a prompt of, and those left out."""
+    rows = [v for q in questions.values() if not q["refused"] for row in q["rows"] for v in row.values()]
+    sizes = sorted({v for v in [*rows, *tokens] if isinstance(v, int) and 0 < v <= LARGEST})
+    if len(sizes) <= MOST_SIZES:
+        return sizes, []
+    kept = sorted({sizes[round(i * (len(sizes) - 1) / (MOST_SIZES - 1))] for i in range(MOST_SIZES)})
+    return kept, [size for size in sizes if size not in kept]
+
+
+def requests(concurrency, sizes):
+    """The requests, the same for every server. ``serial`` go one at a time, so that two servers see the same calls in
+    the same order: prompts of words, then one of token ids for each of ``sizes``. ``load`` go ``concurrency`` at once,
+    so that the batched shapes are reached."""
+    said = random.Random(SEED)
 
     def prompt(number, words):
         return f"Request {number}. " + " ".join(said.choice(WORDS) for _ in range(words))
 
-    return {
-        "serial": [prompt(n, words) for n, words in enumerate((8, 60, 400, 2000, 18000))],
-        "load": [prompt(100 + n, 6000) for n in range(concurrency)],
-        "concurrency": concurrency,
-        "max_tokens": 16,
-    }
+    serial = [prompt(n, words) for n, words in enumerate((8, 60, 400, 2000, 18000))]
+    load = [prompt(100 + n, 6000) for n in range(concurrency)]
+    # ids of their own: prompts that begin alike would share a cached prefix and reach the op with fewer rows
+    serial += [said.choices(IDS, k=size) for size in sizes]
+    return {"serial": serial, "load": load, "concurrency": concurrency, "max_tokens": 16}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    for name in ("chain", "tree", "reviewed", "out"):
+    for name in ("tree", "reviewed", "out"):
         parser.add_argument(f"--{name}", required=True, type=Path)
-    parser.add_argument("--measured", type=Path)
+    for name in ("chain", "schemas", "server", "measured", "image-env"):
+        parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--site", action="append", default=[], metavar="CONTRACT=module.Class.method")
+    parser.add_argument("--tokens", default="")
     parser.add_argument("--concurrency", type=int, default=48)
     parser.add_argument("--settle", type=float, default=3.0)
-    parser.add_argument("--image-env", type=Path)
+    parser.add_argument("--glue", type=float, default=0.1)
+    parser.add_argument("--every", type=int, default=7)
+    parser.add_argument("--compared", type=int, default=6)
     args = parser.parse_args(argv)
-    chain, tree = args.chain.resolve(), args.tree.resolve()
-    base = read(chain / "summary.json")["base"]
+    if args.every < 1 or args.compared < 1:
+        parser.error("--every and --compared count calls: 1 or more")
+    if not (args.chain or args.schemas):
+        parser.error("give --chain, --schemas or both")
+    tree = args.tree.resolve()
     reviewed = {line.split()[0] for line in args.reviewed.read_text().splitlines() if line.strip()}
-    questions, patches, servers = questions_of(chain, tree, reviewed)
+    if args.chain:
+        base = read(args.chain / "summary.json")["base"]
+        questions, patches, servers = patch_questions(args.chain.resolve(), tree, reviewed)
+    else:
+        base = git(tree, "rev-parse", "HEAD").stdout.strip()
+        questions, patches, servers = {}, {}, []
+    files = {}
+    if args.schemas:
+        sites = dict(site.split("=", 1) for site in args.site)
+        found, files = schema_questions(args.schemas.resolve(), tree, base, sites, reviewed)
+        questions |= found
+        for name, question in found.items():
+            clash = {p for patch in patches.values() for p in changed(tree, patch) or []} & set(
+                question["schemas"]
+            )
+            if clash:
+                question["refused"].append(f"a patch changes the same file: {sorted(clash)[0]}")
+    if args.server:
+        servers.append(read(args.server)["server"])
     if any(server != servers[0] for server in servers):
         raise SystemExit("the questions name different servers: one plan is for one sample")
+    groups = groups_of(tree, base, questions, patches)
+    if groups and not servers:
+        raise SystemExit("no server to run: give --server, a case.json of the sample")
     out = args.out.resolve()
     (out / "patches").mkdir(parents=True)
-    groups = []
-    for members in grouped(tree, base, patches):
-        held = {n: q for n, q in questions.items() if q.get("patch") in members and not q["refused"]}
-        groups.append(
-            {
-                "patches": members,
-                "questions": sorted(held),
-                "targets": sorted({q["target"] for q in held.values()}),
-                "contracts": sorted({q["contract"] for q in held.values()}),
-            }
-        )
     for name, patch in patches.items():
         shutil.copyfile(patch, out / "patches" / f"{name}.patch")
+    for name, given in files.items():
+        (out / "schemas" / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(given, out / "schemas" / name)
     if args.measured:
         shutil.copytree(args.measured, out / "measured")
     if args.image_env:
         given = dict(entry.split("=", 1) for entry in read(args.image_env)["config"]["Env"])
         (out / "image_env.json").write_text(json.dumps(given, indent=1) + "\n")
-    said = requests(args.concurrency)
+    sizes, left = sizes_of(questions, [int(n) for n in args.tokens.split(",") if n])
+    said = requests(args.concurrency, sizes)
     (out / "requests.json").write_text(json.dumps(said) + "\n")
     plan = {
-        "schema": "discover-card-plan/1",
+        "schema": "discover-card-plan/2",
         "base": base,
         "server": servers[0] if servers else None,
         "measured": bool(args.measured),
         "questions": questions,
         "groups": groups,
         "requests_sha256": sha256((out / "requests.json").read_bytes()),
+        "sizes": sizes,
+        "sizes_left_out": left,
         "passes": 2,
         "limit": 100,
-        "shadow_calls": 4,
+        # arm S: of the calls of one function at one set of input shapes, one in "shadow_every" is compared, the first
+        # included, "shadow_calls" of them at the most; "shadow_total" of one process
+        "shadow_every": args.every,
+        "shadow_calls": args.compared,
+        "shadow_total": 96,
         "shadow_ranks": [0],
+        # how far what a function returns with AKLR serving may be from what it returns without, at worst
+        "glue": args.glue,
         "settle_s": args.settle,
         "request_s": 900,
         "ready_timeout_s": 3600,
@@ -206,7 +370,10 @@ def main(argv=None):
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")
     for name, question in questions.items():
         print(name, "on a card" if not question["refused"] else f"refused: {'; '.join(question['refused'])}")
-    print(f"{len(groups)} server groups")
+    shared = sum("alone" not in group for group in groups)
+    print(f"{shared} server groups, {len(groups) - shared} more for a question alone")
+    if left:
+        print(f"no prompt of these token counts: {left}")
     return 0 if groups else 3
 
 

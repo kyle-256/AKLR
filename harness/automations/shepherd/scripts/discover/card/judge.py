@@ -1,11 +1,12 @@
-"""What the card check found, from the plan and what serve.py wrote.
+"""What the card check found, from the plan and what serve.py and shadow.py wrote.
 
     python3 -I judge.py --plan DIR --runs DIR
 
 ``--runs`` holds one directory a server, g<group>-<arm>; judge.json is written there. A question ends as ``failed``,
 ``undecided``, ``wired_native`` (AKLR was asked and handed the call back), ``wired_served`` (a kernel served, and no
-error of it is above the native one's) or ``wired_numbers_unchecked`` (a kernel served and arm S did not run). Nothing
-that could not be compared counts as passing.
+error of it is above the engine's) or ``wired_numbers_unchecked`` (a kernel served and arm S did not run). Nothing
+that could not be compared counts as passing. Where a question had a server of its own as well as a shared one, the
+outcome is that of its own, and ``together`` is that of the shared one.
 """
 
 import argparse
@@ -21,6 +22,7 @@ class Run:
     """One server: serve.py's facts and the probe's lines of all its processes."""
 
     def __init__(self, path):
+        self.path = path
         self.facts = json.loads((path / "facts.json").read_text())
         self.wrapped, self.missing, self.calls = set(), {}, {}
         for file in sorted((path / "calls").glob("calls-*.jsonl")):
@@ -59,13 +61,17 @@ class Run:
                 found.setdefault((line["rank"], line["in"]), []).append(line["out"])
         return found
 
+    def raised(self, target):
+        return next((line["raised"] for line in self.calls.get(target, []) if "raised" in line), None)
+
 
 def answers(run, target, contract):
     return [(m, a) for line in run.calls.get(target, []) for c, m, a in line["asked"] if c == contract]
 
 
-def wiring(run, target, contract):
+def wiring(run, question):
     """(outcome, why) from the patched server with its graphs on."""
+    target, contract = question["target"], question["contract"]
     if target not in run.wrapped:
         return (
             UNDECIDED,
@@ -73,16 +79,16 @@ def wiring(run, target, contract):
         )
     if not run.calls.get(target):
         return UNDECIDED, "not reached: the sampled function was never called"
-    if raised := [line["raised"] for line in run.calls[target] if "raised" in line]:
-        return FAILED, f"the call site raised: {raised[0]}"
+    if raised := run.raised(target):
+        return FAILED, f"the call site raised: {raised}"
     if not (asked := answers(run, target, contract)):
         return FAILED, f"not routed: the function ran and AKLR was never asked for {contract}"
     if any(a == "served" and m in ("dispatch", "serving") for m, a in asked):
         return UNCHECKED, "a AKLR kernel served calls"
-    return (
-        UNSERVED,
-        f"AKLR handed every call back: {', '.join(sorted({a for _, a in asked if a != 'served'}))}",
-    )
+    handed = ", ".join(sorted({a for _, a in asked if a != "served"}))
+    if question["kind"] == "schema":
+        return UNDECIDED, f"the new schema files served nothing: AKLR handed every call back: {handed}"
+    return UNSERVED, f"AKLR handed every call back: {handed}"
 
 
 def compare(first, second):
@@ -96,19 +102,21 @@ def returns_tensors(run, target):
 
 
 def equality(native, off, target, contract, alone):
-    """(outcome or None where it holds, why): with AKLR handing every call back, the patch changes no output."""
+    """(outcome or None where it holds, why): with AKLR handing every call back, the patch changes no output. ``off``
+    is None where there is no patch."""
     if fault := native.fault():
-        return UNDECIDED, f"the server without the patch did not run: {fault}"
+        return UNDECIDED, f"the server without the change did not run: {fault}"
+    one, two = native.outputs(target, 1), native.outputs(target, 2)
+    steady = native.texts(0) == native.texts(1) and not compare(one, two)[1] and not compare(two, one)[1]
+    unsteady = "without the change the engine differs from itself: equality bit for bit cannot be asked"
+    if off is None:
+        return (None, "no code is changed") if steady else (UNDECIDED, unsteady)
     if fault := off.fault():
         return FAILED, f"the patched server with the contracts off did not run: {fault}"
     if any(a == "served" for _, a in answers(off, target, contract)):
         return UNDECIDED, "AKLR_DISABLE did not take: AKLR still serves calls"
-    one, two = native.outputs(target, 1), native.outputs(target, 2)
-    if native.texts(0) != native.texts(1) or compare(one, two)[1] or compare(two, one)[1]:
-        return (
-            UNDECIDED,
-            "without the patch the engine differs from itself: equality bit for bit cannot be asked",
-        )
+    if not steady:
+        return UNDECIDED, unsteady
     compared, differing = compare(one, off.outputs(target, 1))
     if differing:
         return (
@@ -127,80 +135,113 @@ def equality(native, off, target, contract, alone):
 
 
 def above(sides, metric, output):
-    """Whether the kernel's error is above the native one's; a number that is missing counts as above."""
+    """Whether the kernel's error is above the engine's; a number that is missing counts as above."""
     mine = sides["aklr"].get(metric, {}).get(output)
     return mine is None or not mine <= sides["native"][metric][output]
 
 
-def shadowed(run, path, native, target):
+def shadowed(plan, run, native, name, question):
     """(outcome, why) of the calls arm S compared (shadow.py): every metric of every output, pooled over all of them,
-    with no margin. A metric above the native one's fails where every request that was compared has it above too; where
-    the requests disagree it is noise and nothing is decided."""
+    with no margin. A metric above the engine's fails where every request that was compared has it above too; where the
+    requests disagree it is noise and nothing is decided."""
     if fault := run.fault():
         return UNDECIDED, f"arm S did not run: {fault}"
-    if raised := [line["raised"] for line in run.calls.get(target, []) if "raised" in line]:
-        return FAILED, f"with AKLR serving the call raised: {raised[0]}"
+    if raised := run.raised(question["target"]):
+        return FAILED, f"with AKLR serving the call raised: {raised}"
     if run.texts(0) != native.texts(0):
         return (
             UNDECIDED,
             "the compared run changed the answers: a second run of a call is not the engine's own",
         )
-    file = path / "shadow.json"
-    entry = json.loads(file.read_text()).get(target) if file.is_file() else None
+    file = run.path / "shadow.json"
+    entry = json.loads(file.read_text()).get(name) if file.is_file() else None
     if not entry or not entry["compared"]:
-        why = (
-            entry["why_not"]
-            if entry
-            else "no served call was saved"
-            if file.is_file()
-            else "shadow.py did not run"
-        )
+        if not entry:
+            why = "no served call was saved" if file.is_file() else "shadow.py did not run"
+        elif entry["why_not"]:
+            why = entry["why_not"]
+        else:
+            why = f"none of the {entry['others']} saved calls was served by the new schema files"
         return UNDECIDED, f"no served call was compared: {why}"
     if entry["past_bound"]:
         return FAILED, f"past the contract's error bound: {entry['past_bound'][0]}"
+    if not entry["glue_calls"]:
+        return UNDECIDED, "the function returns nothing to compare it with itself by"
+    if not entry["glue"] <= plan["glue"]:
+        return FAILED, (
+            "what the function returns with the kernel serving is not what it returns without AKLR: "
+            f"{entry['glue']:.3g} apart, past {plan['glue']}"
+        )
+    by_baseline = "baseline" in entry["rulers"]
     total = entry["total"]
     worse = [(m, o) for m, sizes in total["native"].items() for o in sizes if above(total, m, o)]
     said = "; ".join(
         f"{m} of {o}: {total['aklr'].get(m, {}).get(o)} over {total['native'][m][o]}" for m, o in worse
     )
     if any(all(above(one, m, o) for one in entry["requests"].values()) for m, o in worse):
-        return FAILED, f"less exact than the native op in every request: {said}"
+        return FAILED, f"less exact than the engine in every request: {said}"
     if worse:
-        return UNDECIDED, f"above the native op's in sum, but not in every request: {said}"
+        return UNDECIDED, f"above the engine's in sum, but not in every request: {said}"
     if entry["unbounded"]:
         return UNDECIDED, f"the contract's error bound could not be checked: {entry['unbounded'][0]}"
     if entry["why_not"]:
         return UNDECIDED, f"some served calls could not be compared: {entry['why_not']}"
-    return SERVED, f"{entry['compared']} calls compared: no error above the native op's"
+    against = ", against the contract's Baseline (the function does more than the op)" if by_baseline else ""
+    return SERVED, f"{entry['compared']} calls compared{against}: no error above the engine's"
 
 
-def judged(plan, runs, name, question):
-    if question["refused"]:
-        return REFUSED, question["refused"]
-    number = next(k for k, g in enumerate(plan["groups"]) if name in g["questions"])
-    arms = {arm: runs / f"g{number}-{arm}" for arm in ("P", "N", "F")}
-    if absent := [arm for arm, path in arms.items() if not (path / "facts.json").is_file()]:
+def arms_of(plan, number):
+    """The servers without which a group says nothing."""
+    return ("P", "N", "F") if plan["groups"][number]["patches"] else ("P", "N")
+
+
+def ran(plan, runs, number):
+    return [arm for arm in arms_of(plan, number) if not (runs / f"g{number}-{arm}" / "facts.json").is_file()]
+
+
+def of_group(plan, runs, number, name, question):
+    """(outcome, why) of one question by the servers of one group."""
+    if absent := ran(plan, runs, number):
         return UNDECIDED, [f"these arms did not run: {', '.join(absent)}"]
-    graphs, native, off = (Run(arms[arm]) for arm in ("P", "N", "F"))
-    target, contract = question["target"], question["contract"]
+    arms = {arm: Run(runs / f"g{number}-{arm}") for arm in arms_of(plan, number)}
+    graphs, native, off = arms["P"], arms["N"], arms.get("F")
     found = []
     shadow = runs / f"g{number}-S"
     if fault := graphs.fault():
-        # the same machine serves without the patch, so the fault is the patch's to answer for
+        # the same machine serves without the change, so the fault is the change's to answer for
         found.append((UNDECIDED if native.fault() else FAILED, f"the patched server did not run: {fault}"))
     else:
-        found.append(wiring(graphs, target, contract))
+        found.append(wiring(graphs, question))
         if found[-1][0] == UNCHECKED and (shadow / "facts.json").is_file():
-            found[-1] = shadowed(Run(shadow), shadow, native, target)
+            found[-1] = shadowed(plan, Run(shadow), native, name, question)
         if graphs.facts["tracebacks"] > native.facts["tracebacks"]:
             found.append((FAILED, "the patched server logs tracebacks the unpatched one does not"))
     alone = len(plan["groups"][number]["questions"]) == 1
-    found.append(equality(native, off, target, contract, alone))
+    found.append(equality(native, off, question["target"], question["contract"], alone))
     outcomes = [outcome for outcome, _ in found]
     for outcome in (FAILED, UNDECIDED, UNSERVED, UNCHECKED, SERVED):
         if outcome in outcomes:
             return outcome, [why for _, why in found]
     raise AssertionError(outcomes)
+
+
+def judged(plan, runs, name, question):
+    """What judge.json says of one question."""
+    if question["refused"]:
+        return {"outcome": REFUSED, "why": question["refused"], "together": None}
+    shared = next(k for k, g in enumerate(plan["groups"]) if "alone" not in g and name in g["questions"])
+    outcome, why = of_group(plan, runs, shared, name, question)
+    said = {"outcome": outcome, "why": why, "together": outcome}
+    own = next((k for k, g in enumerate(plan["groups"]) if g.get("alone") == name), None)
+    if own is None or len(ran(plan, runs, own)) == len(arms_of(plan, own)):
+        return said
+    if absent := ran(plan, runs, own):
+        said["why"] = [*why, f"on its own these arms did not run: {', '.join(absent)}"]
+        return said
+    others = ", ".join(n for n in plan["groups"][shared]["questions"] if n != name)
+    said["outcome"], found = of_group(plan, runs, own, name, question)
+    said["why"] = [*found, f"together with {others}: {outcome}"]
+    return said
 
 
 def main(argv=None):
@@ -213,9 +254,8 @@ def main(argv=None):
     plan = json.loads((args.plan / "plan.json").read_text())
     said = {}
     for name, question in plan["questions"].items():
-        outcome, why = judged(plan, args.runs, name, question)
-        said[name] = {"outcome": outcome, "why": why}
-        print(name, outcome, "; ".join(why))
+        said[name] = judged(plan, args.runs, name, question)
+        print(name, said[name]["outcome"], "; ".join(said[name]["why"]))
     (args.runs / "judge.json").write_text(json.dumps(said, indent=1, ensure_ascii=False) + "\n")
     return 0
 

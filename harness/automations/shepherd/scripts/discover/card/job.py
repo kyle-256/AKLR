@@ -1,12 +1,15 @@
-"""The whole card check on one machine: every group's servers, the comparison of numbers and the verdicts.
+"""The whole card check on one machine: the servers, the comparison of numbers and the verdicts.
 
     python3 job.py --plan DIR --tree AKLR --weights DIR --out NEW_DIR [--port N] [--deadline SECONDS] [--device cuda]
 
-The cards the sample's server takes are the ones this process sees. Each group is served P, N and F; where a kernel
-served a call in P, also S, whose saved calls shadow.py then judges. Past ``--deadline`` no server is started and the
-running one is stopped; what did not run is judged as not run. ``NEW_DIR`` gets one directory a server and judge.json.
+The cards the sample's server takes are the ones this process sees. A group of changes is served P, N and, where it
+holds a patch, F; where a kernel served a call in P, also S, whose saved calls shadow.py then judges. The shared servers
+run first. Where one of them does not pass every question it holds, each of those gets servers of its own, the ones that
+did not pass first: what one change breaks is not held against the other. Past ``--deadline`` no server is started and
+the running one is stopped; what did not run is judged as not run. ``NEW_DIR`` gets one directory a server and
+judge.json.
 
-Exit 0: every question that was given a card ended wired. 1: one did not. 2: there is no verdict.
+Exit 0: every question that was given a card ended wired, alone and together. 1: one did not. 2: there is no verdict.
 """
 
 import argparse
@@ -17,6 +20,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 PASSED = ("wired_native", "wired_served")
 
 
@@ -24,9 +28,9 @@ def said(text):
     print(time.strftime("%H:%M:%S"), text, flush=True)
 
 
-def run(words, seconds):
+def run(words, seconds, env=None):
     """A script of this directory to its end, or stopped once ``seconds`` have passed; its exit code."""
-    process = subprocess.Popen([sys.executable, str(HERE / words[0]), *map(str, words[1:])])
+    process = subprocess.Popen([sys.executable, str(HERE / words[0]), *map(str, words[1:])], env=env)
     try:
         return process.wait(timeout=seconds)
     except subprocess.TimeoutExpired:
@@ -52,6 +56,8 @@ def served(run_directory, contracts):
 
 
 def main(argv=None):
+    from serve import server_env
+
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -66,32 +72,54 @@ def main(argv=None):
     plan = json.loads((args.plan / "plan.json").read_text())
     args.out.mkdir(parents=True)
 
-    def serve(group, arm):
+    def serve(number, arm):
         if (left := end - time.monotonic()) <= 0:
-            said(f"group {group} arm {arm}: not started, the deadline passed")
+            said(f"group {number} arm {arm}: not started, the deadline passed")
             return None
-        out = args.out / f"g{group}-{arm}"
-        words = ["serve.py", "--plan", args.plan, "--group", group, "--arm", arm, "--tree", args.tree]
+        out = args.out / f"g{number}-{arm}"
+        words = ["serve.py", "--plan", args.plan, "--group", number, "--arm", arm, "--tree", args.tree]
         code = run([*words, "--weights", args.weights, "--out", out, "--port", args.port], left)
-        said(f"group {group} arm {arm}: exit {code}")
+        said(f"group {number} arm {arm}: exit {code}")
         return out
 
-    for number, group in enumerate(plan["groups"]):
-        graphs = [serve(number, arm) for arm in ("P", "N", "F")][0]
+    def check(number):
+        group = plan["groups"][number]
+        said(f"group {number}: {', '.join(group['questions'])}")
+        graphs = serve(number, "P")
+        serve(number, "N")
+        if group["patches"]:
+            serve(number, "F")
         if graphs and served(graphs, group["contracts"]):
             shadow = serve(number, "S")
             if shadow and (shadow / "dumps").is_dir():
-                left = max(end - time.monotonic(), 1)
-                code = run(["shadow.py", "--run", shadow, "--device", args.device], left)
+                words = ["shadow.py", "--plan", args.plan, "--run", shadow, "--device", args.device]
+                code = run(words, max(end - time.monotonic(), 1), env=server_env(args.plan, plan))
                 said(f"group {number} comparison of numbers: exit {code}")
-    if (
-        run(["judge.py", "--plan", args.plan, "--runs", args.out], 600)
-        or not (args.out / "judge.json").is_file()
-    ):
+
+    def verdicts():
+        if run(["judge.py", "--plan", args.plan, "--runs", args.out], 600):
+            return None
+        file = args.out / "judge.json"
+        return json.loads(file.read_text()) if file.is_file() else None
+
+    shared = [number for number, group in enumerate(plan["groups"]) if "alone" not in group]
+    for number in shared:
+        check(number)
+    if (found := verdicts()) is None:
         return 2
-    verdicts = json.loads((args.out / "judge.json").read_text())
-    carded = [v["outcome"] for v in verdicts.values() if v["outcome"] != "refused"]
-    return 0 if carded and all(outcome in PASSED for outcome in carded) else 1
+    own = {group["alone"]: number for number, group in enumerate(plan["groups"]) if "alone" in group}
+    apart = []
+    for number in shared:
+        held = plan["groups"][number]["questions"]
+        if any(found[name]["outcome"] not in PASSED for name in held):
+            apart += sorted((n for n in held if n in own), key=lambda n: found[n]["outcome"] in PASSED)
+    for name in apart:
+        check(own[name])
+    if apart and (found := verdicts()) is None:
+        return 2
+    carded = [v for v in found.values() if v["outcome"] != "refused"]
+    passed = all(v["outcome"] in PASSED and v["together"] in PASSED for v in carded)
+    return 0 if carded and passed else 1
 
 
 if __name__ == "__main__":

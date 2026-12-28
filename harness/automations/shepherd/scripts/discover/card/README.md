@@ -1,55 +1,112 @@
 # The card check
 
-What a patch of the plugins still has to show after it passed the check without a card (`../patch/`): that the
-sample's own server starts with it and gets to AKLR through it, and that with AKLR handing every call back it
-computes what the engine computes without it.
+What a change still has to show on a card after it passed the checks without one: that the sample's own server starts
+with it and reaches AKLR through it, that with AKLR handing every call back it computes what the engine computes without
+it, and that where a kernel serves, no error of it is above the engine's own.
+
+Two kinds of change are checked, together on one server or each alone:
+
+- a patch of the plugins that `../patch/` wrote and checked;
+- schema files with their measurements, and no change of code, that `../supplement/measure.py` suggested.
 
 ```bash
-python3 -I plan.py --chain OUT --tree AKLR --reviewed FILE --out PLAN      # before a card is asked for
-python3 serve.py --plan PLAN --group 0 --arm P --tree AKLR --weights DIR --out RUNS/g0-P      # on the machine
-python3 -I judge.py --plan PLAN --runs RUNS
+# before a card is asked for
+python3 -I plan.py --tree AKLR --reviewed FILE --out PLAN --chain OUT \
+    --schemas MEASURED --site CONTRACT=module.Class.method      # either of --chain and --schemas, or both
+# on the machine, with the cards the sample's server takes and nothing else visible
+python3 job.py --plan PLAN --tree AKLR --weights DIR --out RUNS [--deadline SECONDS]
 ```
 
-## Which patches get a card
+`job.py` runs `serve.py` once a server, `shadow.py` on what arm S saved and `judge.py`; each also runs on its own. It
+exits 0 when every question that got a card ended wired, alone and together; 1 when one did not; 2 when there is no
+verdict.
+
+## What gets a card
 
 `plan.py` refuses a question unless all of these hold; what was not found counts against it.
 
-- the patch changes `aklr/plugins/` and `tests/` alone, and makes no link, rename or copy;
-- the check without a card found its call taken and its numbers matching, and the question and the patch carry no
-  number of their own where the engine has one of the call's;
-- its tests passed;
-- its sha256 is in the reviewer's list.
+A patch:
 
-The patches that apply together share a server. The requests and every setting are written into the plan, which is not
-changed once a server ran.
+- changes `aklr/plugins/` and `tests/` alone, and makes no link, rename or copy;
+- was found "taken" without a card with its numbers matching, and neither the question nor the patch carries a number of
+  its own where the engine has one of the call's;
+- passed its tests, with no test double that nothing held to the op's contract.
+
+Schema files:
+
+- are ones `measure.py` suggested, under `accepted/`, and schema files of a plugin;
+- differ from a file the tree already has in their measurements alone;
+- belong to a contract whose function `--site` names.
+
+Every patch and every schema file needs its sha256 in the reviewer's list. The server is the one the handed-over
+questions name, or that of `--server`, a `case.json` of the sample; there is one sample a plan. The requests, the sizes,
+every setting and the thresholds are written into the plan, which is not changed once a server ran.
 
 ## The servers
 
-Each group is served three times, every time by the sample's launch line.
+Changes that can share a server do. Where one shares a server with another, it also has a group of its own, and
+`job.py` runs those only when the shared server does not pass every question: what one change breaks is not held against
+the other, and each question says how it ended alone (`outcome`) and together (`together`).
 
-| Arm | Patch | CUDA graphs | The group's contracts | Requests | What it shows |
+Each group is served by the sample's launch line:
+
+| Arm | Change | CUDA graphs | The group's contracts | Requests | What it shows |
 | --- | --- | --- | --- | --- | --- |
 | P | yes | as sampled | on | one by one, then all at once | the server starts; each route is reached and asks AKLR |
 | N | no | off | `AKLR_DISABLE` | one by one, twice | what the engine computes, and whether it is the same twice |
-| F | yes | off | `AKLR_DISABLE` | one by one | the patched functions return what N's did |
+| F | yes | off | `AKLR_DISABLE` | one by one | the patched functions return what N's did (only where there is a patch) |
+| S | yes | off | handed back, but in a compared call | one by one, then all at once | the numbers (only where a kernel served in P) |
 
-`probe/card_probe.py` is loaded into the server's processes. It wraps the sampled functions and AKLR's dispatcher
-after the plugins' hooks were applied, and writes down what was asked and, in N and F, a digest of each call's tensors
-and results. It changes nothing that is computed.
+`probe/card_probe.py` is loaded into the server's processes. It wraps the sampled functions and AKLR's dispatcher after
+the plugins' hooks were applied, and writes down what was asked and, in N and F, a digest of each call's tensors and
+results.
+
+The requests are the same for every server: prompts of words, one of token ids for each size of the schema files' rows
+(and of `--tokens`), since a kernel is served at its listed sizes alone, and a load sent all at once.
+
+## The numbers
+
+In arm S some calls run twice. At each set of input shapes one call in `--every` (7) does, the first included,
+`--compared` (6) of them at the most: a model calls such a function once a layer with the same shapes, so the first
+calls alone would be its first layers, and a step that shares no factor with the number of layers reaches others.
+Such a call runs with AKLR serving the contract under test, then with it handed back. The engine gets the second result, and every other call of the group's contracts is handed back too, so the
+server has to answer as N did. Which calls run twice depends on shapes and order alone, which the ranks of a model share.
+
+`shadow.py` judges the saved calls on the card afterwards. First, of every compared call, what the function returned
+with AKLR serving is held to what it returned without: the relative L2 of a floating tensor and the share of differing
+elements of any other may be no more than the plan's `glue` (`plan.py --glue`, 0.1). A route that drops or adds a step
+after the op shows there and nowhere else. Then the numbers, against the contract's reference:
+
+- **The engine's side** is what the sampled function returned without AKLR, where the function returns the op's outputs.
+  Where it does more (a sum over the ranks after the op, more layers), the contract's Baseline runs on the same inputs
+  and is the engine's side. The Baseline stands for the engine only where it is shown to run what the sample ran: of
+  schema files `measure.py` showed it on a card, of a patch `../patch/baseline_check.py` is asked on the first such call.
+- Errors are pooled over all compared calls, every metric of every output, with no margin. Above the engine's in every
+  request is `failed`; above it in the sum but not in every request is noise, and `undecided`.
+- Every compared call is also held to the contract's error bound.
+- Of schema files, only the calls those files served are judged.
 
 ## What `judge.py` says
 
 | Outcome | Meaning |
 | --- | --- |
 | `refused` | `plan.py` kept it off the card; why is listed |
-| `failed` | the patched server did not start or answer, the route raised or never asked its contract, or an output differs |
-| `undecided` | nothing decides it: the probe saw no call, the engine differs from itself, or nothing could be compared |
-| `wired_native` | wired, and AKLR handed every call back (no kernel there yet) |
-| `wired_numbers_unchecked` | wired, and a kernel served: **its numbers are not judged here** |
+| `failed` | the server did not start or answer, the route raised or never asked its contract, an output differs, or a kernel is less exact |
+| `undecided` | nothing decides it: no call, the engine differs from itself, the new files served nothing, or nothing could be compared |
+| `wired_native` | a patch is wired, and AKLR handed every call back (no kernel there yet) |
+| `wired_numbers_unchecked` | wired, and a kernel served, but arm S did not run |
+| `wired_served` | wired, a kernel served, and no error of it is above the engine's |
 
-"Bit for bit" covers the calls the requests made, up to the plan's limit for each function and request. A function
-whose work is all in place returns no tensor; then only the answers' text is compared, and that is `undecided`.
+## Limits
 
-## Not here yet
-
-The comparison of a serving kernel's numbers with the sampled native op's, on the calls of a real server.
+- "Bit for bit" covers the calls the requests made, up to the plan's limit for each function and request. A function
+  whose work is all in place returns no tensor; then only the answers' text is compared, and that is `undecided`.
+- Where a function does more than the op, the engine's op is not observed but replayed by the Baseline, which
+  `baseline_check.py` holds to the sample by the operators it launches, not by their results.
+- `glue` catches a route that does other than the engine around the op, not a small error: that is the numbers' to
+  judge. Implementations that differ by more than it on their own, as 4-bit activations do, need it raised.
+- A collective contract's numbers are not compared.
+- What the service gains takes a timed comparison of the service with and without the change, which this does not do.
+- The calls of arm S are saved under `RUNS`, a large tensor once by its content: the weights of each compared layer.
+  `RUNS` needs that much disk, and the reference memory on the card.
+- `shadow.py` pools errors with `../supplement/compare.py`, the same as the schema files were measured with.

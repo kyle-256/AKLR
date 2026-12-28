@@ -5,11 +5,12 @@
 
 ``--plan`` is what plan.py wrote and ``--tree`` a checkout at its base. The arms:
 
-    P  the group's patches, the sample's own server: does it start, and do the routes get to ask AKLR
-    N  no patch, CUDA graphs off and the group's contracts disabled, the requests twice: what the engine computes
-    F  the patches, else as N: with AKLR handing every call back, the patched functions have to return what N's did
-    S  the patches, CUDA graphs off, AKLR on: the first calls of each request run with and without it and are saved for
-       shadow.py; the engine goes on with what it computes without AKLR
+    P  the group's patches and schema files, the sample's own server: does it start, and do the routes get to ask AKLR
+    N  neither, CUDA graphs off and the group's contracts disabled, the requests twice: what the engine computes
+    F  the patches and schema files, else as N: with AKLR handing every call back, the patched functions have to return
+       what N's did
+    S  as F, but calls of each set of input shapes also run with AKLR serving and are saved for shadow.py; the engine
+       goes on with what it computes without AKLR
 
 The server gets the image's environment (the plan's, where it holds one; else a short list of this process's names)
 and the sample's, and nothing else of this process's but the cards it may see. ``NEW_DIR`` gets server.log, calls/ (probe/card_probe.py) and facts.json.
@@ -56,8 +57,9 @@ def command_of(command, arm, weights, port, python):
     return kept + [word for flag in GRAPH_FLAGS for word in (flag, "disabled")]
 
 
-def environment(args, plan, group, version_path, probe_config):
-    image = args.plan / "image_env.json"
+def server_env(plan_dir, plan):
+    """What the sample's server runs in, whatever it serves."""
+    image = plan_dir / "image_env.json"
     if image.is_file():
         env = json.loads(image.read_text())
     else:
@@ -65,6 +67,11 @@ def environment(args, plan, group, version_path, probe_config):
     env |= {name: os.environ[name] for name in CARDS if name in os.environ}
     # what the launcher of the sample filled in is not a value
     env |= {k: v for k, v in (plan["server"].get("env") or {}).items() if "${" not in str(v)}
+    return env
+
+
+def environment(args, plan, group, version_path, probe_config):
+    env = server_env(args.plan, plan)
     paths = [str(HERE / "probe"), str(version_path), *filter(None, env.get("PYTHONPATH", "").split(":"))]
     env |= {
         "PYTHONPATH": ":".join(paths),
@@ -81,7 +88,8 @@ def environment(args, plan, group, version_path, probe_config):
 
 
 def prepared(args, group):
-    """The checkout this arm serves: the base one for N, else a copy with the group's patches applied."""
+    """The checkout this arm serves: the base one for N, else a copy with the group's patches applied and its schema
+    files put in."""
     if args.arm == "N":
         return args.tree
     tree = args.out / "tree"
@@ -93,6 +101,12 @@ def prepared(args, group):
         if hashlib.sha256(patch.read_bytes()).hexdigest() != name:
             raise SystemExit(f"{patch} is not the patch the plan names")
         subprocess.run(["git", "apply", str(patch)], cwd=tree, env=env, check=True, timeout=120)
+    for name, digest in group["schemas"].items():
+        given = args.plan / "schemas" / name
+        if hashlib.sha256(given.read_bytes()).hexdigest() != digest:
+            raise SystemExit(f"{given} is not the schema file the plan names")
+        (tree / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(given, tree / name)
     return tree
 
 
@@ -163,7 +177,8 @@ def label(path, text):
 
 
 def drive(args, plan, said, port, facts):
-    """The serial requests, pass by pass, labelled s<pass>.<request>; for P then the load, all at once.
+    """The serial requests, pass by pass, labelled s<pass>.<request>; for P and S then the load, all at once (labelled
+    "load", and for S "s1.load", so that its calls are compared too).
 
     A label is changed only once the engine has had time to finish what the last request left running, so that every rank
     of a model finds the same label at the same call: they have to agree on which calls run twice."""
@@ -181,8 +196,8 @@ def drive(args, plan, said, port, facts):
             answers.append(ask(port, model, prompt, said["max_tokens"], plan["request_s"]))
             time.sleep(plan["settle_s"])
         facts["passes"].append(answers)
-    if args.arm == "P":
-        label(window, "load")
+    if args.arm in ("P", "S"):
+        label(window, "load" if args.arm == "P" else "s1.load")
         with ThreadPoolExecutor(said["concurrency"]) as pool:
             facts["load"] = list(
                 pool.map(lambda p: ask(port, model, p, said["max_tokens"], plan["request_s"]), said["load"])
@@ -210,6 +225,10 @@ def main(argv=None):
     calls = args.out / "calls"
     calls.mkdir()
     version_path = linked(prepared(args, group), args.out)
+    compared = {}
+    for name in group["questions"]:
+        question = plan["questions"][name]
+        compared.setdefault(question["target"], []).append(question["contract"])
     probe = {
         "targets": group["targets"],
         "out": str(calls),
@@ -218,7 +237,15 @@ def main(argv=None):
         "window": str(args.out / "window"),
         "shadow": None
         if args.arm != "S"
-        else {"dir": str(args.out / "dumps"), "calls": plan["shadow_calls"], "ranks": plan["shadow_ranks"]},
+        else {
+            "dir": str(args.out / "dumps"),
+            "contracts": compared,
+            "hand_back": group["contracts"],
+            "every": plan["shadow_every"],
+            "calls": plan["shadow_calls"],
+            "total": plan["shadow_total"],
+            "ranks": plan["shadow_ranks"],
+        },
     }
     (args.out / "probe.json").write_text(json.dumps(probe))
     command = command_of(plan["server"]["command"], args.arm, args.weights, args.port, args.python)

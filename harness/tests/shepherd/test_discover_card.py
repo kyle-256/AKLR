@@ -61,7 +61,8 @@ class Model:
 
 
 def answer(served, prompt):
-    x = torch.tensor([float(len(prompt)), float(sum(map(ord, prompt)) % 97)])
+    codes = prompt if isinstance(prompt, list) else map(ord, prompt)
+    x = torch.tensor([float(len(prompt)), float(sum(codes) % 97)])
     if ahead and before:
         served.head(served.mlp(before[-1]))
     before.append(x)
@@ -105,13 +106,13 @@ if args.tp > 1:
 
 def told(prompt=""):
     # the prompt of rank 0, on every rank
-    data = torch.tensor(list(prompt.encode()), dtype=torch.uint8)
+    data = torch.tensor(list(json.dumps(prompt).encode()), dtype=torch.uint8)
     size = torch.tensor([data.numel()])
     torch.distributed.broadcast(size, 0)
     if args.rank:
         data = torch.empty(int(size), dtype=torch.uint8)
     torch.distributed.broadcast(data, 0)
-    return bytes(data.tolist()).decode()
+    return json.loads(bytes(data.tolist()))
 
 
 def trail(prompt):
@@ -279,15 +280,9 @@ def world(tmp_path):
 CHECKED = {"verdict": "taken", "numbers": {"status": "match"}}
 
 
-def chain_of(world, patch_file, function="mlp", env=None, holds=(), checked=CHECKED, tests=0, words=()):
-    """What patch/chain.py leaves of one question whose patch adds ``patch_file`` as a route."""
-    tree, chain = world / "tree", world / "chain"
-    write(tree, {"aklr/plugins/routes/decode_q1.py": patch_file})
-    git(tree, "add", "-N", "aklr/plugins/routes/decode_q1.py")
-    patch = git(tree, "diff")
-    git(tree, "reset", "-q")
-    (tree / "aklr/plugins/routes/decode_q1.py").unlink()
-    server = {
+def server_of(env=None, words=()):
+    """The sample's server, as a handed-over question names it."""
+    return {
         "command": [
             "python",
             "-m",
@@ -300,12 +295,35 @@ def chain_of(world, patch_file, function="mlp", env=None, holds=(), checked=CHEC
         + ["--cuda-graph-backend-prefill", "breakable", *words],
         "env": env or {},
     }
+
+
+def chain_of(
+    world,
+    patch_file,
+    function="mlp",
+    env=None,
+    holds=(),
+    checked=CHECKED,
+    tests=0,
+    words=(),
+    unheld=(),
+    native=("aten::mm",),
+):
+    """What patch/chain.py leaves of one question whose patch adds ``patch_file`` as a route."""
+    tree, chain = world / "tree", world / "chain"
+    write(tree, {"aklr/plugins/routes/decode_q1.py": patch_file})
+    git(tree, "add", "-N", "aklr/plugins/routes/decode_q1.py")
+    patch = git(tree, "diff")
+    git(tree, "reset", "-q")
+    (tree / "aklr/plugins/routes/decode_q1.py").unlink()
     case = {
+        "native": {"ops": list(native), "launches_without_an_operator": 0},
         "call_site": {"file": "sglang/srt/model.py", "function": f"Model.{function}"},
         "takeover": {"contract": "gemm@1.0"},
-        "server": server,
+        "server": server_of(env, words),
     }
-    row = {"id": "decode-q1", "level": "wired_native", "tests": {"exit": tests}}
+    said = {"exit": tests, "doubles_unheld": list(unheld)}
+    row = {"id": "decode-q1", "level": "wired_native", "tests": said}
     write(
         chain,
         {
@@ -324,34 +342,32 @@ def run(script, *words, env=None):
         [sys.executable, str(CARD / script), *map(str, words)],
         capture_output=True,
         text=True,
-        timeout=300,
+        timeout=900,
         env=env,
     )
 
 
-def planned(world, chain, patch, reviewed=True, settle=0.2):
+def planned(world, chain=None, patch=None, measured=None, reviewed=True, settle=0.2, server=None, words=()):
+    """plan.py on a chain's patch, on the schema files ``measured`` (measured()) or on both."""
+    given = ([patch] if patch else []) + ([measured[1]] if measured else [])
     listed = world / "reviewed.txt"
-    listed.write_text(hashlib.sha256(patch.read_bytes()).hexdigest() + "\n" if reviewed else "")
-    out = world / "plan"
-    done = run(
-        "plan.py",
-        "--settle",
-        settle,
-        "--chain",
-        chain,
-        "--tree",
-        world / "tree",
-        "--reviewed",
-        listed,
-        "--out",
-        out,
-        "--concurrency",
-        4,
+    listed.write_text(
+        "".join(hashlib.sha256(p.read_bytes()).hexdigest() + "\n" for p in given) if reviewed else ""
     )
-    return done, out
+    out = world / "plan"
+    options = ["--settle", settle, "--tree", world / "tree", "--reviewed", listed, "--out", out]
+    # every call of the stand-in's is one of a layer: its first two are compared, unless a test says otherwise
+    options += ["--concurrency", 4, "--every", 1, "--compared", 2, *words]
+    if chain:
+        options += ["--chain", chain]
+    if measured:
+        (world / "case.json").write_text(json.dumps({"server": server or server_of()}))
+        options += ["--schemas", measured[0], "--server", world / "case.json"]
+        options += ["--site", "gemm@1.0=sglang.srt.model.Model.moe"]
+    return run("plan.py", *options), out
 
 
-def checked(world, plan, arms=("P", "N", "F"), paths=()):
+def checked(world, plan, arms=("P", "N", "F"), paths=(), name="decode-q1"):
     """Serve the arms, compare what arm S saved, and judge them."""
     env = os.environ | {"PYTHONPATH": os.pathsep.join([str(world / "image"), *map(str, paths)])}
     runs = world / "runs"
@@ -367,11 +383,11 @@ def checked(world, plan, arms=("P", "N", "F"), paths=()):
         )
         assert (runs / f"g0-{arm}" / "facts.json").is_file(), served.stdout + served.stderr
     if "S" in arms:
-        compared = run("shadow.py", "--run", runs / "g0-S", "--device", "cpu")
+        compared = run("shadow.py", "--plan", plan, "--run", runs / "g0-S", "--device", "cpu", env=env)
         assert compared.returncode == 0, compared.stdout + compared.stderr
     done = run("judge.py", "--plan", plan, "--runs", runs)
     assert done.returncode == 0, done.stderr
-    said = json.loads((runs / "judge.json").read_text())["decode-q1"]
+    said = json.loads((runs / "judge.json").read_text())[name]
     return said["outcome"], "; ".join(said["why"]), runs
 
 
@@ -447,8 +463,9 @@ def test_an_engine_that_is_not_the_same_twice_is_not_judged_by_bits(world):
         ({"checked": {"verdict": "undecided", "numbers": {"status": "unchecked"}}}, True, "not found taken"),
         ({"checked": {"verdict": "taken"}}, True, "numbers were not found to match"),
         ({"tests": 1}, True, "its tests did not pass"),
+        ({"unheld": ["tests/test_decode_q1.py"]}, True, "nothing held to the op's contract"),
     ],
-    ids=["unreviewed", "constants", "not taken", "numbers not compared", "tests failed"],
+    ids=["unreviewed", "constants", "not taken", "numbers not compared", "tests failed", "unheld doubles"],
 )
 def test_what_is_refused_a_card(world, sample, reviewed, said):
     done, plan = planned(world, *chain_of(world, route(), **sample), reviewed=reviewed)
@@ -457,7 +474,8 @@ def test_what_is_refused_a_card(world, sample, reviewed, said):
 
 
 # The comparison of numbers. The engine multiplies two matrices itself and is one unit in the last place off in the
-# first column; the route asks AKLR's gemm, whose kernel here is Python.
+# first column; the routes ask AKLR's gemm, whose kernels here are Python. ``score`` returns the op's output, as the
+# function a patch takes does; ``moe`` does more after the op and sums it over the ranks, as a mixture of experts does.
 REAL_MODEL = """
 import os
 
@@ -486,15 +504,49 @@ class Model:
     def score(self, a, b):
         return nudged(a @ b.mT, 1)
 
+    def moe(self, a, b):
+        return self.summed(nudged(a @ b.mT, 1))
+
+    def summed(self, out):
+        total = out.float() * 2
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(total)
+        return total.to(out.dtype)
+
 
 def answer(served, prompt):
-    number = int(prompt.split()[1].rstrip("."))
-    a = drawn(4, 128, number)
+    if isinstance(prompt, list):
+        number, rows = sum(prompt) % 1000, len(prompt)
+    else:
+        number = int(prompt.split()[1].rstrip("."))
+        rows = 4 + number % 5
+    a = drawn(rows, 128, number)
     a[0, 0] = number
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-    return served.forward(a, drawn(16, 128, 99 + rank)).float().sum(1).tolist()
+    b, weights = drawn(16, 128, 99 + rank), drawn(4200, 128, 99 + rank)
+    b.noted = weights.noted = True  # as an engine notes on a tensor the layout it is in
+    total = served.forward(a, b).float().sum(1)
+    for _ in range(3):  # more calls of one shape than are compared
+        total += served.moe(a, weights).float().sum(1)
+    return total.tolist()
 """
 
+# what the engine runs for the op, as the contract's Baseline replays it
+AITER = {
+    "aiter/__init__.py": "",
+    "aiter/tuned_gemm.py": """
+import torch
+
+
+def gemm_a16w16(a, b, bias=None, otype=None):
+    assert getattr(b, "noted", False), "the weights lost what the engine noted on them"
+    out = a @ b.mT
+    out.view(torch.int16)[:, 0] += 1
+    return out
+""",
+}
+
+# the patch: a route on ``score`` with a kernel of its own at 4 to 8 rows
 REAL_ROUTE = """
 import os
 import sys
@@ -517,11 +569,11 @@ def kernel(*, a, b, out, **_):
 
 
 case = OpCase.of("gemm@1.0")
-schema = case.schema()
+rows = [case.point.model_copy(update={"axes": {**case.point.axes, "m": m}}) for m in range(4, 9)]
 metadata = RunnableMetadata(build_type="flydsl", contract_id="gemm@1.0", schema_name="stand_in", content_hash="0" * 64)
-table = DispatchTable.from_schemas(
-    case.contract, torch.device("cpu"), [(schema, Runnable(kernel, metadata), schema.workloads)], min_speedup=0
-)
+workloads = [case.contract.workload_for(point, {}) for point in rows]
+served = [(case.schema(), Runnable(kernel, metadata), workloads)]
+table = DispatchTable.from_schemas(case.contract, torch.device("cpu"), served, min_speedup=0)
 table.warmed_keys.update(table.runnables)
 dispatcher = KernelDispatcher(case.contract)
 dispatcher.set_table(table)
@@ -546,20 +598,109 @@ def register():
     HookRegistry.register(hook)
 """
 
+# in the base tree, as a committed route: it serves what the schema files beside it hold, and nothing without them
+MOE_ROUTE = """
+import os
+from pathlib import Path
+
+import torch
+from sglang.srt import model
+from sglang.srt.plugins.hook_registry import HookRegistry
+
+from aklr.core.contract.registry import ContractRegistry
+from aklr.core.runtime.builder.runnable import Runnable, RunnableMetadata
+from aklr.core.runtime.dispatch import DispatchTable, FallbackReason, KernelDispatcher
+
+registry = ContractRegistry.default()
+contract = registry.get("gemm@1.0")
+
+
+def committed():
+    for path in sorted((Path(__file__).parent / "impls").glob("*/*/*.json")):
+        schema = registry.parse_schema(path.read_bytes(), str(path))
+        scope = {}
+        exec(schema.kernel.sources[0].content, scope)
+        metadata = RunnableMetadata(
+            build_type="flydsl",
+            contract_id=schema.contract_id,
+            schema_name=schema.name,
+            content_hash=schema.kernel.content_hash,
+        )
+        yield schema, Runnable(scope["run"], metadata), schema.workloads
+
+
+table = DispatchTable.from_schemas(contract, torch.device("cpu"), list(committed()), min_speedup=0)
+table.warmed_keys.update(table.runnables)
+dispatcher = KernelDispatcher(contract)
+dispatcher.set_table(table)
+if "gemm@1.0" in os.environ.get("AKLR_DISABLE", ""):
+    dispatcher.close(FallbackReason.DISABLED)
+
+
+def register():
+    def hook():
+        native = model.Model.moe
+
+        def route(self, a, b):
+            call = dict(a=a, b=b, trans_b=True, bias=None, out_dtype=a.dtype, out=None)
+            result = dispatcher.dispatch(call)
+            if isinstance(result, FallbackReason):
+                return native(self, a, b)
+            # a route that forgets what the engine does after the op
+            return result if os.environ.get("STAND_IN_NO_SUM") else self.summed(result)
+
+        model.Model.moe = route
+
+    HookRegistry.register(hook)
+"""
+
+EIGHT = {"env": {"STAND_IN_TRAIL": "1", "STAND_IN_SKEW": "1"}, "words": ["--tp", "8"]}
+SITE = "sglang.srt.model.Model.moe"
+SCHEMA = "schema:gemm@1.0"
+
 
 def real_route(kernel="pass", asks="True"):
     return REAL_ROUTE.replace("{kernel}", textwrap.indent(kernel, "    ")).replace("{asks}", asks)
 
 
+def schema_file(change="pass", rows=(4, 5, 6, 7, 8)):
+    """(its path in the tree, its text): a gemm schema file with measurements, its kernel Python that does ``change``."""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from tests.op_case import OpCase
+
+    case = OpCase.of("gemm@1.0")
+    source = "import torch\n\n\ndef run(*, a, b, out, **_):\n    result = a @ b.mT\n"
+    source += f"{textwrap.indent(change, '    ')}\n    out.copy_(result)\n"
+    points = [case.point.model_copy(update={"axes": {**case.point.axes, "m": m, "n": 4200}}) for m in rows]
+    measured = {"accuracy": "passed", "speedup": 2.0, "microseconds": 1.0}
+    workloads = [case.contract.workload_for(p, {}).model_copy(update=measured) for p in points]
+    kernel = case.schema(source).kernel.model_dump(mode="json")
+    schema = case.contract.narrow(points[0], workloads=workloads, kernel=kernel)
+    return f"aklr/plugins/routes/impls/flydsl/{schema.name}/stand_in.json", schema.schema_text()
+
+
+def measured(world, change="pass", rows=(4, 5, 6, 7, 8), suggested=True, shown="same"):
+    """What supplement/measure.py leaves: (its directory, the schema file it suggests)."""
+    path, text = schema_file(change, rows)
+    directory = world / "supplement"
+    result = {"contract": "gemm@1.0", "schema": path, "suggested": suggested}
+    result["native_check"] = [{"said": {"status": shown}}]
+    result["rows"] = [{"m": m} for m in rows]
+    write(directory, {f"accepted/{path}": text, "results.json": json.dumps([result])})
+    return directory, directory / "accepted" / path
+
+
 @pytest.fixture(scope="module")
 def real_tree(tmp_path_factory):
-    """A checkout holding this repository's own AKLR and benchmarks, with a package for the routes a patch adds."""
+    """A checkout holding this repository's own AKLR and benchmarks, with a package for the routes a patch adds and
+    one committed route that has no kernel yet."""
     tree = tmp_path_factory.mktemp("real") / "tree"
     # without the committed kernels, which nothing here runs and which are most of its bytes
     for name in ("aklr", "benchmarks"):
         shutil.copytree(REPO / name, tree / name, ignore=shutil.ignore_patterns("__pycache__", "impls"))
     shutil.copyfile(REPO / "pyproject.toml", tree / "pyproject.toml")
-    write(tree, {"aklr/plugins/routes/__init__.py": ROUTES})
+    write(tree, {"aklr/plugins/routes/__init__.py": ROUTES, "aklr/plugins/routes/moe_q.py": MOE_ROUTE})
     git(tree, "init", "-q")
     git(tree, "add", "-A")
     git(tree, "commit", "-qm", "base")
@@ -568,9 +709,19 @@ def real_tree(tmp_path_factory):
 
 @pytest.fixture
 def real_world(tmp_path, real_tree):
-    write(tmp_path / "image", ENGINE | {"sglang/srt/model.py": REAL_MODEL})
+    write(tmp_path / "image", ENGINE | AITER | {"sglang/srt/model.py": REAL_MODEL})
     (tmp_path / "tree").symlink_to(real_tree)
     return tmp_path
+
+
+def below_native(total):
+    """The kernel adds in float32 and rounds to bfloat16, so it may be a last place off the reference on a few elements;
+    the engine's stand-in is one off on every row."""
+    aklr, native = total["aklr"], total["native"]
+    return (
+        aklr["max_abs"]["out"] <= native["max_abs"]["out"]
+        and aklr["mean_abs"]["out"] < native["mean_abs"]["out"]
+    )
 
 
 def compared(world, patch_file, arms=("P", "N", "F", "S"), function="score", settle=0.2, **sample):
@@ -579,12 +730,17 @@ def compared(world, patch_file, arms=("P", "N", "F", "S"), function="score", set
     return checked(world, plan, arms=arms, paths=[REPO])
 
 
-def test_a_kernel_no_less_exact_than_the_native_op_is_wired_and_served(real_world):
+def shadow_of(runs, name="decode-q1", group=0):
+    return json.loads((runs / f"g{group}-S/shadow.json").read_text())[name]
+
+
+def test_a_kernel_no_less_exact_than_the_engine_is_wired_and_served(real_world):
     outcome, why, runs = compared(real_world, real_route())
-    assert outcome == "wired_served" and "5 calls compared" in why, why
-    said = json.loads((runs / "g0-S/shadow.json").read_text())["sglang.srt.model.Model.score"]
-    assert said["total"]["aklr"]["max_abs"]["out"] == 0 < said["total"]["native"]["max_abs"]["out"]
-    assert sorted(said["requests"]) == ["0", "1", "2", "3", "4"]
+    assert outcome == "wired_served" and "9 calls compared:" in why, why
+    said = shadow_of(runs)
+    assert said["rulers"] == ["engine"]
+    assert below_native(said["total"])
+    assert sorted(said["requests"]) == ["0", "1", "2", "3", "4", "load"]
     # the engine goes on with its own result, so the server answers as it does without AKLR
     facts = {arm: json.loads((runs / f"g0-{arm}/facts.json").read_text()) for arm in ("N", "S")}
     assert facts["S"]["passes"][0] == facts["N"]["passes"][0]
@@ -594,7 +750,7 @@ def test_a_kernel_no_less_exact_than_the_native_op_is_wired_and_served(real_worl
     ("patch_file", "expected", "said"),
     [
         (real_route("result.view(torch.int16)[:, 0] += 2"), "failed", "in every request"),
-        # worse than the native op in two of the five requests and better in three
+        # worse than the engine for half of the requests and better for the rest
         (real_route("result.view(torch.int16)[:, 0] += 2 * (int(a[0, 0]) % 2)"), "undecided", "not in every"),
         (real_route("result *= 1.5"), "failed", "past the contract's error bound"),
         # as sampled it works; where the calls are compared it raises
@@ -610,7 +766,7 @@ def test_a_kernel_that_does_not_hold_up_is_not_passed(real_world, patch_file, ex
 
 
 def job(world, plan, *options, paths=()):
-    """job.py on the stand-in machine: (exit code, verdict, why, the runs)."""
+    """job.py on the stand-in machine: (exit code, judge.json, the runs)."""
     env = os.environ | {"PYTHONPATH": os.pathsep.join([str(world / "image"), *map(str, paths)])}
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
@@ -619,19 +775,22 @@ def job(world, plan, *options, paths=()):
     words = ["--plan", plan, "--tree", world / "tree", "--weights", world, "--out", runs, "--port", port]
     done = run("job.py", *words, "--device", "cpu", *options, env=env)
     assert (runs / "judge.json").is_file(), done.stdout + done.stderr
-    said = json.loads((runs / "judge.json").read_text())["decode-q1"]
-    return done.returncode, said["outcome"], "; ".join(said["why"]), runs
+    return done.returncode, json.loads((runs / "judge.json").read_text()), runs
+
+
+def arms(runs):
+    return sorted(path.name for path in runs.glob("g*-*"))
 
 
 def test_eight_ranks_run_the_compared_calls_in_step(real_world):
-    # the sampled function holds a collective, the engine runs a step on after each answer and one rank is slow to it
-    sample = {"env": {"STAND_IN_TRAIL": "1", "STAND_IN_SKEW": "1"}, "words": ["--tp", "8"]}
-    done, plan = planned(
-        real_world, *chain_of(real_world, real_route(), function="forward", **sample), settle=1.5
-    )
+    # a patch alone: the sampled function holds a collective, the engine runs a step on after each answer and one rank
+    # is slow to it
+    given = chain_of(real_world, real_route(), function="forward", **EIGHT)
+    done, plan = planned(real_world, *given, settle=1.5)
     assert done.returncode == 0, done.stdout + done.stderr
-    code, outcome, why, runs = job(real_world, plan, paths=[REPO])
-    assert (code, outcome) == (0, "wired_served") and "10 calls compared" in why, why
+    code, said, runs = job(real_world, plan, paths=[REPO])
+    why = "; ".join(said["decode-q1"]["why"])
+    assert (code, said["decode-q1"]["outcome"]) == (0, "wired_served") and "10 calls compared:" in why, why
     for arm in ("P", "N", "F", "S"):
         assert len(list((runs / f"g0-{arm}/calls").glob("calls-*.jsonl"))) == 8
     files = (runs / "g0-S/calls").glob("calls-*.jsonl")
@@ -644,29 +803,163 @@ def test_eight_ranks_run_the_compared_calls_in_step(real_world):
     assert {line["rank"] for line in lines if "saved" in line} == {0}
 
 
+def test_schema_files_alone_on_eight_ranks_are_judged_at_the_op(real_world):
+    # no code changes: the committed route serves once the files are there, and sums over the ranks after the op
+    server = server_of(EIGHT["env"], EIGHT["words"])
+    done, plan = planned(real_world, measured=measured(real_world), server=server, settle=1.5)
+    assert done.returncode == 0, done.stdout + done.stderr
+    code, said, runs = job(real_world, plan, paths=[REPO])
+    why = "; ".join(said[SCHEMA]["why"])
+    assert (code, said[SCHEMA]["outcome"]) == (0, "wired_served"), why
+    assert "against the contract's Baseline" in why and "no code is changed" in why, why
+    assert arms(runs) == ["g0-N", "g0-P", "g0-S"]
+    entry = shadow_of(runs, SCHEMA)
+    assert entry["rulers"] == ["baseline"] and entry["compared"] >= 5 and not entry["why_not"]
+    assert below_native(entry["total"])
+    assert entry["glue"] < 0.1 and entry["glue_calls"] == entry["compared"]
+    assert list((runs / "g0-S/dumps/blobs").glob("*.pt")), "large weights are saved once, by their content"
+    # calls past the compared ones were handed back too: the server answered as without AKLR
+    facts = {arm: json.loads((runs / f"g0-{arm}/facts.json").read_text()) for arm in ("N", "S")}
+    assert facts["S"]["passes"][0] == facts["N"]["passes"][0]
+
+
+def both(world, patch_file, **schema):
+    """The plan of a patch on ``score`` and schema files for ``moe``, on eight ranks."""
+    given = chain_of(world, patch_file, function="score", **EIGHT)
+    server = server_of(EIGHT["env"], EIGHT["words"])
+    done, plan = planned(world, *given, measured=measured(world, **schema), server=server, settle=1.5)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return plan
+
+
+def test_a_patch_and_schema_files_share_a_server_when_both_hold_up(real_world):
+    plan = both(real_world, real_route())
+    groups = json.loads((plan / "plan.json").read_text())["groups"]
+    assert [g["questions"] for g in groups] == [["decode-q1", SCHEMA], ["decode-q1"], [SCHEMA]]
+    assert [len(g["patches"]) for g in groups] == [1, 1, 0]
+    code, said, runs = job(real_world, plan, paths=[REPO])
+    assert code == 0, said
+    assert {q["outcome"] for q in said.values()} == {"wired_served"} == {q["together"] for q in said.values()}
+    # nothing was served apart
+    assert arms(runs) == ["g0-F", "g0-N", "g0-P", "g0-S"]
+
+
 @pytest.mark.parametrize(
-    ("patch_file", "options", "code", "outcome", "arms"),
+    ("patch_file", "schema", "outcomes"),
     [
-        (route(), (), 0, "wired_native", ["F", "N", "P"]),
+        ("raise ImportError('a plugin that does not load')\n", {}, ("failed", "wired_served")),
+        (real_route(), {"change": "result.view(torch.int16)[:, 0] += 2"}, ("wired_served", "failed")),
+    ],
+    ids=["the patch breaks", "the schema files are less exact"],
+)
+def test_what_one_change_breaks_is_not_held_against_the_other(real_world, patch_file, schema, outcomes):
+    code, said, runs = job(real_world, both(real_world, patch_file, **schema), paths=[REPO])
+    assert code == 1, said
+    assert (said["decode-q1"]["outcome"], said[SCHEMA]["outcome"]) == outcomes, said
+    assert all("together with" in "; ".join(q["why"]) for q in said.values()), said
+    assert {name.split("-")[0] for name in arms(runs)} == {"g0", "g1", "g2"}
+
+
+@pytest.mark.parametrize(
+    ("schema", "env", "expected", "said"),
+    [
+        ({"change": "result.view(torch.int16)[:, 0] += 2"}, {}, "failed", "in every request"),
+        ({"change": "result *= 1.5"}, {}, "failed", "past the contract's error bound"),
+        ({}, {"STAND_IN_NO_SUM": "1"}, "failed", "not what it returns without AKLR"),
+        ({"change": "raise RuntimeError('a kernel that fails')"}, {}, "failed", "did not run"),
+    ],
+    ids=["less exact", "past the bound", "a route that drops a step", "a kernel that fails"],
+)
+def test_schema_files_that_do_not_hold_up_are_not_passed(real_world, schema, env, expected, said):
+    done, plan = planned(real_world, measured=measured(real_world, **schema), server=server_of(env))
+    assert done.returncode == 0, done.stdout + done.stderr
+    code, found, _ = job(real_world, plan, paths=[REPO])
+    why = "; ".join(found[SCHEMA]["why"])
+    assert (code, found[SCHEMA]["outcome"]) == (1, expected) and said in why, why
+
+
+def test_only_the_calls_the_new_schema_files_serve_are_judged(tmp_path, real_tree):
+    # the tree already serves 4 to 8 rows, less exactly than the engine; the new file is for 40 rows
+    write(tmp_path / "image", ENGINE | AITER | {"sglang/srt/model.py": REAL_MODEL})
+    shutil.copytree(real_tree, tmp_path / "tree", ignore=shutil.ignore_patterns("__pycache__"))
+    path, text = schema_file("result.view(torch.int16)[:, 0] += 2")
+    write(tmp_path / "tree", {path.replace("stand_in", "committed"): text})
+    git(tmp_path / "tree", "add", "-A")
+    git(tmp_path / "tree", "commit", "-qm", "kernels for 4 to 8 rows")
+    done, plan = planned(tmp_path, measured=measured(tmp_path, rows=(40,)))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert json.loads((plan / "plan.json").read_text())["sizes"] == [40]
+    code, found, runs = job(tmp_path, plan, paths=[REPO])
+    assert (code, found[SCHEMA]["outcome"]) == (0, "wired_served"), found
+    entry = shadow_of(runs, SCHEMA)
+    assert entry["compared"] == 2 and entry["others"] >= 5, entry
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ("suggested no", "suggested no schema file"),
+        ("unreviewed", "no reviewer passed"),
+        ("no site", "no function was named"),
+        ("Baseline not the engine's", "nothing shows that the Baseline"),
+        ("another kernel in the tree's file", "more than the measurements"),
+        ("outside the plugins", "is not a schema file of a plugin"),
+    ],
+)
+def test_what_schema_files_are_refused_a_card(tmp_path, real_tree, change, said):
+    shutil.copytree(real_tree, tmp_path / "tree", ignore=shutil.ignore_patterns("__pycache__"))
+    shown = "differs" if change == "Baseline not the engine's" else "same"
+    directory, file = measured(tmp_path, suggested=change != "suggested no", shown=shown)
+    path = str(file.relative_to(directory / "accepted"))
+    if change == "another kernel in the tree's file":
+        write(tmp_path / "tree", {path: schema_file("result *= 1.5")[1]})
+        git(tmp_path / "tree", "add", "-A")
+        git(tmp_path / "tree", "commit", "-qm", "a kernel")
+    if change == "outside the plugins":
+        results = json.loads((directory / "results.json").read_text())
+        results[0]["schema"] = "aklr/core/impls/x.json"
+        (directory / "results.json").write_text(json.dumps(results))
+    listed = tmp_path / "reviewed.txt"
+    listed.write_text("" if change == "unreviewed" else hashlib.sha256(file.read_bytes()).hexdigest() + "\n")
+    words = [
+        "--tree",
+        tmp_path / "tree",
+        "--reviewed",
+        listed,
+        "--out",
+        tmp_path / "plan",
+        "--schemas",
+        directory,
+    ]
+    if change != "no site":
+        words += ["--site", f"gemm@1.0={SITE}"]
+    done = run("plan.py", *words)
+    assert done.returncode == 3 and said in done.stdout, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    ("patch_file", "options", "code", "outcome", "served"),
+    [
+        (route(), (), 0, "wired_native", ["g0-F", "g0-N", "g0-P"]),
         (
             route(answered=HANDS_BACK.replace("native(self, x)", "native(self, x) + 1")),
             (),
             1,
             "failed",
-            ["F", "N", "P"],
+            ["g0-F", "g0-N", "g0-P"],
         ),
         # nothing that did not run counts as passed
         (route(), ("--deadline", "0"), 1, "undecided", []),
     ],
     ids=["passes", "does not", "out of time"],
 )
-def test_the_job_runs_the_arms_and_ends_by_the_verdict(world, patch_file, options, code, outcome, arms):
+def test_the_job_runs_the_arms_and_ends_by_the_verdict(world, patch_file, options, code, outcome, served):
     done, plan = planned(world, *chain_of(world, patch_file))
     assert done.returncode == 0, done.stdout + done.stderr
-    ended, said, why, runs = job(world, plan, *options)
-    assert (ended, said) == (code, outcome), why
+    ended, said, runs = job(world, plan, *options)
+    assert (ended, said["decode-q1"]["outcome"]) == (code, outcome), said
     # no arm S where no kernel served a call
-    assert sorted(path.name.split("-")[1] for path in runs.glob("g0-*")) == arms
+    assert arms(runs) == served
 
 
 def test_the_server_gets_the_image_environment_of_the_plan(world):
@@ -675,24 +968,69 @@ def test_the_server_gets_the_image_environment_of_the_plan(world):
     image.write_text(
         json.dumps({"config": {"Env": [paths, "STAND_IN_NOISE=1", f"PATH={os.environ['PATH']}"]}})
     )
-    chain, patch = chain_of(world, route())
-    listed = world / "reviewed.txt"
-    listed.write_text(hashlib.sha256(patch.read_bytes()).hexdigest() + "\n")
-    words = ["--chain", chain, "--tree", world / "tree", "--reviewed", listed, "--out", world / "plan"]
-    assert run("plan.py", *words, "--settle", 0.2, "--concurrency", 4, "--image-env", image).returncode == 0
+    done, plan = planned(world, *chain_of(world, route()), words=["--image-env", image])
+    assert done.returncode == 0, done.stdout + done.stderr
     # the noise is the image's to set, and the job's own PYTHONPATH is not what finds the engine
-    outcome, why, _ = checked(world, world / "plan")
+    outcome, why, _ = checked(world, plan)
     assert outcome == "undecided" and "differs from itself" in why, why
 
 
-def test_what_the_function_adds_after_the_op_is_not_compared_with_it(real_world):
+def test_a_function_that_does_more_than_the_op_is_judged_against_the_baseline(real_world):
+    outcome, why, runs = compared(real_world, real_route(), function="forward", env={"STAND_IN_AFTER": "1"})
+    assert outcome == "wired_served" and "against the contract's Baseline" in why, why
+    assert shadow_of(runs)["rulers"] == ["baseline"]
+
+
+def test_a_baseline_that_is_not_what_the_sample_ran_does_not_stand_for_the_engine(real_world):
+    sample = {"env": {"STAND_IN_AFTER": "1"}, "native": ["aten::convolution"]}
+    outcome, why, _ = compared(real_world, real_route(), function="forward", **sample)
+    assert outcome == "undecided" and "not shown to be the engine's" in why, why
+
+
+def test_without_a_baseline_that_runs_a_longer_function_is_not_judged(real_world):
+    shutil.rmtree(real_world / "image/aiter")
     outcome, why, _ = compared(real_world, real_route(), function="forward", env={"STAND_IN_AFTER": "1"})
-    assert outcome == "undecided" and "something else than the op's outputs" in why, why
+    assert outcome == "undecided" and "aiter" in why, why
 
 
 def test_without_the_comparison_a_served_kernel_stays_unchecked(real_world):
     outcome, why, _ = compared(real_world, real_route(), arms=("P", "N", "F"))
     assert outcome == "wired_numbers_unchecked", why
+
+
+def test_what_a_function_returned_is_held_to_itself_whatever_its_type():
+    sys.path[:0] = [str(REPO), str(CARD.parents[1])]
+    import torch
+    from discover.card.shadow import apart
+
+    ids = torch.arange(20)
+    assert apart([ids], [ids]) == (0.0, 1)
+    # indices a route forgot to shift are far apart; one swapped pair of near-equal scores is not
+    assert apart([ids + 1], [ids]) == (1.0, 1)
+    assert apart([ids.index_select(0, torch.tensor([1, 0, *range(2, 20)]))], [ids])[0] == 0.1
+    values = torch.ones(8, dtype=torch.bfloat16)
+    assert apart([values * 2], [values]) == (1.0, 1)
+    assert apart([values], [values[:4]])[0] > 1 and apart([], []) == (0.0, 0)
+
+
+def test_compared_calls_reach_past_the_first_layers():
+    import importlib.util
+
+    import torch
+
+    spec = importlib.util.spec_from_file_location("card_probe_alone", CARD / "probe" / "card_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    recorder = probe.Recorder({"shadow": {"every": 7, "calls": 3, "total": 5}})
+
+    def compared(name, rows, calls):
+        return [n for n in range(calls) if recorder.chosen(name, (torch.zeros(rows, 2),), {})]
+
+    # one function at one set of shapes: each seventh call, the first included, and no more than asked
+    assert compared("moe", 16, 40) == [0, 7, 14]
+    # other shapes are counted apart, and one process compares no more than "total" calls
+    assert compared("moe", 1, 40) == [0, 7]
+    assert compared("score", 16, 40) == []
 
 
 def test_a_layout_is_undone_whichever_it_is():
