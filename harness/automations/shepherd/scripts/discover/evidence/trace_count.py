@@ -18,14 +18,14 @@ EMPTY_HOST_RATIO = 0.5
 EMPTY_QUICK_SHARE = 0.6
 
 
-# harness/scripts/op_census/trace.py, loaded by path: as a module name it would hide the standard library's ``trace``
-OP_CENSUS = HERE.parents[4] / "scripts" / "op_census" / "trace.py"
-
-
 def upstream():
+    """harness/scripts/op_census/trace.py, loaded by path: as a module name it would hide the standard library's
+    ``trace``. Looked for only here: a copy of the shepherd's scripts alone has no such directory beside it."""
     if "op_census_trace" in sys.modules:
         return sys.modules["op_census_trace"]
-    spec = importlib.util.spec_from_file_location("op_census_trace", OP_CENSUS)
+    spec = importlib.util.spec_from_file_location(
+        "op_census_trace", HERE.parents[4] / "scripts/op_census/trace.py"
+    )
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # its dataclasses look their module up
     spec.loader.exec_module(module)

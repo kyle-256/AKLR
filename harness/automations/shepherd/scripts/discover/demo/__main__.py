@@ -17,12 +17,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from discover import job, run, simulate
+from discover import job, repository, run, simulate
 from discover.demo import answers
 
 HERE = Path(__file__).resolve().parent
 SYNTHETIC = HERE.parent / "evidence/tests/synthetic.py"
-REPOSITORY = HERE.parents[5]
+REPOSITORY = repository.found()  # None in a copy of scripts/ alone, where --tree has to be given
 # What the whole path takes: the other parts of discover, and what AKLR's contracts import when a sample is packed and
 # checked.
 PARTS = (

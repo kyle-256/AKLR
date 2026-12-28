@@ -26,9 +26,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from trace_count import upstream  # noqa: E402
 
-# the step parser of the repository's op census
-steps_of = upstream()
-
 FRAME = re.compile(r"^(.*)\((\d+)\): (.+)$")
 # the kernel cache's directory of a launch names the kernel by the hash of its sources
 CACHED = re.compile(r"/aklr-kernels/\w+/_aklr_\w+?_([0-9a-f]{16})/")
@@ -233,7 +230,9 @@ def _eager(root, said, results):
             if t.get("steps") is not None:
                 steps = dict(
                     collections.Counter(
-                        found["stage"] for step in t["steps"] if (found := steps_of.parse_step(step["name"]))
+                        found["stage"]
+                        for step in t["steps"]
+                        if (found := upstream().parse_step(step["name"]))
                     )
                 )
             (traces if kind == "timed" else evidence)[phase].append(
@@ -404,9 +403,9 @@ def launch_records(marks, runtime, kernels, copies):
     for start, end, thread, parsed in sorted(
         ((s, e, t, p) for t, mine in marks.items() for s, e, p in mine), key=lambda m: m[0]
     ):
-        steps.append(steps_of.Step(index=len(steps), cpu_start=start, **parsed))
+        steps.append(upstream().Step(index=len(steps), cpu_start=start, **parsed))
         spans[thread].append((start, end, steps[-1]))
-    steps_of.assign_phases(steps)
+    upstream().assign_phases(steps)
     begun = {thread: [s[0] for s in mine] for thread, mine in spans.items()}
 
     def step_at(launch):
@@ -420,7 +419,7 @@ def launch_records(marks, runtime, kernels, copies):
         if "GraphLaunch" in name:
             step = step_at(launch)
             graphs[step and step.index].append((launch["ts"], correlation))
-        elif correlation not in kernels and steps_of.KERNEL_LAUNCH.search(name):
+        elif correlation not in kernels and upstream().KERNEL_LAUNCH.search(name):
             step = step_at(launch)
             unrecorded[step and (step.stage, step.phase)] += 1
     with_kernel, copied, nothing = collections.Counter(), collections.Counter(), collections.Counter()
@@ -456,7 +455,7 @@ def facts_of(path):
         elif cat == "python_function" and e.get("ph") == "X":
             python.append(e)
             spans[e.get("pid"), e.get("tid")].append((e["ts"], e["ts"] + e.get("dur", 0)))
-        if e.get("ph") == "X" and (step := steps_of.step_of(e)) and cat == "user_annotation":
+        if e.get("ph") == "X" and (step := upstream().step_of(e)) and cat == "user_annotation":
             out.steps.append((e["ts"], step["stage"], step["bs"], step["tokens"], step["framework"]))
             marks[e.get("pid"), e.get("tid")].append((e["ts"], e["ts"] + e.get("dur", 0), step))
         if e.get("ph") == "X" and cat == "user_annotation" and e.get("name") in DRAFT_SPANS:

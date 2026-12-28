@@ -6,10 +6,10 @@ import json
 import sys
 from pathlib import Path
 
+from discover import repository
 from discover.flow import state
 from discover.flow.interface import Done, Stage, Stop
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[7] / "benchmarks"))
 # ② only reads what ③ measured: asking ② again reads the same numbers
 AGAIN = "this stage reads what the sample holds; to sample again, at the cost of a machine: --resume --redo sample"
 
@@ -18,6 +18,7 @@ class Baseline(Stage):
     name, label, needs = "baseline", "②", ("sample",)
 
     def run(self, context, out):
+        sys.path.insert(0, str(repository.root() / "benchmarks"))
         from workload.measure import compare
 
         entry = state.read_json(context.output("sample", "entry"))

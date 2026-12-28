@@ -63,7 +63,7 @@ import sys
 import time
 from pathlib import Path
 
-from discover import netns, provider, registry, run, sandbox, verdicts
+from discover import netns, provider, registry, repository, run, sandbox, verdicts
 
 HERE = Path(__file__).resolve().parent
 LIMITS = {"total": 14400, "preflight": 900, "start": 1800, "capture": 10800, "admission": 900}
@@ -71,7 +71,6 @@ PROGRAMS = ("preflight", "capture", "admission")
 # What admission writes into the directory of the run, beside its record.
 OF_ADMISSION = ("step_time.json", "admission_check.json")
 # The trace reader that admission's evidence check takes from beside these scripts.
-OP_CENSUS = HERE.parents[3] / "scripts/op_census"
 # What of the run's directory is copied for admission at most: the machine that sampled wrote it.
 COPY_BYTES = 8 << 30  # a card of the run
 COPY_ENTRIES = 200_000
@@ -331,7 +330,7 @@ def run_admission(settings, values, log, seconds, cards=1):
     searched = [str(Path(p).resolve()) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
     named = [w for w in settings["programs"]["admission"] if os.path.isabs(w) and os.path.isfile(w)]
     tree = Path(settings["tree"]).resolve()  # the runner's own checkout, never one a sample names
-    reads = [HERE.parent, OP_CENSUS, tree, *sandbox.git_places(tree), *searched, *named]
+    reads = [HERE.parent, repository.op_census(), tree, *sandbox.git_places(tree), *searched, *named]
     ran_at = []
 
     def command(made):

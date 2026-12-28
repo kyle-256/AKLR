@@ -95,7 +95,7 @@ def iterations(events):
         elif cat in ("cuda_runtime", "cuda_driver"):
             if "correlation" in (e.get("args") or {}):
                 runtime[e["args"]["correlation"]] = e
-        elif cat == "user_annotation" and e.get("ph") == "X" and (step := capture.steps_of.step_of(e)):
+        elif cat == "user_annotation" and e.get("ph") == "X" and (step := capture.upstream().step_of(e)):
             spans.append((e["ts"], (e.get("pid"), e.get("tid")), step["stage"], step["framework"]))
     spans.sort()
     busy = [s for s in spans if s[2] not in IDLE]

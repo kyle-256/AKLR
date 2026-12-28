@@ -13,13 +13,11 @@ import re
 import time
 from pathlib import Path
 
-from discover import provider
+from discover import provider, repository
 
 RUN_SCHEMA = "discover-flow/1"
 STAGE_SCHEMA = "discover-flow-stage/1"
 HERE = Path(__file__).resolve()
-# what a stage runs of this repository: a change here is a change of programs, not of what the run was started on
-PROGRAMS = (HERE.parents[1], HERE.parents[6] / "benchmarks")
 LEFT_OUT = ("__pycache__", ".pytest_cache", "tests")
 ATTEMPT = re.compile(r"attempt-(\d+)\Z")
 
@@ -66,7 +64,10 @@ def digest(path, left_out=()):
 
 
 def programs_digest():
-    return digest_value([digest(directory, LEFT_OUT) for directory in PROGRAMS])
+    """Of what a stage runs of this repository: a change there is a change of programs, not of what the run was started
+    on."""
+    programs = (HERE.parents[1], repository.root() / "benchmarks")
+    return digest_value([digest(directory, LEFT_OUT) for directory in programs])
 
 
 def write_json(path, said):

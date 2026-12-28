@@ -4,16 +4,16 @@ point of the goal; no other point may be slower by more than its spread."""
 
 import json
 import sys
-from pathlib import Path
 
+from discover import repository
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome
 from discover.flow.stages.card import read
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[7] / "benchmarks"))
 
 
 def judge(results, goal, patches, rehearsal):
     """``(status, reason, detail, facts)`` of one comparison; ``patches``: the digests B has to differ by."""
+    if top := repository.found():  # else the caller has put the benchmarks of its own tree on the path
+        sys.path.insert(0, str(top / "benchmarks"))
     from workload.measure import compare
 
     if results is None:

@@ -31,12 +31,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from discover import endpoint, intake, new_sample, registry, reply, run, sandbox
+from discover import endpoint, intake, new_sample, registry, reply, repository, run, sandbox
 
 HERE = Path(__file__).resolve().parent
 PACK = HERE / "evidence/pack.py"
 # the step parser the evidence program loads from outside its own directory (evidence/trace_count.py)
-OP_CENSUS = HERE.parents[3] / "scripts/op_census"
 CAMPAIGN = HERE / "campaign"
 # What packing and checking a sample import, AKLR's contracts among it.
 MODULES = ("torch", "pydantic", "yaml")
@@ -123,7 +122,14 @@ def pack_sample(entry, out):
         options += ["--aiter-stack", "image"]
     if "regression" in entry.get("kind", ""):  # a sample kept for that is not held to the admission line
         options.append("--regression")
-    reads = [PACK.parent, OP_CENSUS, CAMPAIGN, entry["capture"], *checkouts, *step_times(entry["capture"])]
+    reads = [
+        PACK.parent,
+        repository.op_census(),
+        CAMPAIGN,
+        entry["capture"],
+        *checkouts,
+        *step_times(entry["capture"]),
+    ]
     reads.append(
         run.TRUSTED_TREE
     )  # what these programs ask before they import the tree (evidence/tree_guard.py)
