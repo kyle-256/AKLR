@@ -132,6 +132,19 @@ class Run:
         return json.loads((out / "job/job.json").read_text()), outcome
 
 
+def test_the_machine_is_told_which_kernels_ended_an_earlier_measurement(tmp_path):
+    prepared = Run(tmp_path)
+    ended = {"from": NAME, "schema": NAME, "crash": "signal 6"}
+    earlier = tmp_path / "attempt-0"
+    (earlier / f"machine/measured/{ITEM}").mkdir(parents=True)
+    (earlier / f"machine/measured/{ITEM}/results.json").write_text(json.dumps([ended]))
+    (earlier / f"job/inputs/{ITEM}/measure_plan").mkdir(parents=True)
+    (earlier / f"job/inputs/{ITEM}/measure_plan/plan.json").write_text(json.dumps({"entries": [ended]}))
+    job, _ = prepared.card({})
+    told = tmp_path / "out/job" / job["candidates"][ITEM]["measure_plan"] / "faulted.json"
+    assert json.loads(told.read_text()) == [[NAME, NAME.rsplit("/", 2)[-2]]]
+
+
 def measured_file(rows=((0, NUMBERS),), **top):
     said = json.loads(json.dumps(FROZEN)) | top
     for index, numbers in rows:

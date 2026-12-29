@@ -3,8 +3,9 @@
 A resumed run is held to what it was started on: the configuration, the runner's file and the commit of its tree. A
 change of any of them is another run. What it may spend is raised by a record a person hands to a resume (grant), and
 by nothing else; the record stays in the run's. A change of this repository's programs is not: it is how a fault of ours is
-fixed. It has to be allowed by name, what earlier programs left stays unless its stage says they can no longer be read,
-and the report says which stages those were. Nothing is taken over that changed since it was written.
+fixed. It has to be allowed by name, what earlier programs left stays unless its stage says it no longer holds, or the
+stage is one that costs nothing to do again (no model is asked and no machine), and the report says which stages ran
+with earlier programs and what was done again. Nothing is taken over that changed since it was written.
 """
 
 import contextlib
@@ -252,6 +253,8 @@ class _Attempt:
         self.save()
 
 
+# why a stage that costs nothing to do again is done again
+OUTGROWN = "the programs changed since it was made, and doing it again asks no model and no machine"
 # what a program that asks a model appends what it has used to (discover.endpoint.Budget.keep)
 LEDGER = "model_use.jsonl"
 # all of an earlier stage's word on a candidate that a later one may read: not only the files, what it said with them
@@ -285,6 +288,7 @@ def _inputs(context, stage, earlier_items, item=None):
 def _whole(context, index, stage, programs, redo):
     previous, _ = context.records.latest(index, stage)
     inputs = _inputs(context, stage, ())
+    again = ""
     if (
         previous
         and previous["status"] == PASSED
@@ -292,10 +296,15 @@ def _whole(context, index, stage, programs, redo):
         and previous["inputs"] == inputs
         and stage.name not in redo
     ):
-        context.log(f"{stage.label} {stage.name}: kept from attempt {previous['attempt']}")
-        return previous
+        if not (stage.free and previous["programs"] != programs):
+            context.log(f"{stage.label} {stage.name}: kept from attempt {previous['attempt']}")
+            return previous
+        again = OUTGROWN
     attempt = _Attempt(context, index, stage, programs, inputs)
-    context.log(f"{stage.label} {stage.name}: attempt {attempt.record['attempt']}")
+    said = f": {again}" if again else ""
+    context.log(f"{stage.label} {stage.name}: attempt {attempt.record['attempt']}{said}")
+    if again:
+        attempt.record["again"] = again
     try:
         done = stage.run(context, attempt.directory)
         attempt.record["outputs"] = _outputs(attempt.directory, done.outputs)
@@ -325,10 +334,16 @@ def _checked(outcome, item):
     return outcome
 
 
+def _made_by(records, index, stage, entry):
+    """The programs a kept entry of an item stage was made with: those of the attempt that made it."""
+    attempt = records.stage_directory(index, stage) / f"attempt-{entry['attempt']}"
+    return state.read_json(attempt / "stage.json")["programs"]
+
+
 def _by_item(context, index, stage, programs, redo, candidates, earlier):
     previous, _ = context.records.latest(index, stage)
     table = previous["items"] if previous and previous["format"] == stage.format else {}
-    carried, todo, inputs = {}, [], {}
+    carried, todo, inputs, again = {}, [], {}, {}
     held = stage.hold(context, candidates)
     if not earlier:  # what an earlier round judged does not come in again
         held |= rounds.held(context, candidates)
@@ -338,8 +353,11 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
         asked = stage.name in redo or f"{stage.name}:{item}" in redo
         done = entry and entry["status"] in (PASSED, JUDGED) and entry["inputs"] == inputs[item] and not asked
         if done and bool(entry.get("held")) == (item in held):
-            if why := stage.stale(context, item, entry):
-                context.log(f"{stage.label} {stage.name}: {item} is done again: {why}")
+            why = stage.stale(context, item, entry)
+            if not why and stage.free and _made_by(context.records, index, stage, entry) != programs:
+                why = OUTGROWN
+            if why:
+                again[item] = why
                 todo.append(item)
                 continue
             carried[item] = entry
@@ -348,8 +366,13 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
     if previous and previous["status"] == PASSED and not todo and set(table) == set(candidates):
         context.log(f"{stage.label} {stage.name}: kept from attempt {previous['attempt']}")
         return previous
+    for why in dict.fromkeys(again.values()):
+        items = ", ".join(item for item in again if again[item] == why)
+        context.log(f"{stage.label} {stage.name}: done again for {items}: {why}")
     attempt = _Attempt(context, index, stage, programs, {})
     attempt.record |= {"table": True, "items": dict(carried)}
+    if again:
+        attempt.record["again"] = again
     number = attempt.record["attempt"]
     context.log(f"{stage.label} {stage.name}: attempt {number}, {len(todo)} to do, {len(carried)} kept")
     try:

@@ -15,8 +15,15 @@ sys.path.insert(0, str(SCRIPTS))
 
 from discover.flow import engine, gate, state  # noqa: E402
 from discover.flow.interface import PASSED, Done, ItemStage, Outcome, Stage, Stop  # noqa: E402
-from discover.flow.stages.card import Card  # noqa: E402
+from discover.flow.stages.analyse import Analyse  # noqa: E402
+from discover.flow.stages.card import Card, faulted_in  # noqa: E402
+from discover.flow.stages.compare import Compare  # noqa: E402
+from discover.flow.stages.decide import Decide  # noqa: E402
 from discover.flow.stages.patch import Patch  # noqa: E402
+from discover.flow.stages.review import Review  # noqa: E402
+from discover.flow.stages.sample import Sample  # noqa: E402
+from discover.flow.stages.triage import Triage  # noqa: E402
+from discover.flow.stages.verify import Verify  # noqa: E402
 from discover.supplement import measure  # noqa: E402
 
 NAME = "aklr/plugins/a_plugin/kernels/abc/h.json"
@@ -180,6 +187,56 @@ def test_a_kept_plan_of_another_version_of_the_check_no_longer_holds(tmp_path, m
     assert Patch().stale(context, "q", {"outputs": {"patch": {}}}) == ""
 
 
+def test_what_ended_an_earlier_measurement_is_read_from_the_earlier_attempts(tmp_path):
+    def row(name, **more):
+        return {"from": f"k/impls/x/from_{name}/a.json", "schema": f"k/impls/x/size_{name}/b.json"} | more
+
+    for attempt, rows, planned in (
+        (1, [row("a"), row("b")], [row("a"), row("b"), row("c"), row("d")]),  # the program ended at c
+        (2, [row("d", crash="signal"), row("e")], [row("d"), row("e")]),
+    ):
+        put(tmp_path / f"attempt-{attempt}/machine/measured/q/results.json", rows)
+        put(tmp_path / f"attempt-{attempt}/job/inputs/q/measure_plan/plan.json", {"entries": planned})
+    put(tmp_path / "attempt-3/machine/measured/q/results.json", "not json")
+    (tmp_path / "attempt-4/machine/measured/q").mkdir(parents=True)
+    (tmp_path / "attempt-4/machine/measured/q/results.json").symlink_to(tmp_path / "nothing")
+    assert faulted_in(tmp_path) == [
+        ["k/impls/x/from_c/a.json", "size_c"],
+        ["k/impls/x/from_d/a.json", "size_d"],
+    ]
+    assert faulted_in(tmp_path / "nothing") == []
+
+
+@pytest.mark.parametrize("free", [True, False])
+def test_new_programs_do_again_what_costs_nothing_and_keep_the_rest(tmp_path, monkeypatch, free):
+    put(tmp_path / "runner.json", {})
+    limits = {"machine_starts": 1, "card_hours": 1, "candidates": 4, "rounds": 1}
+    limits["model"] = dict.fromkeys(("requests", "input_tokens", "output_tokens", "weighted_input_tokens"), 9)
+    config = {"goal": {}, "workload": "w", "concurrency": 4, "limits": limits, "again": False}
+    fixed = {"config": "c", "runner": "r", "tree": "t"}
+    out, kept = tmp_path / "run", Kept()
+    kept.free = free
+    for resume, programs in ((False, "one"), (True, "one"), (True, "two"), (True, "two")):
+        monkeypatch.setattr(state, "programs_digest", lambda programs=programs: programs)
+        context = engine.Context(
+            state.Records(out), config, {"rehearsal": True}, tmp_path / "runner.json", "samples.json", fixed
+        )
+        later = Listed()
+        later.name = later.label = "after"
+        engine.run(
+            [Listed(), kept, later],
+            context,
+            fixed,
+            resume=resume,
+            allow_new_programs=resume,
+            until="patch",
+        )
+    assert kept.ran == [["a", "b"]] * (2 if free else 1)
+    said = (out / "report.md").read_text()
+    assert ("Done again without being asked for:" in said) is free
+    assert (f"- patch patch of a, b: {engine.OUTGROWN}" in said) is free
+
+
 class Listed(Stage):
     name, label = "discover", "discover"
 
@@ -218,3 +275,19 @@ def test_a_resumed_run_does_again_only_what_no_longer_holds(tmp_path):
         later.name = later.label = "after"
         engine.run([Listed(), kept, later], context, fixed, resume=resume, until="patch")
     assert kept.ran == [["a", "b"], ["b"]]
+
+
+def test_only_the_stages_that_cost_nothing_are_done_again_by_themselves():
+    stages = (Card, Patch, Triage, Compare, Decide, Sample, Review, Verify, Analyse)
+    costs = {stage.name: stage.free for stage in stages}
+    assert costs == {
+        "card": False,
+        "patch": False,
+        "triage": True,
+        "compare": True,
+        "decide": True,
+        "sample": False,
+        "review": False,
+        "verify": False,
+        "discover": False,
+    }

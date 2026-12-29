@@ -43,6 +43,8 @@ HOST_RUNS = "benchmarks"  # what of a run's tree is run on this machine as it is
 # judged, and there is still something for somebody to do
 OPEN = ("to_measure", "kernel_target", "waits_for_person", "cannot_judge")
 NOBODY = ("discover.flow", "discover-flow@localhost")  # where the runner's checkout names no author
+# one of them is ⑧'s gate: gate.resolved() imports the tree's benchmarks here before a machine is asked for. It has
+# to run shut in, as the others have, before a merged tree is gone on with
 WHY_NOT_ON = "the later stages import its tree on this machine, and it holds what a model wrote"
 NOT_SHUT_IN = (
     f"going on from what was kept is not possible yet: {WHY_NOT_ON}. That step has to run shut in first; "

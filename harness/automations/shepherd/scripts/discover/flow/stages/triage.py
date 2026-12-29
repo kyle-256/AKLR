@@ -135,6 +135,7 @@ def judged(context, out, item, row, handed, points):
 
 class Triage(ItemStage):
     name, label, needs = "triage", "⑤", ("sample", "discover")
+    free = True
 
     def run(self, context, out, items):
         if context.rehearsal:

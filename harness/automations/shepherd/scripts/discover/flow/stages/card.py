@@ -54,6 +54,8 @@ from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, 
 from discover.flow.stages.analyse import ranked
 
 SECONDS = {"start": 1800, "card": 14400}
+# of a results.json an earlier attempt brought back, the most that is read
+RESULTS_BYTES = 4 * 1024 * 1024
 # of the card's seconds, those that are not the program's: what a machine does before it starts it, and what a provider
 # takes off at the end to bring the records back
 AROUND_S = 900
@@ -130,6 +132,28 @@ def stopped(machine):
     """Why the machine program stopped before its end, as far as it said; else ""."""
     said = read(machine / "stopped.json")
     return str(said.get("why", ""))[:500] if said else ""
+
+
+def faulted_in(stage):
+    """The kernels that ended a measurement in an earlier attempt of ⑧, whose records are below ``stage``, as
+    measure.kernel_at names them, in order. One ends it where its row says it crashed, or where the rows stop before the
+    plan does: the next entry of the plan is the one the program ended at."""
+    from discover.supplement import measure
+
+    found = set()
+    for results in stage.glob("attempt-*/machine/measured/*/results.json"):
+        attempt = results.parents[3]
+        plan = attempt / "job/inputs" / results.parent.name / "measure_plan/plan.json"
+        try:
+            if results.is_symlink() or results.stat().st_size > RESULTS_BYTES:
+                continue
+            rows, entries = json.loads(results.read_text()), json.loads(plan.read_text())["entries"]
+            ended = [row for row in rows if "crash" in row]
+            ended += entries[len(rows) : len(rows) + 1]
+            found |= {measure.kernel_at(one) for one in ended}
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
+            continue  # what cannot be read orders nothing
+    return sorted(map(list, found))
 
 
 def server_seconds(baseline):
@@ -267,6 +291,9 @@ class Card(ItemStage):
         if not command:
             raise Stop("not_connected", "card", "the runner's configuration names no card program")
         job = self._collect(context, out / "job", items)
+        if late := faulted_in(out.parent):
+            for plan in job.glob("inputs/*/measure_plan"):
+                state.write_json(plan / "faulted.json", late)
         # before a machine is had and counted: what it would refuse that needs no card to see
         if not context.rehearsal and (refused := gate.faults(context.runner["tree"], job)):
             step = "holding the job to what the machine holds it to"

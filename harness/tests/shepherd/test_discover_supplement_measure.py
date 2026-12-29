@@ -467,6 +467,24 @@ def test_an_entry_that_differs_on_the_card_is_not_measured_and_the_other_is_as_w
     assert said == {differing: False, other: True}
 
 
+@pytest.mark.parametrize("late", [0, 1])
+def test_a_kernel_that_ended_a_measurement_before_is_measured_after_every_other(tmp_path, late):
+    # the same source kernel at two sizes: two kernels as two attempts can tell them apart
+    schemas = (SCHEMA, "aklr/plugins/x/impls/triton/w/89abcdef01234567.json")
+    path, _ = listed(tmp_path, schemas)
+    measure.freeze(path, tmp_path, tmp_path / "plan")
+    seal(tmp_path, facts(tmp_path, SCHEMA, "same", "same", also=schemas[1:]))
+    entries = json.loads((tmp_path / "plan/plan.json").read_text())["entries"]
+    (tmp_path / "plan" / measure.FAULTED).write_text(json.dumps([measure.kernel_at(entries[late])]))
+    steps, out = Steps(tmp_path), tmp_path / "out"
+    out.mkdir()
+    results = measure.run(tmp_path / "plan", out, steps, 1.0)
+    assert list(dict.fromkeys(steps.measured)) == [entries[1 - late]["schema"], entries[late]["schema"]]
+    assert [one["schema"] for one in results] == [
+        one["schema"] for one in entries
+    ]  # rows stay as the plan has them
+
+
 @pytest.mark.parametrize("name", ["aiter", "tree", "image"])
 def test_nothing_is_measured_where_the_card_runs_something_else_than_was_sealed(tmp_path, name):
     sealed(tmp_path)

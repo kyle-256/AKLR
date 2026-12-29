@@ -29,6 +29,8 @@ def collect(records, stages, ended, reached):
         row = {name: record[name] for name in ("stage", "label", "status", "attempt", "seconds")}
         row |= {name: record[name] for name in ("level", "reason", "step", "error") if record[name]}
         row["record"] = str((directory / "stage.json").relative_to(records.out))
+        if again := record.get("again"):
+            row["again"] = again
         said["stages"].append(row)
         if record["programs"] != programs:
             said["earlier_programs"].append(stage.name)
@@ -133,6 +135,14 @@ def markdown(said):
             "",
             "Ran with earlier programs than this report: " + ", ".join(said["earlier_programs"]) + ".",
         ]
+    if done := [row for row in said["stages"] if row.get("again")]:
+        lines += ["", "Done again without being asked for:", ""]
+        for row in done:
+            held = row["again"] if isinstance(row["again"], dict) else {"": row["again"]}
+            for why in dict.fromkeys(held.values()):
+                items = ", ".join(item for item in held if item and held[item] == why)
+                of = f" of {items}" if items else ""
+                lines.append(f"- {row['label']} {row['stage']}{of}: {why}")
     lines += ["", "## Candidates", ""]
     if unbounded := said.get("unbounded"):
         lines += [

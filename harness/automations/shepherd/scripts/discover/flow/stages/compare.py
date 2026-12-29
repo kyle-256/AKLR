@@ -58,6 +58,7 @@ def judge(results, goal, patches, rehearsal, schemas=None):
 
 class Compare(ItemStage):
     name, label = "compare", "⑨"
+    free = True
 
     def run(self, context, out, items):
         outcomes = {}

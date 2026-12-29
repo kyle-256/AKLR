@@ -588,6 +588,20 @@ def unmeasured(entry, native, why):
     return described(entry, native) | said
 
 
+# beside a plan, where whoever made the job says which kernels ended a measurement before: not part of the sealed plan
+FAULTED = "faulted.json"
+
+
+def kernel_at(entry):
+    """An entry's kernel as two attempts can both name it: the file it was taken from, and the size it is made for."""
+    return str(entry["from"]), str(entry["schema"]).rsplit("/", 2)[-2]
+
+
+def faulted_before(plan_dir):
+    path = plan_dir / FAULTED
+    return {tuple(one) for one in json.loads(path.read_text())} if path.is_file() else set()
+
+
 def put(out, results):
     (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
     (out / "note.md").write_text(note(results))
@@ -654,6 +668,9 @@ def run(plan_dir, out, steps, least):
             not_same = {"suggested": False, "failed": "baseline", "why": verdict["why"]}
             results[index] = described(entry, said) | not_same
     put(out, results)
+    # one that ended a measurement before is measured after every other, so what it may take down is what is left
+    late = faulted_before(plan_dir)
+    waiting.sort(key=lambda one: kernel_at(one[1]) in late)
     crashed, unusable = {}, ""  # {the kernel taken: the schema files of it that crashed}
     while waiting:
         index, entry, said = waiting.pop(0)

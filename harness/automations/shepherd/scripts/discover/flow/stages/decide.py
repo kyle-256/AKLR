@@ -45,6 +45,7 @@ def _unconfirmed(context, cards):
 
 class Decide(Stage):
     name, label = "decide", "⑩"
+    free = True
     needs = ("discover", *ITEM_STAGES)
 
     def run(self, context, out):

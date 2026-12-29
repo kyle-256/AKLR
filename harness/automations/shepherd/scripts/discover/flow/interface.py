@@ -66,6 +66,9 @@ class Stage:
     needs = ()  # the stages of the whole run whose outputs it reads: a change of them runs it again
     format = 1  # raised when a later stage could no longer read what an earlier run of this one left
     per_item = False
+    # doing it again asks no model and no machine and gives the same from the same: a run does it again where the
+    # programs it was made with are no longer the ones there are
+    free = False
 
     def run(self, context, out):
         raise NotImplementedError
