@@ -238,6 +238,8 @@ def test_preflight_holds_a_kept_sample_s_image_before_anything_is_asked(tmp_path
     monkeypatch.setattr(preflight, "connected", lambda runner: None)
     monkeypatch.setattr(preflight, "hold_the_guard_list", lambda check: None)
     monkeypatch.setattr(preflight, "agents_at_hand", lambda environ: None)
+    asked = []  # what the provider of machines would be asked about
+    monkeypatch.setattr(preflight, "hold_the_machine_to", lambda runner, image: asked.append(image))
     config = {"sample": "s-0", "workload": "w", "concurrency": 1}
     runner = {"check": {"image": str(tmp_path / "one")}}
     context = SimpleNamespace(config=config, samples=None, rehearsal=False, runner=runner)
@@ -246,6 +248,7 @@ def test_preflight_holds_a_kept_sample_s_image_before_anything_is_asked(tmp_path
     kept_sample(tmp_path, monkeypatch, image, ONE)
     facts = preflight.Preflight().run(context, tmp_path).facts
     assert (facts["check_image_ref"], facts["check_aiter"]) == (image, ONE)
+    assert asked == [image, image]
 
 
 def test_the_sample_that_was_taken_is_held_to_the_image_at_the_baseline(tmp_path, monkeypatch):
