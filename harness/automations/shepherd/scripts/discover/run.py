@@ -18,6 +18,7 @@ a run leaves it by (<phase>/logs/analysis/g1.answer and so on). Everything else 
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -437,13 +439,23 @@ def about(pack, phase, record, budget, args):
     return {k: v for k, v in out.items() if v not in (None, "")}
 
 
+NOT_ANALYSED = (
+    "**Not analysed: {}.** The model limit was reached before its diagnosis was finished. Nothing here says anything "
+    "about it, and in particular not that it has no opportunity."
+)
+
+
+class Spent(Stopped):
+    """The model limit ended this: what was under way is not an answer, what had ended stands."""
+
+
 def spent(budget, at=""):
-    """Stop the run once a request was refused: an agent was cut off, and what it left is not an answer."""
+    """Stop the side once a request of it was refused: an agent was cut off, and what it left is not an answer."""
     said = budget.report()
     if said["refused"]:
         used = ", ".join(f"{name} {said['used'][name]} / {limit}" for name, limit in said["limits"].items())
         where = f"; stopped at {at}, which can be resumed" if at else ""
-        raise Stopped(f"the run's model budget is spent: {used}{where}")
+        raise Spent(f"the run's model budget is spent: {used}{where}")
 
 
 class Earlier:
@@ -455,7 +467,7 @@ class Earlier:
         if not path.is_file():
             raise SystemExit(f"{directory} has no run_record.json: there is no run to resume")
         self.record, self.sha256 = json.loads(path.read_text()), digest(path)
-        if self.record["outcome"] == "done":
+        if self.record["outcome"] == "done" and not self.record.get("not_analysed"):
             raise SystemExit(f"the run in {directory} is done: there is nothing to resume")
 
     def check(self, record):
@@ -483,7 +495,9 @@ class Earlier:
         return {
             "from": str(self.directory),
             "record_sha256": self.sha256,
-            "stopped_why": f"stopped: {self.record['stopped']}" if "stopped" in self.record else "stopped",
+            "stopped_why": f"stopped: {self.record['stopped']}"
+            if "stopped" in self.record
+            else f"not analysed: {', '.join(self.record.get('not_analysed', ()))}",
             "stopped_after": stages[-1] if stages else None,
             "started": self.record.get("started"),
             "finished": self.record.get("finished"),
@@ -672,8 +686,94 @@ def overview(program, out, phases):
     return {"phases": [r.split("=")[0] for r in ranked]}
 
 
-def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
-    """Analysis, checker, review and ranking of one phase, in a stage of its own."""
+def request_part(pack):
+    """The part of a request's time the pack's phase takes, 0 where the pack does not say."""
+    try:
+        return float(json.loads((pack.evidence / "time.json").read_text())["request"]["phase_fraction"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+class Turns:
+    """When sides that are analysed side by side go on to their reviews: together where the run has left at least what
+    all their analyses cost, else one after the other, in the order given. In the run this was measured on, the reviews
+    and what followed them cost less than the analyses, so where that much is left both are expected to end."""
+
+    def __init__(self, names, budget):
+        self.names, self.budget = list(names), budget
+        self.cost, self.ended, self.together = {}, set(), None
+        self._changed = threading.Condition()
+
+    def analysed(self, name, cost):
+        """Says what the analyses of ``name`` cost, and returns when it may review."""
+        with self._changed:
+            self.cost[name] = cost
+            self._changed.notify_all()
+            self._changed.wait_for(lambda: set(self.names) <= self.cost.keys() | self.ended)
+            if self.together is None:
+                left = self.budget.left("weighted_input_tokens")
+                self.together = left is None or left >= sum(self.cost.values())
+            if not self.together:
+                before = set(self.names[: self.names.index(name)])
+                self._changed.wait_for(lambda: before <= self.ended)
+
+    def end(self, name):
+        with self._changed:
+            self.ended.add(name)
+            self._changed.notify_all()
+
+
+def every_side(phases, budget, side_by_side, analyse):
+    """``analyse(name, pack, budget, analysed)`` for every phase. Returns ``{name: why}`` of those the model limit
+    ended; anything else that ends one is raised, and so is the limit where it left no phase analysed.
+
+    ``side_by_side``: they run at once, each counting on its own. The phase that takes the most of a request goes
+    first where they have to take turns, and until the analyses are done another may spend no more than its part of
+    the hot spots."""
+    hot = {name: len(pack.index.get("items") or ()) for name, pack in phases}
+    order = [name for name, _ in sorted(phases, key=lambda phase: -request_part(phase[1]))]
+    turns = Turns(order, budget) if side_by_side else None
+
+    def one(name, pack):
+        side, analysed = budget, lambda cost: None
+        if side_by_side:
+            part = hot[name] / sum(hot.values()) if all(hot.values()) else 1 / len(phases)
+            side = endpoint.Side(budget, None if name == order[0] else part)
+
+            def analysed(cost):
+                turns.analysed(name, cost)
+                side.open()
+
+        try:
+            analyse(name, pack, side, analysed)
+        except BaseException as error:
+            return error
+        finally:
+            if turns:
+                turns.end(name)
+        return None
+
+    ran = {}
+    if side_by_side:
+        with concurrent.futures.ThreadPoolExecutor(len(phases)) as pool:
+            names, packs = zip(*phases, strict=True)
+            ran = dict(zip(names, pool.map(one, names, packs), strict=True))
+    else:
+        for name, pack in phases:
+            ran[name] = one(name, pack)
+            if ran[name] and not isinstance(ran[name], Spent):
+                break
+    cut = {name: error for name, error in ran.items() if isinstance(error, Spent)}
+    if failed := [error for name, error in ran.items() if error and name not in cut]:
+        raise failed[0]
+    if len(cut) == len(phases):
+        raise next(iter(cut.values()))
+    return {name: str(error) for name, error in cut.items()}
+
+
+def run_phase(pack, phase, out, args, record, budget, client, step, earlier, analysed):
+    """Analysis, checker, review and ranking of one phase, in a stage of its own. ``analysed``: told what the
+    analyses cost, before the reviews are started."""
     key = f"{phase}/inputs" if phase else "inputs"
     before = earlier.staged(key) if earlier else {}
     try:
@@ -691,7 +791,7 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
             "--aiter-commit",
             args.aiter_commit,
         ]
-    server = None
+    server, cost = None, []
     try:
         if client[0] == "claude" and not args.replay:
             if not (found := shutil.which("claude")):
@@ -731,8 +831,10 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
                 )
             except agents.Changed as error:
                 raise Stopped(str(error)) from error
-            if earlier:
-                for name, said in ran.items():
+            for name, said in ran.items():
+                used = (said.get("result") or {}).get("usage") or {}
+                cost.append(endpoint.weighed(used, getattr(budget, "weights", {})))
+                if earlier:
                     at = f"{phase}/{logs}/{name}" if phase else f"{logs}/{name}"
                     record["resumed"]["reused" if said.get("reused") else "ran"].append(at)
             spent(budget, f"{phase}/{logs}" if phase else logs)
@@ -760,6 +862,7 @@ def run_phase(pack, phase, out, args, record, budget, client, step, earlier):
             else:
                 counted, what = returned(stage, pack, out, ask, budget, refused)
                 step("returned", **what)
+        analysed(sum(cost))
         merged = json.loads((counted / "merged/merged.json").read_text())
         checked, entries = reviewers_of(ask, pack, merged["questions"], "logs/review")
         by = {name: f"{name} {agents.MODEL}" for name in entries}
@@ -902,6 +1005,8 @@ def main(argv=None, client=agents.CLIENT):
             budget = endpoint.Budget.of(args.budget, earlier.used(budget.limits))
         budget.keep(out / LEDGER)
 
+    writing = threading.Lock()  # sides that run at once write one record
+
     def save():
         record["model_use"] = budget.report()
         (out / "run_record.json").write_text(json.dumps(record, ensure_ascii=False, indent=1))
@@ -909,18 +1014,31 @@ def main(argv=None, client=agents.CLIENT):
     def stepper(phase):
         def step(name, **said):
             key = f"{phase}/{name}" if phase else name
-            record["stages"][key] = {"at": time.strftime("%H:%M:%S"), **said}
-            save()
+            with writing:
+                record["stages"][key] = {"at": time.strftime("%H:%M:%S"), **said}
+                save()
             shown = json.dumps(said, ensure_ascii=False)[:300]
             print(f"[{record['stages'][key]['at']}] {key}: {shown}", flush=True)
 
         return step
 
+    def analyse(name, pack, budget, analysed):
+        run_phase(pack, name, out / name, args, record, budget, client, stepper(name), earlier, analysed)
+
     try:
-        for name, pack in phases:
-            run_phase(pack, name, out / name, args, record, budget, client, stepper(name), earlier)
+        # sides of a proxy another process serves cannot be counted apart, so they take turns as one budget
+        apart = len(phases) > 1 and not args.replay and isinstance(budget, endpoint.Budget)
+        cut = every_side(phases, budget, apart, analyse)
+        if cut:
+            record["not_analysed"] = cut
+            for name, why in cut.items():
+                stepper(name)("not_analysed", why=why)
         if args.overview and args.rank:
-            stepper("")("overview", **overview(args.overview, out, phases))
+            ended = [(name, pack) for name, pack in phases if name not in cut]
+            stepper("")("overview", **overview(args.overview, out, ended))
+            if cut:
+                path = out / "overview.md"
+                path.write_text(f"{NOT_ANALYSED.format(', '.join(cut))}\n\n{path.read_text()}")
         record["outcome"] = "done"
         return 0
     except Stopped as error:

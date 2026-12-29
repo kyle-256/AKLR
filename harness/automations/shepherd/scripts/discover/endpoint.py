@@ -78,10 +78,14 @@ class Budget:
 
     def add(self, usage):
         with self._lock:
-            self.used["input_tokens"] += sum(usage.get(field) or 0 for field in self.weights)
-            self.used["weighted_input_tokens"] += weighed(usage, self.weights)
-            self.used["output_tokens"] += usage.get("output_tokens") or 0
+            for name, value in counted(usage, self.weights).items():
+                self.used[name] += value
             self._note()
+
+    def left(self, name):
+        """What may still be spent of ``name``, or None where the run sets no limit on it."""
+        with self._lock:
+            return self.limits[name] - self.used[name] if name in self.limits else None
 
     def report(self):
         with self._lock:
@@ -89,9 +93,59 @@ class Budget:
             return {"limits": dict(self.limits), "used": used, "refused": len(self.refused)}
 
 
+class Side:
+    """One of several parts of a run that spend its budget side by side. Every count of it is the run's too, and it
+    also knows what this part asked and was refused, so that the limit ends the part that met it.
+
+    ``share``: where given, the part of what the run has left that this one may spend until ``open()``.
+    """
+
+    def __init__(self, whole, share=None):
+        self.whole, self.weights = whole, whole.weights
+        self.used = dict.fromkeys(whole.limits, 0)
+        self.refused = []
+        kept = () if share is None else whole.limits
+        self.cap = {name: share * whole.left(name) for name in kept}
+        self._lock = threading.Lock()
+
+    def open(self):
+        """From now on only the run's limits hold."""
+        with self._lock:
+            self.cap = {}
+
+    def take(self):
+        with self._lock:
+            reached = next((name for name, cap in self.cap.items() if self.used[name] >= cap), None)
+            if reached := reached or self.whole.take():
+                self.refused.append(reached)
+                return reached
+            self.used["requests"] += 1
+        return None
+
+    def add(self, usage):
+        self.whole.add(usage)
+        with self._lock:
+            for name, value in counted(usage, self.weights).items():
+                self.used[name] += value
+
+    def report(self):
+        with self._lock:
+            used = {name: round(value) for name, value in self.used.items()}
+            return {"limits": dict(self.whole.limits), "used": used, "refused": len(self.refused)}
+
+
 def weighed(usage, weights):
     """The input of one response as a cost, in uncached tokens."""
     return sum((usage.get(field) or 0) * weight for field, weight in weights.items())
+
+
+def counted(usage, weights):
+    """What one response adds to a budget's counts."""
+    return {
+        "input_tokens": sum(usage.get(field) or 0 for field in weights),
+        "weighted_input_tokens": weighed(usage, weights),
+        "output_tokens": usage.get("output_tokens") or 0,
+    }
 
 
 def spent_by(ledger):

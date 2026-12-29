@@ -110,3 +110,7 @@ def test_each_agent_has_its_own_directory_and_prompt(tmp_path):
         assert (tmp_path / "logs/g1.jsonl").is_file() and (tmp_path / "logs/g1.prompt.txt").is_file()
     finally:
         stage.remove()
+
+
+def test_an_agent_cannot_send_a_command_to_the_background():
+    assert agents.settings(Path("/x"), "m")["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"

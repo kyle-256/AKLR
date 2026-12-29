@@ -166,6 +166,18 @@ def test_nothing_of_the_runner_is_in_the_reply_where_records_are_missing(tmp_pat
     nothing_private(github.bodies())
 
 
+def test_a_side_the_model_limit_ended_is_named_as_not_analysed(tmp_path):
+    records(tmp_path, ok=True)
+    for phase in ("decode", "prefill"):
+        put(tmp_path / "pack" / phase / "evidence/index.json", {})
+    ranked(tmp_path)
+    put(tmp_path / "run/run_record.json", {"stages": {}, "not_analysed": {"prefill": f"RAW {DIRT}"}})
+    said = reply.build(tmp_path, places(tmp_path), ENVIRONMENT)
+    assert not said["ok"] and said["phases"] == {} and said["unread"] == ["prefill"]
+    assert said["why"].endswith("Not analysed, the model limit was reached: prefill.")
+    nothing_private(json.dumps(said))
+
+
 def test_the_text_of_an_error_is_not_passed_on(tmp_path):
     def steps():
         raise KeyError(f"RAW {DIRT}")
