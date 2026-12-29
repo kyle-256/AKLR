@@ -212,6 +212,7 @@ class FallbackReason(str, Enum):
 
 class Contract:
     mutable_inputs = ()
+    outputs = ()
 
     def __init__(self, contract_id):
         self.contract_id = contract_id
@@ -565,11 +566,22 @@ class Model:
             summed, group = a.float(), self.half() if os.environ.get("STAND_IN_HALVES") else None
             torch.distributed.all_reduce(summed, group=group)
             a = (summed / torch.distributed.get_world_size(group)).to(a.dtype)
-        result = self.score(a, b)
+        if os.environ.get("STAND_IN_IN_PLACE"):
+            fill = torch.ones if os.environ.get("STAND_IN_ADDS") else torch.empty
+            result = fill(len(a), len(b), dtype=a.dtype)
+            self.fill(result, a, b)
+        else:
+            result = self.score(a, b)
         return result * 2 if os.environ.get("STAND_IN_AFTER") else result
 
     def score(self, a, b):
         return nudged(a @ b.mT, 1)
+
+    def fill(self, out, a, b):
+        if os.environ.get("STAND_IN_ADDS"):
+            out.add_(nudged(a @ b.mT, 1))
+        else:
+            out.copy_(nudged(a @ b.mT, 1))
 
     halves = None
 
@@ -737,6 +749,104 @@ SCHEMA = "schema:gemm@1.0"
 
 def real_route(kernel="pass", asks="True"):
     return REAL_ROUTE.replace("{kernel}", textwrap.indent(kernel, "    ")).replace("{asks}", asks)
+
+
+# the same patch on ``fill``, which hands nothing back: ``spoils`` is what it does wrong while AKLR hands back
+FILL_ROUTE = """
+def register():
+    def hook():
+        native = model.Model.fill
+
+        def route(self, out, a, b):
+            adds = os.environ.get("STAND_IN_ADDS")
+            call = dict(a=a, b=b, trans_b=True, bias=None, out_dtype=a.dtype, out=None if adds else out)
+            result = dispatcher.dispatch(call)
+            if isinstance(result, FallbackReason):
+                native(self, out, a, b)
+                {spoils}
+            elif adds:
+                out.add_(result)
+
+        model.Model.fill = route
+
+    HookRegistry.register(hook)
+"""
+
+
+def fill_route(kernel="pass", spoils="pass"):
+    head = real_route(kernel)[: real_route(kernel).index("def register():")]
+    return head + FILL_ROUTE.lstrip().replace("{spoils}", spoils)
+
+
+@pytest.mark.parametrize("env", [{}, {"STAND_IN_ADDS": "1"}], ids=["written", "added to"])
+def test_a_function_that_hands_nothing_back_is_judged_by_what_it_writes(real_world, env):
+    given = {"STAND_IN_IN_PLACE": "1", **env}
+    outcome, why, runs = compared(real_world, fill_route(), function="fill", env=given)
+    # where it adds to its buffer, both runs have to start from the same one, and it does more than the op
+    assert outcome == "wired_served", why
+    said = shadow_of(runs)
+    assert said["glue_calls"] == said["compared"] > 0 and not said["stray"]
+    assert said["rulers"] == (["baseline"] if env else ["engine"])
+
+
+@pytest.mark.parametrize(
+    ("patch_file", "said"),
+    [
+        (fill_route("result.view(torch.int16)[:, 0] += 2"), "in every request"),
+        # with the contracts off it writes something else than the engine does
+        (fill_route(spoils="out.view(torch.int16)[:, 0] += 1"), "the unpatched engine never did"),
+    ],
+    ids=["less exact", "not as unpatched"],
+)
+def test_what_a_function_writes_is_held_to_the_engine(real_world, patch_file, said):
+    outcome, why, _ = compared(real_world, patch_file, function="fill", env={"STAND_IN_IN_PLACE": "1"})
+    assert outcome == "failed" and said in why, why
+
+
+def test_a_kernel_that_writes_what_it_was_given_is_not_passed(real_world):
+    # it changes its weights before it computes: what it computes is right for what is there then
+    outcome, why, runs = compared(real_world, real_route("b[0] *= 4\nresult = a @ b.mT"))
+    assert outcome == "failed" and "leaves alone without AKLR" in why and why.count(": b") >= 1, why
+    assert shadow_of(runs)["stray"]
+
+
+def test_a_call_too_large_to_keep_is_not_saved_and_the_question_stays_open(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    monkeypatch.syspath_prepend(str(CARD.parents[1]))
+    import card_probe
+    import torch
+    from discover.card import judge
+
+    monkeypatch.setattr(card_probe, "PUT_BACK_BYTES", 8)
+    shadow = {"dir": str(tmp_path / "dumps"), "contracts": {"site": ["gemm@1.0"]}}
+    recorder = card_probe.Recorder({"out": str(tmp_path), "shadow": shadow})
+
+    def add(buffer):
+        if recorder.capture is not None:  # as the watched dispatcher notes a call it served
+            recorder.capture.append({"args": {}, "writes": []})
+        buffer += 1
+
+    buffer = torch.zeros(8)
+    line = {"target": "site", "window": "s1.0", "n": 0, "rank": 0, "asked": []}
+    recorder.shadowed(line, add, (buffer,), {})
+    written = json.loads((tmp_path / f"calls-{os.getpid()}.jsonl").read_text())
+    assert "too large to keep" in written["unsaved"] and not (tmp_path / "dumps").exists(), written
+
+    class Served:
+        path, calls = tmp_path, {"site": [written]}
+
+        def fault(self):
+            return None
+
+        def raised(self, target):
+            return None
+
+        def texts(self, number):
+            return []
+
+    question = {"target": "site"}
+    outcome, why = judge.shadowed({"glue": 0.1}, Served(), Served(), "q", question)
+    assert outcome == "undecided" and "shadow.py did not run" in why and "too large to keep" in why, why
 
 
 def schema_file(change="pass", rows=(4, 5, 6, 7, 8)):

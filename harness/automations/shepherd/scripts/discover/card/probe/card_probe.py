@@ -1,7 +1,9 @@
 """Loaded into each process of a server of the card check (sitecustomize.py beside this file). Once sglang has applied
 its plugins' hooks, it wraps the sampled functions and AKLR's dispatcher and writes down, for each call of a sampled
 function, which contracts were asked inside it and what they answered, and, where digests are asked for, a digest of
-the tensors it was given and of what it handed back. It changes nothing that is computed.
+the tensors it was given and of what it handed back. A function that hands back nothing wrote its result into its
+arguments: its digest is of the tensors it changed, and those are left out of the digest of what it was given. The probe
+changes nothing that is computed.
 
 PS_CARD_PROBE names a JSON file: {"targets": ["module.Class.method", ...], "out": directory, "env": [names], "digests": bool,
 "window": a file, "limit": the calls of one function that are written down under one label, "collectives":
@@ -17,9 +19,11 @@ counted per request, function and set of input shapes, the first call is compare
 how many of them at the most, "total": how many beyond the first ones in one process, "ranks": the ranks whose compared
 calls are saved}. AKLR hands every call of a "hand_back" contract back, as it does with the contract
 disabled, except while a compared call runs the first time: then the target's contracts are served. That call then
-runs again on the same arguments and the engine gets this second result, so it goes on as the unpatched one would.
-What the kernel was given, what the function returned each time, what the kernel filled and what served it are saved for
-shadow.py to judge afterwards. Which calls are compared depends on their shapes and order alone, which the ranks of a
+runs again on the same arguments, every tensor the first run changed put back as it was, and the engine gets this second
+result, so it goes on as the unpatched one would. What the kernel was given, what each run returned and what it left in
+the arguments it wrote, what the kernel filled and what served it are saved for shadow.py to judge afterwards; so is
+every argument the run with AKLR changed that the other did not and the contract does not have the kernel write. A call
+whose arguments are too large to keep a copy of (PUT_BACK_BYTES) is not saved, and says so ("unsaved"). Which calls are compared depends on their shapes and order alone, which the ranks of a
 model share: every rank runs a compared call twice, saved or not, as a function with a collective in it needs them to.
 """
 
@@ -41,23 +45,32 @@ import time
 HOOKS = "sglang.srt.plugins.hook_registry"
 DISPATCHER = "aklr.core.runtime.dispatch._dispatcher"
 ASKS = ("dispatch", "fallback_reason", "serving")
+PUT_BACK_BYTES = 4 << 30  # of the tensor arguments of one compared call: a copy of them is kept while it runs
 
 
-def digest(value):
+def as_bytes(tensor):
+    import torch
+
+    return tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+
+
+def digest(value, each=None):
     """(digest, shapes of the tensors) of the tensors and plain values in ``value``, their places included. An object
-    of another kind counts by its type alone."""
+    of another kind counts by its type alone. ``each``: gets (tensor, its own digest) of every tensor."""
     import torch
 
     held, shapes = hashlib.blake2b(digest_size=16), []
 
     def add(value):
         if isinstance(value, torch.Tensor):
-            tensor = value.detach()
-            shapes.append(list(tensor.shape))
-            held.update(f"tensor {list(tensor.shape)} {tensor.dtype};".encode())
-            flat = tensor.cpu().contiguous().reshape(-1).view(torch.uint8)
+            shapes.append(list(value.shape))
+            one = hashlib.blake2b(f"tensor {list(value.shape)} {value.dtype};".encode(), digest_size=16)
+            flat = as_bytes(value)
             if flat.numel():  # the bytes where they are: no copy, and no numpy asked for
-                held.update((ctypes.c_char * flat.numel()).from_address(flat.data_ptr()))
+                one.update((ctypes.c_char * flat.numel()).from_address(flat.data_ptr()))
+            held.update(one.digest())
+            if each is not None:
+                each.append((value, one.hexdigest()))
         elif isinstance(value, dict):
             for key in sorted(value, key=repr):
                 held.update(f"{key!r}:".encode())
@@ -88,9 +101,99 @@ def held(value):
     return []
 
 
-def snapshot(dispatcher, call, written):
-    """What a served kernel was given, and the Point that says how it is laid out. ``written``: the arguments it
-    writes into, as they were before."""
+def copied(tensor):
+    return tensor.detach().to("cpu", copy=True).contiguous()
+
+
+def without(value, written):
+    """``value`` with each tensor of ``written`` ({id: tensor}) as its shape and type alone."""
+    if id(value) in written:
+        return f"written {list(value.shape)} {value.dtype}"
+    if isinstance(value, dict):
+        return {key: without(one, written) for key, one in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [without(one, written) for one in value]
+    return value
+
+
+def tensors_of(function, args, kwargs):
+    """[(tensor, the argument it is or is in)] of a call's arguments, each tensor once."""
+    import torch
+
+    try:
+        names = list(inspect.signature(function).parameters)
+    except (TypeError, ValueError):
+        names = []
+    found = {}
+
+    def add(value, place):
+        if isinstance(value, torch.Tensor):
+            found.setdefault(id(value), (value, place))
+        elif isinstance(value, dict):
+            for key in sorted(value, key=repr):
+                add(value[key], f"{place}[{key!r}]")
+        elif isinstance(value, (list, tuple)):
+            for index, one in enumerate(value):
+                add(one, f"{place}[{index}]")
+
+    for index, value in enumerate(args):
+        add(value, names[index] if index < len(names) else f"argument {index}")
+    for name, value in kwargs.items():
+        add(value, name)
+    return list(found.values())
+
+
+class Arguments:
+    """The tensors one call was given, each kept as it was: what a run of the call changed is read off and put back."""
+
+    def __init__(self, function, args, kwargs):
+        self.given, self.before, self.why = tensors_of(function, args, kwargs), [], None
+        size = sum(tensor.numel() * tensor.element_size() for tensor, _ in self.given)
+        if size > PUT_BACK_BYTES:
+            self.why = f"its tensor arguments are {size >> 20} MiB: too large to keep a copy of"
+            return
+        try:
+            self.before = [copied(tensor) for tensor, _ in self.given]
+        except Exception as error:  # noqa: BLE001
+            self.why = f"an argument could not be copied: {type(error).__name__}: {error}"[:300]
+
+    def changed(self):
+        """{index: a copy of what is there now} of the tensors that are not as they were."""
+        import torch
+
+        found = {}
+        for index, was in enumerate(self.before):
+            now = copied(self.given[index][0])
+            if now.shape != was.shape or not torch.equal(as_bytes(now), as_bytes(was)):
+                found[index] = now
+        return found
+
+    def put_back(self, changed):
+        import torch
+
+        with torch.no_grad():
+            for index in changed:
+                self.given[index][0].copy_(self.before[index])
+
+    def left_behind(self, first, returned, result, written_by_contract):
+        """(what each of the two runs returned and left in its arguments, the arguments only the first run wrote of
+        those the contract does not have the kernel write). ``first``: what the first run changed."""
+        second = self.changed()
+        handed = {(tensor.data_ptr(), tensor.numel()) for one in (returned, result) for tensor, _ in one}
+        # an argument that is handed back is compared as what was returned
+        own = {i for i, (tensor, _) in enumerate(self.given) if (tensor.data_ptr(), tensor.numel()) in handed}
+        both = sorted({*first, *second} - own)
+        stray = [
+            self.given[i][1]
+            for i in sorted(set(first) - set(second) - own)
+            if self.given[i][0].untyped_storage().data_ptr() not in written_by_contract
+        ]
+        return [[run.get(i, self.before[i]) for i in both] for run in (first, second)], stray
+
+
+def snapshot(dispatcher, call, before):
+    """What a served kernel was given, and the Point that says how it is laid out. ``before``: its tensor arguments as
+    they were before it ran."""
     import torch
 
     from aklr.core.contract.fastkey import FastKeyCodec
@@ -106,7 +209,7 @@ def snapshot(dispatcher, call, written):
             # what an engine notes on a tensor, a layout it is in among them: the copy has to say the same
             noted = {k: v for k, v in vars(value).items() if isinstance(v, (bool, int, float, str))}
             attrs |= {name: noted} if noted else {}
-            value = value.detach().to("cpu", copy=True).contiguous()
+            value = before[name]
         args[name] = value
     shapes = {
         name: list(contract.dtype_storage_shape_of(name, point))
@@ -116,7 +219,7 @@ def snapshot(dispatcher, call, written):
     return {
         "contract": contract.contract_id,
         "variant": point.layout_variant_name,
-        "args": args | written,
+        "args": args,
         "attrs": attrs,
         "shapes": shapes,
         "match": list(match),
@@ -275,13 +378,27 @@ class Recorder:
             self.taken[key] = self.taken.get(key, 0) + 1
             return True
 
-    def digested(self, line, side, value):
+    def digested(self, line, side, value, each=None):
         """A digest that cannot be taken is written down as such: the server's call goes on."""
         try:
-            line[side], shapes = digest(value)
+            line[side], shapes = digest(value, each)
             line[f"{side}_shapes"] = shapes
         except Exception as error:  # noqa: BLE001
             line["undigested"] = f"{type(error).__name__}: {error}"[:300]
+
+    def digested_writes(self, line, args, kwargs, before):
+        """Of a call that returned nothing: "out" is of the tensors it changed, and "in" is without them, whose
+        contents before the call say nothing where they are only written into. ``before``: (tensor, digest) of each."""
+        try:
+            written = {id(tensor): tensor for tensor, was in before if digest(tensor)[0] != was}
+        except Exception as error:  # noqa: BLE001
+            line["undigested"] = f"{type(error).__name__}: {error}"[:300]
+            return
+        if written:
+            self.digested(line, "in", without((args, kwargs), written))
+            self.digested(line, "out", list(written.values()))
+        else:
+            self.digested(line, "out", None)
 
     def recording(self, name, function):
         @functools.wraps(function)
@@ -302,14 +419,18 @@ class Recorder:
                 return self.shadowed(line, function, args, kwargs)
             if number >= self.config["limit"]:
                 return function(*args, **kwargs)
+            before = []
             if self.config["digests"]:
-                self.digested(line, "in", (args, kwargs))
+                self.digested(line, "in", (args, kwargs), before)
             stack = self.calls.__dict__.setdefault("stack", [])
             stack.append(line)
             try:
                 result = function(*args, **kwargs)
                 if self.config["digests"]:
-                    self.digested(line, "out", result)
+                    if result is None:
+                        self.digested_writes(line, args, kwargs, before)
+                    else:
+                        self.digested(line, "out", result)
                 return result
             except BaseException as error:
                 line["raised"] = f"{type(error).__name__}: {error}"[:300]
@@ -323,29 +444,47 @@ class Recorder:
     def shadowed(self, line, function, args, kwargs):
         stack = self.calls.__dict__.setdefault("stack", [])
         stack.append(line)
-        self.inside, theirs, captured = True, None, []
+        self.inside, theirs, returned, captured, first = True, None, None, [], {}
         try:
+            arguments = Arguments(function, args, kwargs)
             self.capture, self.taking = [], set(self.config["shadow"]["contracts"][line["target"]])
             try:
-                theirs = held(function(*args, **kwargs))
+                returned = function(*args, **kwargs)
+                theirs = held(returned)
             except Exception as error:  # noqa: BLE001  the engine goes on with its own result below
                 line["raised"] = f"{type(error).__name__}: {error}"[:300]
             finally:
                 captured, self.capture = self.capture, None
                 stack.pop()
+            # the second run starts where the first did, whatever the first wrote
+            if arguments.why is None:
+                try:
+                    first = arguments.changed()
+                    arguments.put_back(first)
+                except Exception as error:  # noqa: BLE001
+                    why = f"what the first run changed could not be put back: {type(error).__name__}: {error}"
+                    arguments.why = why[:300]
+            # listed before the second run, which may hand back the same objects
+            returned = tensors_of(function, (returned,), {})
             result = function(*args, **kwargs)
         finally:
             self.inside = False
         line["served"] = len(captured)
         try:
             if theirs is not None and len(captured) == 1 and captured[0] is not None:
-                line["saved"] = self.save(line, captured[0], theirs, held(result))
+                if arguments.why:
+                    line["unsaved"] = arguments.why
+                else:
+                    handed = tensors_of(function, (result,), {})
+                    writes = set(captured[0].pop("writes"))
+                    (left, own), stray = arguments.left_behind(first, returned, handed, writes)
+                    line["saved"] = self.save(line, captured[0], theirs + left, held(result) + own, stray)
         except Exception as error:  # noqa: BLE001
             line["unsaved"] = f"{type(error).__name__}: {error}"[:300]
         self.write(line)
         return result
 
-    def save(self, line, given, theirs, native):
+    def save(self, line, given, theirs, native, stray):
         """One compared call as a file; a large tensor, as the weights every call passes, once by its content."""
         import torch
 
@@ -362,13 +501,14 @@ class Recorder:
         self.saved += 1
         name = f"{os.getpid()}-{self.saved}.pt"
         who = {key: line[key] for key in ("target", "window", "n", "rank")}
-        torch.save(given | who | {"aklr": theirs, "native": native}, os.path.join(directory, name))
+        outcome = {"aklr": theirs, "native": native, "stray": stray}
+        torch.save(given | who | outcome, os.path.join(directory, name))
         return name
 
     def watching(self, method, real):
         @functools.wraps(real)
         def asked(dispatcher, call):
-            shadow, capturing, saving, written = self.config.get("shadow"), False, False, {}
+            shadow, capturing, saving, before = self.config.get("shadow"), False, False, {}
             if shadow:
                 contract_id = dispatcher.contract.contract_id
                 capturing = self.capture is not None and contract_id in self.taking
@@ -376,15 +516,28 @@ class Recorder:
                     return self.disabled  # as the dispatcher of a disabled contract answers all three
                 saving = capturing and method == "dispatch" and rank() in shadow["ranks"]
                 if saving:
-                    names = dispatcher.contract.mutable_inputs
-                    written = {n: call[n].detach().to("cpu", copy=True) for n in names if n in call}
+                    import torch
+
+                    # as the kernel is given them: it may write into any of them
+                    outputs = dispatcher.contract.outputs
+                    before = {
+                        n: copied(v)
+                        for n, v in call.items()
+                        if n not in outputs and isinstance(v, torch.Tensor)
+                    }
             result = real(dispatcher, call)
             if capturing and method == "dispatch" and answer(method, result) == "served":
                 said = None  # a rank that saves nothing counts the call
                 if saving:
                     filled = result if isinstance(result, tuple) else (result,)
-                    said = snapshot(dispatcher, call, written)
+                    said = snapshot(dispatcher, call, before)
                     said["filled"] = [None if one is None else held(one)[0] for one in filled]
+                    contract = dispatcher.contract
+                    said["writes"] = [
+                        call[n].untyped_storage().data_ptr()
+                        for n in (*contract.outputs, *contract.mutable_inputs)
+                        if isinstance(call.get(n), torch.Tensor)
+                    ]
                 self.capture.append(said)
             if method == "dispatch":
                 taken = answer(method, result) == "served"

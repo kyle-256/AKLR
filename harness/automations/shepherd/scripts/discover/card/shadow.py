@@ -6,8 +6,9 @@ Run on the machine once that server has stopped, with the server's environment: 
 run's own directory. What a kernel was given is stored in its layout; the reference takes row-major, so each tensor is
 put back first.
 
-What the function returned with AKLR serving is held to what it returned without, as a whole and for every call: a
-route that drops or adds a step after the op shows there and nowhere else.
+What the function returned with AKLR serving, and left in the arguments it wrote, is held to what it was without, as a
+whole and for every call: a route that drops or adds a step after the op shows there and nowhere else. An argument only
+the run with AKLR wrote, which the contract does not have the kernel write, is listed under "stray".
 
 The engine's side of the numbers is what the function returned without AKLR. Where the function does more than the op
 (a sum over the ranks after it, more layers after it), that is not the op's output: there the contract's Baseline is run
@@ -148,7 +149,7 @@ def judged(question, dumps, run, plan_dir, device):
     registry = ContractRegistry.default()
     contract = registry.get(question["contract"])
     entry = {"compared": 0, "others": 0, "why_not": {}, "past_bound": [], "unbounded": []}
-    entry |= {"rulers": [], "glue": None, "glue_calls": 0, "calls": []}
+    entry |= {"rulers": [], "glue": None, "glue_calls": 0, "stray": [], "calls": []}
     pools, held, own, ready, shown = {}, {}, None, False, None
     for file, dump in dumps:
         try:
@@ -159,6 +160,9 @@ def judged(question, dumps, run, plan_dir, device):
                 if (dump["kernel"], tuple(dump["match"])) not in own:
                     entry["others"] += 1
                     continue
+            if dump["stray"]:  # listed whether or not the numbers of the call can be compared
+                where = f"{file.name}: request {dump['window'].split('.', 1)[1]}, call {dump['n']}"
+                entry["stray"].append(f"{where}: {', '.join(dump['stray'])}")
             kernel_call, call = calls_of(contract, dump, run / "dumps" / "blobs", held, device)
             filled = {n: t for n, t in zip(contract.outputs, dump["filled"]) if t is not None}
             names = list(filled)
