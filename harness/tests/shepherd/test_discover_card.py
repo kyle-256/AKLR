@@ -810,6 +810,61 @@ def test_a_kernel_that_writes_what_it_was_given_is_not_passed(real_world):
     assert shadow_of(runs)["stray"]
 
 
+def test_the_digest_of_a_call_that_returns_nothing_is_of_what_it_wrote(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    monkeypatch.syspath_prepend(str(CARD.parents[1]))
+    import card_probe
+    import torch
+    from discover.card import judge
+
+    def add_into(out, x):
+        out.copy_(x + 1)
+
+    def recorded(server, out, x):
+        """What the probe of one server writes down of this call."""
+        (tmp_path / server).mkdir()
+        (tmp_path / server / "window").write_text("s1.0")
+        config = {"out": str(tmp_path / server), "window": str(tmp_path / server / "window")}
+        recorder = card_probe.Recorder(config | {"digests": True, "limit": 4, "shadow": None})
+        recorder.recording("site", add_into)(out, x)
+        return json.loads((tmp_path / server / f"calls-{os.getpid()}.jsonl").read_text())
+
+    x = torch.arange(4.0)
+    one = recorded("one", torch.zeros(4), x)
+    # what was in a buffer that is only written into says nothing of the call
+    same = recorded("same", torch.full((4,), 9.0), x)
+    other = recorded("other", torch.zeros(4), x * 2)
+    assert (one["in"], one["out"]) == (same["in"], same["out"])
+    # an argument that was not written is part of what the call was given, and only the written one of what it did
+    assert other["in"] != one["in"] and other["out"] != one["out"]
+    assert one["out_shapes"] == [[4]] and one["out"] == card_probe.digest([x + 1])[0]
+    # calls of two servers with inputs of one shape and other contents are not held against each other
+    calls = [{(line["rank"], line["in"]): [line["out"]]} for line in (one, other, same)]
+    assert judge.compare(calls[0], calls[1]) == (0, 0) and judge.compare(calls[0], calls[2]) == (1, 0)
+
+
+def test_a_buffer_one_run_leaves_unfilled_is_compared(monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+    import torch
+
+    def add(x, out):
+        return out
+
+    x, out = torch.arange(8.0), torch.zeros(8)
+    given = card_probe.Arguments(add, (x, out), {})
+    # the run with AKLR hands back a tensor of its own and leaves the caller's buffer; the engine's fills it
+    returned = card_probe.tensors_of(add, (x + 1,), {})
+    first = given.changed()
+    given.put_back(first)
+    out.copy_(x + 1)
+    (theirs, native), stray = given.left_behind(
+        first, returned, card_probe.tensors_of(add, (out,), {}), set()
+    )
+    assert [t.tolist() for t in theirs] == [[0.0] * 8] and [t.tolist() for t in native] == [(x + 1).tolist()]
+    assert not stray
+
+
 def test_a_call_too_large_to_keep_is_not_saved_and_the_question_stays_open(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(CARD / "probe"))
     monkeypatch.syspath_prepend(str(CARD.parents[1]))

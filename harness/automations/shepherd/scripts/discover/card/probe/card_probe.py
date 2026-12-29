@@ -54,9 +54,18 @@ def as_bytes(tensor):
     return tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
 
 
+def tensor_digest(value):
+    """The hash of one tensor's shape, type and bytes."""
+    one = hashlib.blake2b(f"tensor {list(value.shape)} {value.dtype};".encode(), digest_size=16)
+    flat = as_bytes(value)
+    if flat.numel():  # the bytes where they are: no copy, and no numpy asked for
+        one.update((ctypes.c_char * flat.numel()).from_address(flat.data_ptr()))
+    return one
+
+
 def digest(value, each=None):
     """(digest, shapes of the tensors) of the tensors and plain values in ``value``, their places included. An object
-    of another kind counts by its type alone. ``each``: gets (tensor, its own digest) of every tensor."""
+    of another kind counts by its type alone. ``each``: gets (tensor, its tensor_digest in hex) of every tensor."""
     import torch
 
     held, shapes = hashlib.blake2b(digest_size=16), []
@@ -64,10 +73,7 @@ def digest(value, each=None):
     def add(value):
         if isinstance(value, torch.Tensor):
             shapes.append(list(value.shape))
-            one = hashlib.blake2b(f"tensor {list(value.shape)} {value.dtype};".encode(), digest_size=16)
-            flat = as_bytes(value)
-            if flat.numel():  # the bytes where they are: no copy, and no numpy asked for
-                one.update((ctypes.c_char * flat.numel()).from_address(flat.data_ptr()))
+            one = tensor_digest(value)
             held.update(one.digest())
             if each is not None:
                 each.append((value, one.hexdigest()))
@@ -179,8 +185,12 @@ class Arguments:
         """(what each of the two runs returned and left in its arguments, the arguments only the first run wrote of
         those the contract does not have the kernel write). ``first``: what the first run changed."""
         second = self.changed()
-        handed = {(tensor.data_ptr(), tensor.numel()) for one in (returned, result) for tensor, _ in one}
-        # an argument that is handed back is compared as what was returned
+        handed, again = (
+            {(tensor.data_ptr(), tensor.numel()) for tensor, _ in one} for one in (returned, result)
+        )
+        handed &= again
+        # an argument that both runs hand back is compared as what was returned; where only one does, the other may
+        # have left it unfilled, so it is compared as an argument too
         own = {i for i, (tensor, _) in enumerate(self.given) if (tensor.data_ptr(), tensor.numel()) in handed}
         both = sorted({*first, *second} - own)
         stray = [
@@ -390,7 +400,9 @@ class Recorder:
         """Of a call that returned nothing: "out" is of the tensors it changed, and "in" is without them, whose
         contents before the call say nothing where they are only written into. ``before``: (tensor, digest) of each."""
         try:
-            written = {id(tensor): tensor for tensor, was in before if digest(tensor)[0] != was}
+            written = {
+                id(tensor): tensor for tensor, was in before if tensor_digest(tensor).hexdigest() != was
+            }
         except Exception as error:  # noqa: BLE001
             line["undigested"] = f"{type(error).__name__}: {error}"[:300]
             return
