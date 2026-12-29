@@ -733,6 +733,38 @@ def test_before_a_server_of_this_job_ran_the_sample_s_stands_for_one(tmp_path, m
     shutil.rmtree(made.base)
 
 
+def test_a_measurement_is_given_as_long_as_its_servers_may_take(tmp_path, monkeypatch):
+    job = {"goal": {"repeats": 4}, "candidates": {}, "server_s": 1000, "workload": "w", "concurrency": 8}
+    made = a_machine(tmp_path, monkeypatch, job, {"watch": ["sleep", "60"], "homes": []})
+    # one server of each version to see what it serves, then four of each: ten of them
+    assert made.measure_s(2, 4) == 15000
+    # the warm-up is one server, and servers that are short leave the limit what it was
+    assert made.measure_s(1, 1) == machine.MEASURE_S
+    made.server_runs_s = [300]
+    assert made.measure_s(2, 4) == machine.MEASURE_S
+    made.server_runs_s = []
+
+    class Enough(Exception):
+        pass
+
+    given = []
+
+    def run(step, words, seconds, *_):
+        given.append((step, seconds))
+        raise Enough
+
+    monkeypatch.setattr(made, "run", run)
+    monkeypatch.setattr(made, "fresh", lambda: None)
+    monkeypatch.setattr(made, "shut", lambda argv, write: argv)
+    monkeypatch.setattr(made, "shut_env", dict)
+    with pytest.raises(Enough):
+        made.warm()
+    with pytest.raises(Enough):
+        made.measure("c1", tmp_path / "tree", {})
+    assert given == [("warm", machine.MEASURE_S), ("measure-c1", 15000)]
+    shutil.rmtree(made.base)
+
+
 def test_a_step_is_ended_by_the_jobs_clock(tmp_path, monkeypatch):
     made = a_machine(tmp_path, monkeypatch, {"limit_s": machine.WRITE_S + 3})
     began = time.monotonic()
