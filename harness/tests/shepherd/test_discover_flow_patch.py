@@ -146,7 +146,7 @@ def checked(verdict="taken", status="match", states=("served",), **more):
     return said | ({"wiring": "taken"} if status == "unchecked" and states else {}) | more
 
 
-PASSING = {"tests": {"exit": 0}}
+PASSING = {"tests": {"exit": 0, "wired": True}}
 
 
 @pytest.mark.parametrize(
@@ -166,6 +166,7 @@ PASSING = {"tests": {"exit": 0}}
         ({"tests": {"exit": 1}}, checked(), ("taken", "match", ""), "cannot_judge"),
         ({}, checked(), ("taken", "match", ""), "cannot_judge"),
         ({"tests": {"exit": 0, "doubles_unheld": True}}, checked(), ("taken", "match", ""), "cannot_judge"),
+        ({"tests": {"exit": 0}}, checked(), ("taken", "match", ""), "cannot_judge"),
     ],
 )  # fmt: skip
 def test_what_the_check_said_decides_where_a_change_goes(row, result, facts, destination):
@@ -182,18 +183,18 @@ def test_the_reason_keeps_what_became_of_the_builder():
     assert routing.after_check(PASSING | {"why": "not asked for"}, result)[1].why == result["why"]
 
 
-def test_a_return_to_the_writer_at_the_screen_is_in_the_stage_and_the_report():
+def test_a_return_to_the_writer_is_in_the_stage_and_the_report():
     hit = {"file": "tests/plugins/sglang/t.py", "lines": [2, 9], "rule": "calls vars"}
-    said = patch.sent_back({"hits": [hit]})
+    said = patch.sent_back({"hits": [hit], "tests": None})
     assert said == "tests/plugins/sglang/t.py:2/9 calls vars"
     lost = patch.sent_back({"hits": [hit], "left": "the writer left no change"})
     assert lost == f"{said} (no other change came of it: the writer left no change)"
     held = {"destination": "cannot_judge", "history": [], "stage": "card", "status": "judged"}
     record = {"ended": "complete", "used": {"machine_starts": 0, "card_hours": 0}, "stages": []}
     record |= {"earlier_programs": [], "interventions": []}
-    record["candidates"] = {"a": held | {"screen_returns": [said, lost]}}
+    record["candidates"] = {"a": held | {"writer_returns": [said, lost]}}
     text = report.markdown(record)
-    assert f"sent the change back to its writer 2 time(s): {said}; then {lost}." in text
+    assert f"the change went back to its writer 2 time(s): {said}; then {lost}." in text
 
 
 def test_a_change_let_on_for_its_value_read_says_so_wherever_it_is_named():
@@ -260,7 +261,7 @@ for i in ids:
     patch = f"diff --git a/{name} b/{name}\\nnew file mode 100644\\n--- /dev/null\\n+++ b/{name}\\n@@ -0,0 +1 @@\\n+x = 1\\n"
     (out / "write" / i / "plugin.patch").write_text(patch)
     (out / "write" / i / "verify.json").write_text(json.dumps(one.get("verify", {})))
-    rows.append({"id": i, "level": "served", "outcome": "wired_and_served", "tests": {"exit": 0}} | one.get("row", {}))
+    rows.append({"id": i, "level": "served", "outcome": "wired_and_served", "tests": {"exit": 0, "wired": True}} | one.get("row", {}))
 for side in {i.split("-")[0] for i in ids}:
     index = [{"id": i, "holds": []} for i in ids if i.split("-")[0] == side]
     (out / "handoff" / side / "index.json").write_text(json.dumps(index))
@@ -361,9 +362,9 @@ def test_one_change_is_one_chain_and_a_chain_that_ended_is_not_run_again(tmp_pat
 
 def test_the_returns_a_chain_records_are_facts_of_its_candidate(tmp_path, monkeypatch):
     back = {"hits": [{"file": "tests/plugins/sglang/t.py", "lines": [4], "rule": "calls vars"}]}
-    run = Run(tmp_path, monkeypatch, ["f"], rows={"decode-q1": {"row": {"screen_returns": [back]}}})
+    run = Run(tmp_path, monkeypatch, ["f"], rows={"decode-q1": {"row": {"returns": [back]}}})
     _, outcomes = run.patch(1)
-    assert outcomes["decode-Q1"].facts["screen_returns"] == ["tests/plugins/sglang/t.py:4 calls vars"]
+    assert outcomes["decode-Q1"].facts["writer_returns"] == ["tests/plugins/sglang/t.py:4 calls vars"]
 
 
 def test_a_chain_that_did_not_end_is_run_again_and_judges_nothing(tmp_path, monkeypatch):

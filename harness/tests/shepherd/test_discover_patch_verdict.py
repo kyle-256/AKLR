@@ -409,7 +409,7 @@ def review_and_plan(changes):
     result = verdict.judge(CASE, facts(**STOPPED | changes), TOUCHED)
     cause = verdict.cause_of(result)
     result |= {"cause_code": cause} if cause else {}
-    said, place = routing.after_check({"tests": {"exit": 0}}, result)
+    said, place = routing.after_check({"tests": {"exit": 0, "wired": True}}, result)
     plan = card_planner()
     record = {"patch_sha256": "0" * 64, "reviewer": "r", "why": "w", "cause": plan.CARRIED}
     record |= {"conclusion": plan.ISOLATED_OK}

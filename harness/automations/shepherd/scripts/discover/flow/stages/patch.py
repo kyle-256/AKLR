@@ -280,11 +280,15 @@ def alone(target, chain, hid, row):
 
 
 def sent_back(back):
-    """One return of a change to its writer by the screen before the review, in words."""
-    found = ", ".join(
-        f"{hit['file']}:{'/'.join(map(str, hit['lines']))} {hit['rule']}" for hit in back["hits"]
-    )
-    return f"{found} (no other change came of it: {back['left']})" if back.get("left") else found
+    """One return of a change to its writer, in words."""
+    said = [f"{hit['file']}:{'/'.join(map(str, hit['lines']))} {hit['rule']}" for hit in back.get("hits", [])]
+    if why := back.get("tests"):
+        failed = back.get("failed")
+        said.append(f"its tests: {why}" + (f" (failed: {', '.join(failed)})" if failed else ""))
+    if lost := back.get("lost"):
+        said.append(f"the return took away {', '.join(lost)}")
+    text = "; ".join(said)
+    return f"{text} (no other change came of it: {back['left']})" if back.get("left") else text
 
 
 def written(context, out, item, hid, chain):
@@ -295,8 +299,8 @@ def written(context, out, item, hid, chain):
         return Outcome(FAILED, "no_row", "reading the chain", f"the chain has no row of {hid}")
     outcome, why = row.get("outcome"), str(row.get("why"))[:2000]
     facts = {"handoff": hid, "level": row["level"]}
-    if returns := row.get("screen_returns"):
-        facts["screen_returns"] = [sent_back(back) for back in returns]
+    if returns := row.get("returns"):
+        facts["writer_returns"] = [sent_back(back) for back in returns]
     if (outcome in NO_PATCH or row.get("verdict") == "undecided") and refused(chain):
         said = f"the run's limit on the model turned requests away: {why}"
         return Outcome(FAILED, "limit_model_use", "writing the change", said)

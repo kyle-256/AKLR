@@ -50,7 +50,7 @@ for item, files in job["candidates"].items():
             "takeover": {"contract": "gemm@1.0"}, "server": machines.cards.server_of(), "aiter": aiter}
     said = {
         "summary.json": json.dumps(
-            {"base": base, "rows": [{"id": name, "tests": {"exit": 0, "doubles_unheld": []}}]}),
+            {"base": base, "rows": [{"id": name, "tests": {"exit": 0, "doubles_unheld": [], "wired": True}}]}),
         f"handoff/{side}/index.json": json.dumps([{"id": name, "holds": []}]),
         f"handoff/{side}/{name}/case.json": json.dumps(case),
         f"write/{name}/plugin.patch": patch,

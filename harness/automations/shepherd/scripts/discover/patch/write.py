@@ -37,8 +37,10 @@ ALLOWED = ("aklr/plugins/", "tests/plugins/")
 # what holds the check, the answers of earlier runs and their tests
 HIDDEN = ("harness/automations", "harness/tests")
 FILE_LIMIT = 1 << 20
-# how often a change that the screen before the review refuses goes back to its writer
-SCREEN_RETURNS = 2
+# how often a change goes back to its writer, for what the screen before the review refuses and what its tests do
+# not show, both together
+RETURNS = 2
+OUTPUT_LIMIT = 30000  # of what the tests printed, the end of it that goes back with a change
 
 PROMPT = """You are writing one change to an AKLR checkout. Work only below {OUT}.
 
@@ -66,8 +68,10 @@ Rules of this run:
 - A route reads no tensor's value in a forward (.item(), .tolist(), bool() or .all() of a tensor and the like): it
   decides from shapes, the configuration and flags already at hand, since a read waits for the device. Where one does
   have to be read, say why in a comment at the read and in your report.
-  A test double of an AKLR op takes only the calls the op takes: put it in place with pytest's monkeypatch, and the
-  run holds it to the op's contract.
+- A test double of an AKLR op takes only the calls the op takes: put it in place with pytest's monkeypatch, and the
+  run holds it to the op's contract. For a call that the contract does not take, the double has to hand it back with
+  the FallbackReason the op would, never with a result. At least one of your test cases has to pass with the double
+  taking a call of the contract through your route.
 - Change only aklr/plugins/ and tests/plugins/. Put your tests in tests/plugins/sglang/test_<op>_route.py; do not
   edit test_hook.py. Run them, and tests/plugins/sglang/test_hook.py, with `python -m pytest` (a CPU torch).
 - Do not commit: the changed files of your tree are what is taken.
@@ -89,13 +93,13 @@ and why: a person decides. A patch without the two reasons is not taken.
 """
 
 
-# added where the screen refused what the writer left
+# added where what the writer left is not taken as it is
 RETURNED = """
-You have written this change once already and it is in the tree, uncommitted (`git diff` shows it). The screen
-refuses it:
-__HITS__
-Change it so that the screen no longer refuses it; everything above still holds. Run the tests again and write
-{OUT}/report.json as described.
+You have written this change once already and it is in the tree, uncommitted (`git diff` shows it). It is not taken
+as it is.
+__FOUND__
+Change it so that this no longer holds; everything above still holds. Run the tests again and write {OUT}/report.json
+as described.
 """
 
 
@@ -219,7 +223,73 @@ def tests_of(stage, made, names, out):
         "ran": wanted,
         "doubles_held": held.split(", ") if held else [],
         "doubles_unheld": unheld_doubles(made, wanted[1:]),
+        "cases": cases_of(said, wanted[1:]),
+        "defined": defined_tests(made, wanted[1:]),
     }
+
+
+def cases_of(said, names):
+    """{test case: [how it ended, the ops whose doubles took a keyed call during it]} of the test files ``names``,
+    from the last line the plugin printed: its own comes after all that the tests print."""
+    line = next((line for line in reversed(said) if line.startswith(op_doubles.CASES_SAID)), None)
+    try:
+        cases = json.loads(line.removeprefix(op_doubles.CASES_SAID)) if line else {}
+        return {
+            case: (str(ended), list(took))
+            for case, (ended, took) in cases.items()
+            if case.split("::")[0] in names
+        }
+    except (ValueError, TypeError, AttributeError):
+        return {}
+
+
+def defined_tests(tree, names):
+    """{test file: the test functions it defines, "Class::name" for a method}, as written. A file that cannot be
+    parsed defines none."""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    found = {}
+    for name in names:
+        if not (tree / name).is_file():
+            continue
+        found[name] = []
+        try:
+            body = ast.parse((tree / name).read_text("utf-8", "replace")).body
+        except (SyntaxError, ValueError):
+            continue
+        for node in body:
+            if isinstance(node, functions) and node.name.startswith("test"):
+                found[name].append(node.name)
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                found[name] += [
+                    f"{node.name}::{one.name}"
+                    for one in node.body
+                    if isinstance(one, functions) and one.name.startswith("test")
+                ]
+    return found
+
+
+def wires(cases, contract):
+    """Whether a case passed in which a double of ``contract``, of any op where the takeover names none, took a call
+    that its contract keys."""
+    return any(
+        ended == "passed" and (contract in took if contract else bool(took)) for ended, took in cases.values()
+    )
+
+
+def lost_by(before, after):
+    """What of a change's tests a return took away: files, then test functions of the files that are left, then
+    cases that ran before and do not now."""
+    was, now = before.get("defined", {}), after.get("defined", {})
+    gone = [name for name in was if name not in now]
+    gone += [f"{name}::{one}" for name in was if name in now for one in was[name] if one not in now[name]]
+
+    def ran(tests):
+        return {case for case, (ended, _) in tests.get("cases", {}).items() if ended in ("passed", "failed")}
+
+    named, under = set(gone), tuple(f"{one}{mark}" for one in gone for mark in ("::", "["))
+    return gone + sorted(
+        case for case in ran(before) - ran(after) if case not in named and not case.startswith(under)
+    )
 
 
 def unheld_doubles(tree, names):
@@ -525,7 +595,7 @@ def never_answered(record):
     return None
 
 
-def written_change(args, stage, work, out, record, first):
+def written_change(args, stage, work, out, record, first, contract=None):
     """What the writer asked for ``first`` left: its report, the patch and how the tests of the patched tree ended."""
     here = out / first
     here.mkdir()
@@ -548,7 +618,8 @@ def written_change(args, stage, work, out, record, first):
     patch, stat, made = patch_of(work / "base", taken, mine)
     change |= {"patch": patch, "stat": stat}
     if patch:
-        change["tests"] = tests_of(stage, made, stat["names"], here)
+        tests = tests_of(stage, made, stat["names"], here)
+        change["tests"] = tests | {"wired": wires(tests.get("cases", {}), contract)}
     return change
 
 
@@ -565,13 +636,56 @@ def screened(args, work, change):
         return []
 
 
-def returned(found):
-    """What is added to the writer's task for a change the screen refused: its findings and nothing else."""
-    said = [
-        f"- {hit['file']}, line(s) {', '.join(map(str, hit['lines'])) or 'none in particular'}: {hit['rule']}"
-        for hit in found
-    ]
-    return RETURNED.replace("__HITS__", "\n".join(said))
+def tests_fault(tests, contract):
+    """Why a change's tests do not show what they have to, in words, or None."""
+    if tests.get("exit") != 0:
+        return "they did not pass"
+    if unheld := tests.get("doubles_unheld"):
+        return f"{', '.join(unheld)} stands something in for AKLR by other means than monkeypatch.setattr"
+    if not tests.get("wired"):
+        op = contract or "an AKLR op"
+        return (
+            f"they passed, but in no passing case of yours did the double of {op} take a call of its contract"
+        )
+    return None
+
+
+def not_as_it_is(args, work, change, contract):
+    """What keeps a written change from being taken as it is: {"hits": what the screen refuses, "tests": why its
+    tests are not enough, or None}; {} where nothing does, or where there is no change."""
+    if not change.get("patch"):
+        return {}
+    hits, tests = screened(args, work, change), tests_fault(change["tests"], contract)
+    return {"hits": hits, "tests": tests} if hits or tests else {}
+
+
+def output_of(log):
+    """What the tests printed, from their first error or failure on and without the plugin's own lines; the end of it
+    where it is long."""
+    plugin = (op_doubles.SAID, op_doubles.CASES_SAID)
+    lines = [line for line in log.read_text(errors="replace").splitlines() if not line.startswith(plugin)]
+    start = next((i for i, line in enumerate(lines) if re.match(r"=+ (ERRORS|FAILURES) =+", line)), 0)
+    said = "\n".join(lines[start:])
+    if len(said) <= OUTPUT_LIMIT:
+        return said
+    return f"[{len(said) - OUTPUT_LIMIT} characters before this are left out]\n{said[-OUTPUT_LIMIT:]}"
+
+
+def returned(found, output=""):
+    """What is added to the writer's task for a change that is not taken as it is: what was found, in the words of
+    what found it, and nothing else."""
+    said = []
+    if found["hits"]:
+        said.append("The screen refuses it:")
+        said += [
+            f"- {hit['file']}, line(s) {', '.join(map(str, hit['lines'])) or 'none in particular'}: {hit['rule']}"
+            for hit in found["hits"]
+        ]
+    if found["tests"]:
+        said.append(f"Its tests, run with every AKLR op double held to the op's contract: {found['tests']}.")
+        if output:
+            said.append(f"What they printed:\n\n{output}")
+    return RETURNED.replace("__FOUND__", "\n".join(said))
 
 
 def tar_with(work, name, patch):
@@ -583,18 +697,29 @@ def tar_with(work, name, patch):
     return tar_of(held)
 
 
-def screen_returns(args, stage, work, out, socket, written, prompts):
-    """A change that the screen before the review refuses goes back to its writer, a fresh agent that is given the
-    change and the findings, SCREEN_RETURNS times at most. Each return stays on the change. What the screen still
-    refuses after the last is left for the review to refuse; a return that leaves no change keeps the one before."""
-    for turn in range(1, SCREEN_RETURNS + 1):
-        refused = {first: found for first, one in written.items() if (found := screened(args, work, one))}
-        if not refused:
+def writer_returns(args, stage, work, out, socket, written, prompts, contracts):
+    """A change that the screen before the review refuses, or whose tests do not show the route taking the op, goes
+    back to its writer, a fresh agent that is given the change and what was found, RETURNS times at most. Each return
+    stays on the change, with what it took away of the tests. What still holds after the last is left for the run to
+    refuse as it would have; a return that leaves no change keeps the one before."""
+    for turn in range(1, RETURNS + 1):
+        found = {
+            first: what
+            for first, one in written.items()
+            if (what := not_as_it_is(args, work, one, contracts[first]))
+        }
+        if not found:
             return
-        names = {f"{first}.return{turn}": first for first in refused}
+        names = {f"{first}.return{turn}": first for first in found}
+        asked = {}
+        for name, first in names.items():
+            before, output = written[first], ""
+            if before["tests"].get("exit") != 0:
+                output = output_of(out / before.get("written_in", first) / "tests.log")
+            asked[name] = prompts[first] + returned(found[first], output)
         records = agents.run_agents(
             stage,
-            {name: prompts[first] + returned(refused[first]) for name, first in names.items()},
+            asked,
             socket,
             out / "logs",
             "report.json",
@@ -606,11 +731,16 @@ def screen_returns(args, stage, work, out, socket, written, prompts):
             },
         )
         for name, first in names.items():
-            change = written_change(args, stage, work, out, records[name], name)
-            back = {"hits": refused[first], "agent": change["agent"]}
+            change = written_change(args, stage, work, out, records[name], name, contracts[first])
             before = written[first]
+            failed = before["tests"].get("cases", {}).items()
+            back = found[first] | {
+                "failed": [case for case, (ended, _) in failed if ended == "failed"],
+                "agent": change["agent"],
+            }
             returns = [*before.get("returns", []), back]
             if change.get("patch"):
+                back["lost"] = lost_by(before["tests"], change["tests"])
                 written[first] = change | {"agent": before["agent"], "returns": returns, "written_in": name}
             else:
                 back["left"] = change.get("refused") or "the writer left no change"
@@ -634,8 +764,7 @@ def checked_row(args, out, change, first, i):
     here = out / i
     here.mkdir(exist_ok=True)
     row = {"id": i} | ({"agent": change["agent"]} if i == first else {"written_with": first})
-    said = (("returns", "screen_returns"), ("written_in", "written_in"))
-    row |= {name: change[key] for key, name in said if key in change}
+    row |= {name: change[name] for name in ("returns", "written_in") if name in change}
     if "refused" in change:
         row |= {"verdict": "undecided", "outcome": "no_tree", "applied": False, "why": change["refused"]}
     elif refused := not_opened(args, change, i):
@@ -725,8 +854,15 @@ def main(argv=None):
             parallel=args.parallel,
             given={i: {"tree.tar": packed} for i in groups},
         )
-        written = {first: written_change(args, stage, work, out, records[first], first) for first in groups}
-        screen_returns(args, stage, work, out, socket, written, prompts)
+        contracts = {
+            first: json.loads(Path(args.targets, first, "case.json").read_text())["takeover"].get("contract")
+            for first in groups
+        }
+        written = {
+            first: written_change(args, stage, work, out, records[first], first, contracts[first])
+            for first in groups
+        }
+        writer_returns(args, stage, work, out, socket, written, prompts, contracts)
         rows = {}
         for first, members in groups.items():
             for i in members:

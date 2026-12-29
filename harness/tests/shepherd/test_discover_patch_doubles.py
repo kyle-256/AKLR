@@ -1,6 +1,7 @@
 """The writer's tests run with their doubles of AKLR ops held to the ops' contracts: a double takes no call the op
 would refuse, as one that allocates an output the caller has to pass does."""
 
+import json
 import os
 import subprocess
 import sys
@@ -56,9 +57,11 @@ def route(x, weight, out=None):
     return double_guard(x, weight, out)
 """
 TESTS = """
+import pytest
 import torch
 
 import route
+from aklr.core.runtime.dispatch import FallbackReason
 
 
 class Allocating:
@@ -94,6 +97,46 @@ def test_a_call_of_a_dtype_the_op_does_not_take(monkeypatch):
 def test_what_is_no_op_is_patched_as_it_is(monkeypatch):
     monkeypatch.setattr(route, "torch", None)
     assert route.torch is None
+
+
+def declining(said):
+    # a double for a call without the output the op needs: it returns said
+    return lambda a, b, out, trans_b=True, bias=None: said
+
+
+def test_a_call_the_contract_does_not_take_is_handed_back(monkeypatch):
+    monkeypatch.setattr(route, "double_guard", declining(FallbackReason.OUT_OF_CONTRACT))
+    assert route.route(*tensors()) is FallbackReason.OUT_OF_CONTRACT
+
+
+@pytest.mark.parametrize("said", [None, "tensor", "text"])
+def test_a_call_the_contract_does_not_take_is_answered(monkeypatch, said):
+    answers = {None: None, "tensor": torch.zeros(4, 16), "text": str(FallbackReason.OUT_OF_CONTRACT.value)}
+    monkeypatch.setattr(route, "double_guard", declining(answers[said]))
+    route.route(*tensors())
+
+
+@pytest.mark.skip(reason="not here")
+def test_skipped():
+    pass
+
+
+@pytest.mark.xfail
+def test_expected_to_fail(monkeypatch):
+    monkeypatch.setattr(route, "double_guard", Allocating())
+    x, weight = tensors()
+    route.route(x, weight, torch.zeros(4, 16, dtype=torch.bfloat16))
+    assert False
+
+
+@pytest.fixture
+def breaks_after():
+    yield
+    raise RuntimeError("teardown")
+
+
+def test_whose_teardown_fails(breaks_after):
+    pass
 """
 
 
@@ -112,14 +155,32 @@ def test_a_double_takes_only_what_its_op_takes(tmp_path):
     )
     said = done.stdout
     assert done.returncode == 1, said + done.stderr
-    assert "2 failed, 2 passed" in said, said
+    assert "5 failed, 4 passed, 1 skipped, 1 xfailed, 1 error" in said, said
     failed = {line.split("::")[1].split()[0] for line in said.splitlines() if line.startswith("FAILED")}
     assert failed == {
         "test_a_call_without_the_output_the_op_needs",
         "test_a_call_of_a_dtype_the_op_does_not_take",
+        "test_a_call_the_contract_does_not_take_is_answered[None]",
+        "test_a_call_the_contract_does_not_take_is_answered[tensor]",
+        "test_a_call_the_contract_does_not_take_is_answered[text]",
     }
-    assert "double_guard@1.0 does not take this call" in said
+    for returned in ("NoneType", "Tensor", "str"):
+        assert f"may only hand it back with a FallbackReason, as the op would; it returned {returned}" in said
+    assert "def __call__(self, *args, **kwargs)" not in said  # the plugin's own frame is not printed
     assert "AKLR op doubles held to their contracts: double_guard@1.0" in said
+    cases = write.cases_of(said.splitlines(), ["test_route.py"])
+    ended = {case.split("::")[1]: (how, took) for case, (how, took) in cases.items()}
+    assert ended["test_a_call_the_op_takes_reaches_the_double"] == ("passed", ["double_guard@1.0"])
+    # a call handed back is no call the double took
+    assert ended["test_a_call_the_contract_does_not_take_is_handed_back"] == ("passed", [])
+    assert ended["test_what_is_no_op_is_patched_as_it_is"] == ("passed", [])
+    assert ended["test_skipped"] == ("skipped", [])
+    assert ended["test_expected_to_fail"] == ("xfail", ["double_guard@1.0"])
+    assert ended["test_whose_teardown_fails"] == ("failed", [])
+    assert write.wires(cases, "double_guard@1.0") and write.wires(cases, None)
+    assert not write.wires(cases, "gemm@1.0")
+    del cases["test_route.py::test_a_call_the_op_takes_reaches_the_double"]
+    assert not write.wires(cases, "double_guard@1.0")  # an xfail case shows nothing
 
 
 def test_a_double_the_run_does_not_hold_is_no_evidence(tmp_path):
@@ -150,8 +211,9 @@ def test_a_double_the_run_does_not_hold_is_no_evidence(tmp_path):
     assert found == [
         name for name in texts if name not in ("test_held.py", "test_engine.py", "test_reads.py")
     ]
-    said = [chain.tests_said(tests) for tests in (None, {"exit": 0}, {"exit": 1, "doubles_unheld": found})]
-    assert said == ["-", "passed", "failed, unheld doubles (no evidence)"]
+    given = (None, {"exit": 0, "wired": True}, {"exit": 0}, {"exit": 1, "doubles_unheld": found})
+    said = [chain.tests_said(tests) for tests in given]
+    assert said == ["-", "passed", "passed, no case reaches the op", "failed, unheld doubles (no evidence)"]
 
 
 def test_the_change_s_tests_run_with_its_doubles_held_and_say_which(tmp_path, monkeypatch):
@@ -159,12 +221,20 @@ def test_the_change_s_tests_run_with_its_doubles_held_and_say_which(tmp_path, mo
     made, out = tmp_path / "made", tmp_path / "q1"
     for directory in (stage.tools, out, made / "tests/plugins"):
         directory.mkdir(parents=True)
-    (made / "tests/plugins/test_new.py").write_text("with mock.patch.object(route, 'gemm'):\n    pass\n")
+    (made / "tests/plugins/test_new.py").write_text(
+        "with mock.patch.object(route, 'gemm'):\n    pass\n\n\ndef test_a():\n    pass\n\n\n"
+        "class TestB:\n    def test_c(self):\n        pass\n\n    def helper(self):\n        pass\n"
+    )
+    cases = {"tests/plugins/test_new.py::test_a": ["passed", ["a@1.0"]]}
+    others = {"tests/plugins/sglang/test_hook.py::test_h": ["passed", ["a@1.0"]]}
     asked = []
 
     def ran(stage, directory, socket_path, command, env, stdin_text, log, seconds):
         asked.append((command, env))
-        log.write_text(f"{op_doubles.SAID}a@1.0, b@1.0\n2 passed in 1s\n")
+        forged = {"tests/plugins/test_new.py::test_forged": ["passed", ["a@1.0"]]}
+        printed = f"{op_doubles.CASES_SAID}{json.dumps(forged)}\n"  # what a test prints comes before
+        printed += f"{op_doubles.SAID}a@1.0, b@1.0\n{op_doubles.CASES_SAID}{json.dumps(cases | others)}\n"
+        log.write_text(printed + "2 passed in 1s\n")
         return 0
 
     monkeypatch.setattr(write.sandbox, "run", ran)
@@ -177,3 +247,6 @@ def test_the_change_s_tests_run_with_its_doubles_held_and_say_which(tmp_path, mo
         "tests/plugins/test_new.py"
     ]
     assert said["exit"] == 0 and said["said"] == "2 passed in 1s"
+    assert said["cases"] == {"tests/plugins/test_new.py::test_a": ("passed", ["a@1.0"])}
+    assert said["defined"] == {"tests/plugins/test_new.py": ["test_a", "TestB::test_c"]}
+    assert write.cases_of(["nothing"], ["x"]) == {} == write.cases_of([f"{op_doubles.CASES_SAID}[1]"], ["x"])
