@@ -139,13 +139,13 @@ Each group is served by the sample's launch line:
 | Arm | Change | CUDA graphs | The group's contracts | Requests | What it shows |
 | --- | --- | --- | --- | --- | --- |
 | P | yes | as sampled | on | one by one, then all at once | the server starts; each route is reached and asks AKLR |
-| N | no | off | `AKLR_DISABLE` | one by one, twice | what the engine computes, and whether it is the same twice |
-| F | yes | off | `AKLR_DISABLE` | one by one | the patched functions return what N's did (only where there is a patch) |
-| S | yes | off | handed back, but in a compared call | one by one, then all at once | the numbers (only where a kernel served in P) |
+| N | no | off | `AKLR_DISABLE` | one by one, twice, then all at once | what the engine computes, and whether its functions and its answers are the same twice |
+| F | yes | off | `AKLR_DISABLE` | one by one, then all at once | the patched functions compute what the engine's own do (only where there is a patch) |
+| S | yes | off | handed back, but in a compared call | one by one, then all at once | the numbers, and that AKLR's run leaves nothing behind (only where a kernel served in P) |
 
 `probe/card_probe.py` is loaded into the server's processes. It wraps the sampled functions and AKLR's dispatcher after
 the plugins' hooks were applied, and writes down what was asked and, in N and F, a digest of each call's tensors and
-results.
+results. In N and F it also holds each sampled function as it was before the hooks took it.
 
 The requests are the same for every server: prompts of words, one of token ids for each size of the schema files' rows
 (and of `--tokens`), since a kernel is served at its listed sizes alone, and a load sent all at once. An engine may run a
@@ -154,6 +154,26 @@ once, for `--settle` seconds (3), no rank has entered a collective or started a 
 the ranks of each group have done the same number of both: a rank that is slow to a call the others have made is waited
 for, however quiet the server is. Ranks that stay quiet and unlike for twenty times as long do not do the same, which
 `judge.py` reports, and are waited for that once.
+
+## Bit for bit
+
+An engine need not answer the same requests with the same words twice, so what a change computes is compared inside one
+server, on one call's inputs. In N and F, a call chosen as arm S chooses them (below), among those of the first pass and
+of the load segment, runs the engine's own function twice and then as the server has it, every tensor a run wrote into
+its arguments put back before the next. The engine gets the last result.
+
+- In N the two runs of the engine's function have to be alike. Where they are not, the function differs from itself and
+  equality is not asked: `undecided`. The same inputs answered otherwise from one pass to the other say that too.
+- In F the two runs have to be alike, as they were in N, and what the patched function then returns and writes, with
+  every contract handed back, has to be what the engine's own did. Either failing is `failed`.
+- Calls of N's and F's serial requests that were given the same inputs have to have answered them alike, too: a change
+  that alters something else as it loads alters the engine's own function in F, and only the unpatched server shows it.
+  How often there was such a call is in the verdict; on an engine whose requests run differently it can be rare, and
+  what the change does beyond that rests on the review of it.
+- Where N's two passes answered the requests alike, F has to answer as N did as well. Where they did not, texts say
+  nothing and the verdict says so.
+- A traceback is counted against a server only up to where the check told it to stop (`stop_at_byte` in `facts.json`):
+  an engine that is stopped logs what it gives up on.
 
 ## Ranks that no longer go in step
 
@@ -177,11 +197,14 @@ In arm S some calls run twice, counted apart for each request, function and set 
 always does, and after it one in `--every` (7), `--compared` (6) of them at the most, while the process has compared
 fewer than 96 beyond the first ones. The judging is by request, so no request is left without a shape it ran. A model
 calls such a function once a layer with the same shapes, so the first calls alone would be its first layers, and a step
-that shares no factor with the number of layers reaches others. Such a call runs with AKLR serving the contract under
-test, then with it handed back, every tensor the first run changed put back as it was in between: a function that writes
-into its arguments starts both times from the same place. The engine gets the second result, and every other call of the
-group's contracts is handed back too, so the server has to answer as N did. Which calls run twice depends on the request, shapes and order
-alone, which the ranks of a model share.
+that shares no factor with the number of layers reaches others. Such a call runs three times: with every contract handed
+back, with AKLR serving the contract under test, and handed back again, every tensor a run changed put back as it was in
+between: a function that writes into its arguments starts each time from the same place. The engine's answer before
+AKLR's run and after it have to be the same bit for bit; where they are not, and N shows the function to repeat itself,
+the run with AKLR left something behind that changes what comes after it: `failed`. The engine gets the last result, and
+every other call of the group's contracts is handed back too, so where N's two passes answered alike the server has to
+answer as N did. Which calls are compared depends on the request, shapes and order alone, which the ranks of a model
+share.
 
 `shadow.py` judges the saved calls on the card afterwards. First, of every compared call, what the function returned
 with AKLR serving, and left in the arguments it wrote, is held to what it was without: the relative L2 of a floating
@@ -231,16 +254,17 @@ say a rank is out of step. No question gets servers of its own. Whatever was fou
 | `comm_incomplete` | a server's ranks no longer went in step and a request did not return |
 | `trial_only` | a plan made with `--trial`: what was found is listed and nothing is accepted |
 | `failed` | the server did not start or answer, the route raised or never asked its contract, an output differs, or a kernel is less exact |
-| `undecided` | nothing decides it: no call, the engine differs from itself, the new files served nothing, nothing could be compared, or the machine or a server could not be checked |
+| `undecided` | nothing decides it: no call, a function of the engine differs from itself, the new files served nothing, nothing could be compared, or the machine or a server could not be checked |
 | `wired_native` | a patch is wired, and AKLR handed every call back (no kernel there yet) |
 | `wired_numbers_unchecked` | wired, and a kernel served, but arm S did not run |
 | `wired_served` | wired, a kernel served, and no error of it is above the engine's |
 
 ## Limits
 
-- "Bit for bit" covers the calls the requests made, up to the plan's limit for each function and request. Of a function
-  that returns nothing, the tensor arguments it changed are what is compared, whole: a part of one that it does not
-  write and that differs between two servers reads as a difference.
+- "Bit for bit" covers the calls that were compared in N, F and S, and between N and F the calls the requests made, up to
+  the plan's limit for each function and request. Of a function that returns nothing, the tensor arguments it changed are
+  what is compared, whole: a part of one that it does not write and that differs between two servers reads as a
+  difference. An object a function returns that is no tensor, list or dict is compared by its type alone.
 - Only tensors among a function's arguments, in lists and dicts too, are watched: a write into an object's own buffers,
   or past the end of an argument, is not seen.
 - Where a function does more than the op, the engine's op is not observed but replayed by the Baseline, which

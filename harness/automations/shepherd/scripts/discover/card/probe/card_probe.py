@@ -7,8 +7,9 @@ changes nothing that is computed.
 
 PS_CARD_PROBE names a JSON file: {"targets": ["module.Class.method", ...], "out": directory, "env": [names], "digests": bool,
 "window": a file, "limit": the calls of one function that are written down under one label, "collectives":
-["module.Class.method", ...], "shadow": null or what follows}. The label is what the window file holds when the call is made ("" while there is none: the server is
-starting), so that the driver can say which request a call belongs to. Each process writes calls-<pid>.jsonl into
+["module.Class.method", ...], "shadow": null or what follows, "twice": null or {"every", "calls", "total"} as below}.
+The label is what the window file holds when the call is made ("" while there is none: the server is starting), so that
+the driver can say which request a call belongs to. Each process writes calls-<pid>.jsonl into
 "out": first what it wrapped, then one line a call. It also keeps comm-<pid>.json there, rewritten as it goes, with
 its rank, what AKLR answered how often, how often each of "collectives" was entered among which ranks
 ("name@0,1,2,3"), inside a sampled function and at all, and the last one; and SIGUSR2 makes it write the Python stack of each of its threads to stacks-<pid>.txt. So a
@@ -26,8 +27,17 @@ every argument the run with AKLR changed that the other did not and the contract
 input of the op that the kernel wrote into although the contract does not have it, which only the dispatcher sees, is
 named in the call's line ("wrote_input"). A call whose arguments are too large to keep a copy of (PUT_BACK_BYTES) is
 not saved, and says so ("unsaved"). Which calls are compared depends on their shapes and order alone, which the ranks of
-a model share: every rank runs a compared call twice, saved or not, as a function with a collective in it needs them to.
-Which of them are saved is each saving rank's own choice (save()).
+a model share: every rank runs a compared call the same number of times, saved or not, as a function with a collective
+in it needs them to. Which of them are saved is each saving rank's own choice (save()).
+
+A compared call is one of the engine's requests, never one of the probe's own. Before the run with AKLR it is run once
+with every contract handed back, and everything that run wrote is put back: what the engine's own answer is before AKLR
+runs and after it has to be the same bit for bit (line["alike"]), or AKLR's run left something behind.
+
+"twice": the probe holds each target as it was before the plugins' hooks took it. A call chosen as above, among those
+of the first pass and of the load segment, runs that function twice (line["alike"]: it answers the same inputs alike)
+and then as the server has it, whose answer is held against it (line["same"]). Each run starts from the arguments as
+they were given; the engine gets the last. A call that cannot be run so says why (line["uncompared"]).
 """
 
 import ctypes
@@ -249,6 +259,23 @@ class Arguments:
         return [[run.get(i, self.before[i]) for i in both] for run in (first, second)], stray
 
 
+def ran(arguments, result):
+    """(what one run of a call came to: what it returned and what it left in the arguments it changed; those)."""
+    changed = arguments.changed()
+    left = {index: tensor_digest(now).hexdigest() for index, now in changed.items()}
+    return (digest(result)[0], left), changed
+
+
+def resolved(name):
+    """(what holds the target ``name``, its name there, what is there, the function in that)."""
+    parent_name, _, attribute = name.rpartition(".")
+    parent = pkgutil.resolve_name(parent_name)
+    there = inspect.getattr_static(parent, attribute)
+    if isinstance(there, (staticmethod, classmethod)):
+        return parent, attribute, there, there.__func__
+    return parent, attribute, there, getattr(parent, attribute)
+
+
 def snapshot(dispatcher, call, before):
     """What a served kernel was given, and the Point that says how it is laid out. ``before``: its tensor arguments as
     they were before it ran."""
@@ -341,7 +368,9 @@ class Recorder:
         self.out = (None, None)  # (process id, file)
         self.wrapped = False
         self.disabled = None  # the dispatcher's answer for a contract that is off
-        self.inside = False  # while a compared call runs, either time
+        self.inside = False  # while a compared call runs, any of its times
+        self.originals = {}  # {target: the engine's own function, as it was before the plugins' hooks}
+        self.unkept = {}  # {target: why it is not held}
         self.capture = None  # while it runs with AKLR: what the served kernels of its contracts were given
         self.taking = set()  # those contracts
         self.seen = {}  # {(request, target, shapes): calls made}
@@ -427,7 +456,7 @@ class Recorder:
     def chosen(self, request, name, args, kwargs):
         """Whether this call is one to compare; the same answer on every rank of a model. The judging is by request: the
         first call of a function at each set of input shapes in each one always is."""
-        shadow = self.config["shadow"]
+        shadow = self.config.get("shadow") or self.config["twice"]
         key = (request, name, tuple(shapes_of((args, kwargs), [])))
         with self.lock:
             seen = self.seen.get(key, 0)
@@ -441,6 +470,59 @@ class Recorder:
                 self.further += 1
             self.taken[key] = self.taken.get(key, 0) + 1
             return True
+
+    def compared_of(self, window):
+        """The request whose calls under this label may be chosen for comparing, or None: where AKLR serves in turn,
+        any request's; where the engine's function is run beside the server's, the first pass and the load segment."""
+        if self.config.get("shadow"):
+            return window.split(".", 1)[1] if window.startswith("s") else None
+        if self.config.get("twice") and (window == "load" or window.startswith("s1.")):
+            return window.split(".", 1)[-1]
+        return None
+
+    def keep(self):
+        """Hold the targets as they are before the plugins' hooks take them."""
+        for name in self.config["targets"] if self.config.get("twice") else ():
+            try:
+                self.originals.setdefault(name, resolved(name)[3])
+            except Exception as error:  # noqa: BLE001
+                self.unkept[name] = f"{type(error).__name__}: {error}"[:300]
+
+    def alone(self, line, function, arguments, args, kwargs):
+        """What one run of ``function`` on the call's arguments came to, everything it wrote there put back; or None,
+        and line["uncompared"] says why."""
+        if arguments.why:
+            line["uncompared"] = arguments.why
+            return None
+        inside, self.inside = self.inside, True
+        try:
+            # the result is held no longer than this
+            came, changed = ran(arguments, function(*args, **kwargs))
+            arguments.put_back(changed)
+            return came
+        except Exception as error:  # noqa: BLE001  the engine's own call follows and says what it says
+            line["uncompared"] = f"the engine's own function: {type(error).__name__}: {error}"[:300]
+            try:
+                arguments.put_back(arguments.changed())
+            except Exception as again:  # noqa: BLE001
+                arguments.why = f"what it wrote could not be put back: {type(again).__name__}: {again}"[:300]
+            return None
+        finally:
+            self.inside = inside
+
+    def twice(self, line, name, args, kwargs):
+        """The engine's own function run twice on what the call was given: (the arguments, what it came to), or None."""
+        if (original := self.originals.get(name)) is None:
+            why = self.unkept.get(name, "no hook was applied")
+            line["uncompared"] = f"the engine's own function was not held: {why}"
+            return None
+        arguments = Arguments(original, args, kwargs)
+        first = self.alone(line, original, arguments, args, kwargs)
+        second = None if first is None else self.alone(line, original, arguments, args, kwargs)
+        if second is None:
+            return None
+        line["alike"] = first == second
+        return arguments, second
 
     def digested(self, line, side, value, each=None):
         """A digest that cannot be taken is written down as such: the server's call goes on."""
@@ -477,21 +559,25 @@ class Recorder:
             self.tally("calls", name)
             self.noted()
             line = {"target": name, "window": window, "n": number, "rank": rank(), "asked": []}
-            if (
-                self.config.get("shadow")
-                and window.startswith("s")
-                and self.chosen(window.split(".", 1)[1], name, args, kwargs)
-            ):
+            request = self.compared_of(window)
+            chosen = request is not None and self.chosen(request, name, args, kwargs)
+            if chosen and self.config.get("shadow"):
                 return self.shadowed(line, function, args, kwargs)
-            if number >= self.config["limit"]:
+            if number >= self.config["limit"] and not chosen:
                 return function(*args, **kwargs)
             before = []
             if self.config["digests"]:
                 self.digested(line, "in", (args, kwargs), before)
+            own = self.twice(line, name, args, kwargs) if chosen else None
             stack = self.calls.__dict__.setdefault("stack", [])
             stack.append(line)
             try:
                 result = function(*args, **kwargs)
+                if own is not None:
+                    try:
+                        line["same"] = ran(own[0], result)[0] == own[1]
+                    except Exception as error:  # noqa: BLE001
+                        line["uncompared"] = f"{type(error).__name__}: {error}"[:300]
                 if self.config["digests"]:
                     if result is None:
                         self.digested_writes(line, args, kwargs, before)
@@ -509,10 +595,12 @@ class Recorder:
 
     def shadowed(self, line, function, args, kwargs):
         stack = self.calls.__dict__.setdefault("stack", [])
-        stack.append(line)
         self.inside, theirs, returned, captured, first = True, None, None, [], {}
         try:
             arguments = Arguments(function, args, kwargs)
+            # every contract handed back: the engine's own answer to this call, before AKLR runs
+            own = self.alone(line, function, arguments, args, kwargs)
+            stack.append(line)
             self.capture, self.taking = [], set(self.config["shadow"]["contracts"][line["target"]])
             try:
                 returned = function(*args, **kwargs)
@@ -533,6 +621,11 @@ class Recorder:
             # only where its results were: held on to, they would take device memory through the second run
             returned = memory_of(function, returned)
             result = function(*args, **kwargs)
+            if own is not None:
+                try:
+                    line["alike"] = ran(arguments, result)[0] == own
+                except Exception as error:  # noqa: BLE001
+                    line["uncompared"] = f"{type(error).__name__}: {error}"[:300]
         finally:
             self.inside = False
         line["served"] = len(captured)
@@ -715,13 +808,10 @@ class Recorder:
                 missing[name] = f"{type(error).__name__}: {error}"[:300]
         for name in self.config["targets"]:
             try:
-                parent_name, _, attribute = name.rpartition(".")
-                parent = pkgutil.resolve_name(parent_name)
-                held = inspect.getattr_static(parent, attribute)
-                if isinstance(held, (staticmethod, classmethod)):
-                    new = type(held)(self.recording(name, held.__func__))
-                else:
-                    new = self.recording(name, getattr(parent, attribute))
+                parent, attribute, there, function = resolved(name)
+                new = self.recording(name, function)
+                if isinstance(there, (staticmethod, classmethod)):
+                    new = type(there)(new)
                 setattr(parent, attribute, new)
                 done.append(name)
             except Exception as error:  # noqa: BLE001
@@ -780,6 +870,7 @@ def start(config_file):
         apply = inspect.getattr_static(registry, "apply_hooks").__func__
 
         def apply_then_wrap(cls, *args, **kwargs):
+            recorder.keep()
             result = apply(cls, *args, **kwargs)
             recorder.wrap()
             return result

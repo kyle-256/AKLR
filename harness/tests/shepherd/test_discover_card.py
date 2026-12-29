@@ -58,7 +58,7 @@ before = []
 class Model:
     def mlp(self, x):
         noise = random.random() if os.environ.get("STAND_IN_NOISE") else 0.0
-        return x * 2 + 1 + noise
+        return x * 2 + float(os.environ.get("STAND_IN_OFFSET", "1")) + noise
 
     def head(self, x):
         return x - 1
@@ -73,7 +73,9 @@ def answer(served, prompt):
     if ahead and before:
         served.head(served.mlp(before[-1]))
     before.append(x)
-    return served.head(served.mlp(x)).tolist()
+    said = served.head(served.mlp(x)).tolist()
+    # an engine whose answers differ from one run to the next while its functions do not
+    return [v + random.random() for v in said] if os.environ.get("STAND_IN_JITTER") else said
 """,
     "sglang/launch_server.py": """
 import argparse
@@ -81,6 +83,7 @@ import ctypes
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -130,6 +133,17 @@ if os.environ.get("STAND_IN_UNRECORDED"):  # the probe's record of this process'
 if patched and os.environ.get("STAND_IN_SAYS"):
     print(os.environ["STAND_IN_SAYS"], flush=True)
 late = [1] if os.environ.get("STAND_IN_LATE") else []
+served_requests = [0]
+
+
+def loud(*_):
+    # an engine that is told to stop logs what it gives up on
+    print("Traceback (most recent call last):", flush=True)
+    os._exit(0)
+
+
+if patched and os.environ.get("STAND_IN_STOPS_LOUD"):
+    signal.signal(signal.SIGTERM, loud)
 
 
 def idle():
@@ -193,6 +207,9 @@ class Handler(BaseHTTPRequestHandler):
             told(said["prompt"])
         self.reply({"choices": [{"text": " ".join(map(str, model.answer(served, said["prompt"])))}]})
         trail(said["prompt"])
+        served_requests[0] += 1
+        if served_requests[0] == int(os.environ.get("STAND_IN_DIES_AFTER", "0")):
+            os._exit(3)
 
     def log_message(self, *args):
         pass
@@ -494,7 +511,7 @@ def test_a_route_a_kernel_serves_waits_for_the_comparison_of_numbers(world):
         (
             route(answered=HANDS_BACK.replace("native(self, x)", "native(self, x) + 1")),
             "failed",
-            "never did for the same inputs",
+            "other than the engine's own function did on the same inputs",
         ),
         # takes another function: the sampled one is called and asks AKLR nothing
         (route(function="head"), "failed", "not routed"),
@@ -545,6 +562,7 @@ def test_what_is_refused_a_card(world, sample, reviewed, said):
 # function a patch takes does; ``moe`` does more after the op and sums it over the ranks, as a mixture of experts does.
 REAL_MODEL = """
 import os
+import random
 import time
 
 import torch
@@ -576,8 +594,10 @@ class Model:
             result = self.score(a, b)
         return result * 2 if os.environ.get("STAND_IN_AFTER") else result
 
+    dirt = 0  # what a run may leave behind that is no argument of the call
+
     def score(self, a, b):
-        return nudged(a @ b.mT, 1)
+        return nudged(a @ b.mT, 1 + Model.dirt)
 
     def fill(self, out, a, b):
         if os.environ.get("STAND_IN_ADDS"):
@@ -618,7 +638,8 @@ def answer(served, prompt):
     total = served.forward(a, b).float().sum(1)
     for _ in range(3):  # more calls of one shape than are compared
         total += served.moe(a, weights).float().sum(1)
-    return total.tolist()
+    said = total.tolist()
+    return [v + random.random() for v in said] if os.environ.get("STAND_IN_JITTER") else said
 """
 
 # what the engine runs for the op, as the contract's Baseline replays it
@@ -796,7 +817,7 @@ def test_a_function_that_hands_nothing_back_is_judged_by_what_it_writes(real_wor
     [
         (fill_route("result.view(torch.int16)[:, 0] += 2"), "in every request"),
         # with the contracts off it writes something else than the engine does
-        (fill_route(spoils="out.view(torch.int16)[:, 0] += 1"), "the unpatched engine never did"),
+        (fill_route(spoils="out.view(torch.int16)[:, 0] += 1"), "the engine's own function did"),
     ],
     ids=["less exact", "not as unpatched"],
 )
@@ -888,8 +909,8 @@ def test_a_compared_call_holds_on_to_none_of_the_engines_tensors(tmp_path, monke
         recorder.shadowed(line, add, (given,), {})
         card_probe.digest([digested], [])
         del given, digested
-        assert alive == [False]  # the result of the run with AKLR, when the engine's run starts
-        assert [tensor() for tensor in (*gone, *results)] == [None] * 4
+        assert alive == [False] * 3  # no run's result is left when the next one starts
+        assert [tensor() for tensor in (*gone, *results)] == [None] * 5
     finally:
         gc.enable()
 
@@ -1569,7 +1590,7 @@ def test_the_ranks_are_waited_for_before_a_server_is_left_to_be_stopped(tmp_path
     said = {"serial": ["one"], "load": ["two", "three"], "concurrency": 2, "max_tokens": 1}
     serve.drive(argparse.Namespace(arm=arm, out=tmp_path), plan, said, 0, {})
     assert done[-1] == "waited", done
-    assert ("two" in done) == (arm != "N"), done
+    assert "two" in done, done  # every arm takes the load segment
 
 
 def test_a_server_is_held_to_what_the_sample_was_launched_with(tmp_path, monkeypatch):
@@ -2584,3 +2605,107 @@ def test_a_layout_is_undone_whichever_it_is():
         )
         back = decode(layout, layout.encode(plain.clone()), shape)
         assert torch.equal(back.view(torch.uint8), plain.view(torch.uint8)), (layout.kind, shape)
+
+
+# an engine whose answers differ from one run to the next while the functions in it do not
+JITTER = {"STAND_IN_JITTER": "1"}
+
+# a change that is clean while AKLR hands back: the engine's two passes answering differently says nothing against it
+
+
+def lines_of(runs, arm, target):
+    found = []
+    for file in (runs / f"g0-{arm}/calls").glob("calls-*.jsonl"):
+        found += [json.loads(text) for text in file.read_text().splitlines()]
+    return [line for line in found if line.get("target") == target]
+
+
+def test_an_engine_whose_answers_differ_is_judged_by_the_same_inputs_in_one_server(world):
+    outcome, why, runs = outcome_of(world, route(), env=JITTER)
+    assert outcome == "wired_native", why
+    assert "texts cannot be compared" in why and "on the same inputs" in why, why
+    facts = {arm: json.loads((runs / f"g0-{arm}/facts.json").read_text()) for arm in ("N", "F")}
+    assert facts["N"]["passes"][0] != facts["N"]["passes"][1]
+    for arm in ("N", "F"):
+        lines = lines_of(runs, arm, "sglang.srt.model.Model.mlp")
+        compared = [line for line in lines if "alike" in line]
+        assert all(line["alike"] and line["same"] for line in compared), compared
+        # requests of the first pass and of the load segment, not the second pass
+        requests = {line["window"] for line in compared}
+        assert {"s1.0", "s1.4", "load"} <= requests and not any(w.startswith("s2.") for w in requests)
+
+
+ONE_BIT = """\
+            if isinstance(result, FallbackReason):
+                out = native(self, x)
+                out.view(torch.int32)[0] ^= 1
+                return out
+            return result"""
+
+
+@pytest.mark.parametrize("env", [{}, JITTER], ids=["steady engine", "answers differ"])
+def test_one_bit_changed_with_the_contracts_off_does_not_pass(world, env):
+    outcome, why, _ = outcome_of(world, "import torch\n" + route(answered=ONE_BIT), env=env)
+    assert outcome == "failed" and "on the same inputs" in why, why
+
+
+@pytest.mark.parametrize(
+    ("loads", "said"),
+    [
+        # the engine's own function answers otherwise once the change is loaded, run for run
+        ('os.environ["STAND_IN_NOISE"] = "1"', "differs from itself"),
+        # and here it answers one way, another than without the change: only the unpatched server shows it
+        ('os.environ["STAND_IN_OFFSET"] = "2"', "never did for the same inputs"),
+    ],
+    ids=["no longer repeats", "altered as the change loads"],
+)
+def test_what_a_change_alters_as_it_loads_does_not_pass(world, loads, said):
+    outcome, why, _ = outcome_of(world, f"import os\n{loads}\n" + route(), env=JITTER)
+    assert outcome == "failed" and said in why, why
+
+
+STOPS_LOUD = {"STAND_IN_STOPS_LOUD": "1"}
+
+
+def test_what_a_server_logs_once_it_is_told_to_stop_is_not_held_against_the_change(world):
+    outcome, why, runs = outcome_of(world, route(), env=STOPS_LOUD)
+    assert outcome == "wired_native", why
+    facts = json.loads((runs / "g0-P/facts.json").read_text())
+    logged = (runs / "g0-P/server.log").read_bytes()
+    assert facts["tracebacks"] == 0 and b"Traceback" in logged[facts["stop_at_byte"] :], facts
+    assert b"Traceback" not in logged[: facts["stop_at_byte"]]
+
+
+def test_a_kernel_on_an_engine_whose_answers_differ_is_compared_in_one_server(real_world):
+    outcome, why, runs = compared(real_world, real_route(), env=JITTER)
+    assert outcome == "wired_served" and "texts cannot be compared" in why, why
+    assert "bit for bit the same after AKLR's run" in why, why
+    lines = lines_of(runs, "S", "sglang.srt.model.Model.score")
+    checked = [line for line in lines if "alike" in line]
+    assert checked and all(line["alike"] for line in checked), lines
+    assert any(line["window"] == "s1.load" for line in checked)
+
+
+@pytest.mark.parametrize("env", [{}, JITTER], ids=["steady engine", "answers differ"])
+def test_a_run_with_aklr_that_leaves_something_behind_does_not_pass(real_world, env):
+    # what no argument of the call holds, and the engine's own function reads
+    outcome, why, _ = compared(real_world, real_route("model.Model.dirt += 1\nresult = a @ b.mT"), env=env)
+    assert outcome == "failed" and "leaves something behind" in why, why
+
+
+def test_a_server_that_ends_by_itself_before_it_is_stopped_is_a_fault(world):
+    # after its last request: two first ones, five one by one and four at once
+    done, plan = planned(world, *chain_of(world, route(), env={"STAND_IN_DIES_AFTER": "11"}))
+    assert done.returncode == 0, done.stdout + done.stderr
+    _, _, runs = checked(world, plan, arms=("P",))
+    facts = json.loads((runs / "g0-P/facts.json").read_text())
+    assert facts["fault"] == "the server ended with 3 under the requests", facts["fault"]
+
+
+def test_a_patched_server_that_fails_with_the_contracts_off_fails_on_any_engine(world):
+    # it raises where the graphs are off alone, on an engine whose function is not the same twice
+    raising = 'if "disabled" in sys.argv:\n                raise ValueError("off")\n' + HANDS_BACK
+    outcome, why, _ = outcome_of(
+        world, "import sys\n" + route(answered="            " + raising), env={"STAND_IN_NOISE": "1"}
+    )
+    assert outcome == "failed" and "with the contracts off did not run" in why, why

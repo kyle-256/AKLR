@@ -534,12 +534,14 @@ class Machine:
         # the longest a server of this job took; before one did, what the sample's took, where the job says it
         return max(self.server_runs_s, default=self.job.get("server_s") or SERVER_S)
 
+    def servers_of(self, versions, repeats):
+        """The servers one `workload measure` starts: of two versions, one more each first, to see what it serves."""
+        return versions * (repeats + (versions > 1))
+
     def measure_s(self, versions, repeats):
         """The most one `workload measure` of ``versions`` versions, ``repeats`` times each, is given: MEASURE_S, or more
         where the servers it starts would not fit in that at what one has taken. run() ends it by the job's time anyway."""
-        # of two versions, one more server each is started first, to see what each of them serves
-        servers = versions * (repeats + (versions > 1))
-        return max(MEASURE_S, math.ceil(servers * self.server_s() * SERVER_SLACK))
+        return max(MEASURE_S, math.ceil(self.servers_of(versions, repeats) * self.server_s() * SERVER_SLACK))
 
     def too_late(self, needs):
         """Why work that may take ``needs`` seconds is not started, or None."""
@@ -552,7 +554,7 @@ class Machine:
         with it."""
         # the card check's servers answer a few requests and end: far shorter than one the workload is measured on
         check = max([CHECK_SERVERS * CHECK_SERVER_S, *self.check_runs_s])
-        workload = 2 * self.job["goal"]["repeats"] * self.server_s()
+        workload = self.servers_of(2, self.job["goal"]["repeats"]) * self.server_s()
         return check + workload + (0 if "patch" in files else ENTRIES_S)
 
     def resolve(self):
@@ -1307,7 +1309,7 @@ class Machine:
             patches, schemas, count = patches + mine, schemas | files, count + 1
         if count < 2:
             return
-        if why := self.too_late(2 * self.job["goal"]["repeats"] * self.server_s()):
+        if why := self.too_late(self.servers_of(2, self.job["goal"]["repeats"]) * self.server_s()):
             print(f"no combined measurement: {why}", flush=True)
             return
         self.hold_to_the_card(plan)
