@@ -1352,6 +1352,12 @@ class Machine:
             self.warm()
             self.keep_built()
             shutil.rmtree(self.work / "warm", ignore_errors=True)
+            # Of what the warm-up made in the measurements' --work, the client's checkout alone stays for the runs after
+            # it, which take it without the network. A measurement makes the rest for itself, and does not start where a
+            # version's import path is there already.
+            for made in (self.work / "version").glob("*"):
+                if made.name != "inferencex":
+                    shutil.rmtree(made) if made.is_dir() and not made.is_symlink() else made.unlink()
             # the client's checkout has to be as fetched for the runs after this one to take it without the network
             for made in list((self.work / "version/inferencex").rglob("__pycache__")):
                 shutil.rmtree(made)

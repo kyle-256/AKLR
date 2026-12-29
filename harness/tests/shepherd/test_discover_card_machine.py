@@ -39,40 +39,38 @@ if "-c" in words and "def unreached" in words[words.index("-c") + 1]:
     sys.exit(0)
 os.execv(words[0], words)
 """
-# in place of `workload measure`, for the run that compiles beforehand ("warm") and the measured ones: B is faster than
-# A by what STAND_IN_GAIN says, in the files it leaves; STAND_IN_WRONG makes the run with a change say something untrue
+# `workload measure` itself, for the run that compiles beforehand ("warm") and the measured ones: the tree's own
+# session, import paths, check of what each version serves, repetitions, comparison and results.json. Stood in is what
+# this host has no card, network or engine for, and nothing else. B is faster than A by what STAND_IN_GAIN says;
+# STAND_IN_WRONG makes the run with a change say something untrue
 MEASURE = """
-import json, os, sys, time
-from datetime import datetime, timezone
+import json, os, subprocess, sys, time
 from pathlib import Path
 words = sys.argv[1:]
-warming = words[0] == "warm"
-given = lambda name: [words[k + 1] for k, word in enumerate(words) if word == name]
-out, repeats = Path(given("--out")[0]), int(given("--repeats")[0])
+warming = words[:1] == ["warm"]
+words = words[warming:]
+given = lambda name, argv=words: [argv[k + 1] for k, word in enumerate(argv) if word == name]
 versions = [json.loads(Path(p).read_text()) for p in given("--version")]
-assert all(Path(v["checkout"], "aklr").is_dir() for v in versions)
-def changes(version):
+def changes_of(version):
     plugins = Path(version["checkout"]) / "aklr/plugins"
     found = [*plugins.glob("routes/decode_q1.py"), *plugins.glob("rehearsal_*.py")]
     return [p.name for p in [*found, *plugins.glob("routes/impls/*/*/stand_in.json")]]
 
 
-patched = [bool(changes(v)) for v in versions]
-conc = int(given("--concurrency")[0])
-asked = max(conc, 4)
-work = Path(given("--work")[0])
+patched = [bool(changes_of(v)) for v in versions]
+work, out = Path(given("--work")[0]), Path(given("--out")[0])
 alone = len(versions) == 1
 assert patched == ([False] if alone else [False, True]), patched
 if warming:
     (work / "inferencex/inferencex-e2e/__pycache__").mkdir(parents=True)
-    (work / "compiled-before").write_text("x")
+    (work.parent / "cache/compiled-before").write_text("x")
 else:
     # nothing an earlier shut-in run left
     assert not (work.parent / "left-by-a-run").exists(), list(work.parent.iterdir())
     (work.parent / "left-by-a-run").write_text("x")
     if alone:
         # nothing was compiled beforehand; what a first start compiles goes where the install says
-        assert not (work / "compiled-before").exists()
+        assert not (work.parent / "cache/compiled-before").exists()
         cache = work.parent / "cache/install"
         for name in ("flydsl-runtime/k/x.pkl", "flydsl-runtime/k/x.lock", "flydsl-runtime/k/y.lock",
                      "aklr-kernels/hip/k/d/built", "aklr-kernels/hip/k/d.lock"):
@@ -80,52 +78,99 @@ else:
             (cache / name).write_text("x")
     else:
         # what was compiled before anything was shut in is there again, and the client's checkout is as it was fetched
-        assert (work / "compiled-before").is_file()
+        assert (work.parent / "cache/compiled-before").is_file()
         assert not list((work / "inferencex").rglob("__pycache__"))
 gain = float(os.environ.get("STAND_IN_GAIN", "0.1"))
 # a change that gains nothing, for the flow's candidate that is to be rolled back
-if not alone and all("q2" in name for name in changes(versions[1])):
+if not alone and all("q2" in name for name in changes_of(versions[1])):
     gain = 0.001
 wrong = os.environ.get("STAND_IN_WRONG", "")
-stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-repetitions = []
-for repeat in range(repeats):
-    for label in ("A" if alone else "AB" if repeat % 2 == 0 else "BA"):
-        n = len(repetitions)
-        began = time.time()
-        time.sleep(1.2)
-        duration = 1.0 / (1 + repeat / 100) / (1 + gain if label == "B" else 1)
-        lied = label == "B" and wrong
-        returned = [100] * (asked - 1) + [7 if lied == "failed requests" else 100]
-        total = 900 * asked + sum(returned)
-        raw = {"total_token_throughput": total / duration, "p90_ttft_ms": 1.0, "p90_tpot_ms": 1.0}
-        if lied == "throughput":
-            raw["total_token_throughput"] *= 1.5
-        repetitions.append({"version": label, "started_at": stamp(began), "finished_at": stamp(time.time()),
-                            "error": None, "points": [{"workload": "w", "conc": conc, "status": "ok",
-                                                       "started_at": stamp(began), "raw": raw,
-                                                       "elapsed_s": round(time.time() - began, 1)}]})
-        folder = out / "repetitions" / f"{n + 1}-{label}"
-        (folder / f"w/c{conc}").mkdir(parents=True)
-        tokens = 1100000 if lied == "bigger pool" else 1000000
-        (folder / "server.log").write_text(
-            "server_args={}\\n"
+
+import e2e_perf.runtime as runtime
+import workload.__main__ as command
+import workload.changes as changes
+import workload.session as session
+from e2e_perf import client
+from workload.version import Version
+
+fraction = "0.5" if wrong == "set up otherwise" and not warming else "0.9"
+workload = {"id": "w", "isl": 900, "osl": 100, "num_prompts_per_conc": 1, "min_num_prompts": 4, "seed": 1,
+            "random_range_ratio": 1.0, "warmups_per_conc": 0, "dry_run_prompts_per_conc": 0, "concurrency": [4]}
+plan = {"framework": {"id": "sglang"}, "image": "stand/in", "client": {"repo": "o/c", "sha": "0" * 40},
+        "weights": {"repo": "org/m"}, "recipe_sha256": "0" * 64, "hardware": {}, "workloads": [workload],
+        "recipe": {"gpus": 1, "served_model_name": "m",
+                   "launch": {"command": ["serve", "--mem-fraction-static", fraction], "env": {}},
+                   "runtime": {"ready_timeout_s": 60, "poll_s": 1, "point_timeout_s": 60}}}
+# the workload, the image and the cards
+command.resolve = lambda *a: plan
+# the tests' trees are not whole checkouts: a version is read without the look for stack.json
+command.load = lambda path, label: Version(
+    label, (path.parent / json.loads(path.read_text())["checkout"]).resolve(), None, [], {})
+command.check_stack = lambda *a: None
+runtime.execution_identity = lambda p: ({"image": p["image"]}, {})
+runtime.observed_hardware = lambda: {"devices": []}
+runtime.validate_hardware = lambda *a: None
+runtime.server_packages = lambda f: {"sglang": "1"}
+runtime.fetch = lambda repo, sha, into, *a: (into / "inferencex-e2e").mkdir(parents=True, exist_ok=True) or into
+# the engine a version would be loaded into
+session.loaded = lambda version, *a: {"aklr": str(version.checkout / "aklr/__init__.py"), "entry_points": {}}
+
+
+def start(argv, env, host, log, cwd=None):
+    linked = next(Path(p) for p in env["PYTHONPATH"].split(os.pathsep) if "/versions/" in p)
+    label, checkout = linked.name, (linked / "aklr").resolve().parent
+    tokens = 1100000 if wrong == "bigger pool" and label == "B" else 1000000
+    said = ("server_args={}\\n"
             f"KV Cache is allocated. dtype: x, #tokens: {tokens}, K size: {tokens / 20000} GB, V size: "
             f"{tokens / 20000} GB\\n"
             f"max_total_num_tokens={tokens}, chunked_prefill_size=16384, available_gpu_mem=8.0 GB\\n"
             "Init Unified Radix Cache. Components: (x). Tree Core: RustUnifiedTreeCore\\n"
             "[pid=1] start build [module_a] under /x\\n\\x1b[32mfinish build [module_a], cost 1.0s \\x1b[0m\\n")
-        said = {"duration": duration, "input_lens": [900] * asked, "output_lens": returned, "num_prompts": asked,
-                "completed": asked, "total_output_tokens": sum(returned), "benchmark_outcome": {"failed": 0}}
-        (folder / f"w/c{conc}/result.json").write_text(json.dumps(said))
-out.mkdir(parents=True, exist_ok=True)
-run = {"workloads": [{"id": "w"}], "gpus": 1, "server_packages": {"sglang": "1"}}
-fraction = "0.5" if wrong == "set up otherwise" and not warming else "0.9"
-launch = {"command": ["serve", "--mem-fraction-static", fraction], "env": {"PYTHONPATH": str(versions[0])}}
-said = {"outcome": "measured", "repetitions": repetitions, "run": run,
-        "versions": {label: {"launch": launch} for label in ("A" if alone else "AB")}}
-(out / "results.json").write_text(json.dumps(said))
-(out / "not-a-record").symlink_to("/etc/hostname")
+    base = Path(versions[0]["checkout"]).resolve()
+    if env.get("AKLR_TRACE") == "all" and checkout != base and os.environ.get("STAND_IN_UNSEEN") != "1":
+        for route in changes.routes_changed(*changes.between_checkouts(base, checkout)):
+            for framework, target in route["targets"]:
+                said += (f"[aklr plugin] pid=1 framework={framework} target={target} route={route['route']} "
+                         "result=served reason=-\\n")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(said)
+    process = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    return runtime.Server(process, f"http://{label}.stand-in")
+
+
+sent = []
+
+
+def run_client(argv, inferencex, log, timeout):
+    said = lambda name: given(name, argv)[0]
+    label = said("--base-url").split("//")[1].split(".")[0]
+    asked = int(said("--num-prompts"))
+    repeat = sent.count(label)
+    if "dry-run" not in said("--result-dir"):
+        sent.append(label)
+    time.sleep(1.2)
+    duration = 1.0 / (1 + repeat / 100) / (1 + gain if label == "B" else 1)
+    lied = label == "B" and wrong
+    returned = [100] * (asked - 1) + [7 if lied == "failed requests" else 100]
+    total = 900 * asked + sum(returned)
+    result = {"total_token_throughput": total / duration * (1.5 if lied == "throughput" else 1), "p90_ttft_ms": 1.0,
+              "p90_tpot_ms": 1.0, "duration": duration, "input_lens": [900] * asked, "output_lens": returned,
+              "num_prompts": asked, "completed": asked, "total_output_tokens": sum(returned),
+              "benchmark_outcome": {"failed": 0}}
+    Path(said("--result-dir"), said("--result-filename")).write_text(json.dumps(result))
+    return 0
+
+
+runtime.start = session.start = start
+runtime.wait_ready = lambda *a, **k: None
+client.run = run_client
+# the tests' patches hook the engine themselves and declare no route for the command to look for
+judge = changes.judge
+changes.judge = lambda *a: (lambda rows, why: (rows, why if rows else None))(*judge(*a))
+code = command.main(["measure", *words])
+if out.is_dir():  # a run that came to nothing leaves no directory
+    (out / "not-a-record").symlink_to("/etc/hostname")
+sys.exit(code)
 """
 # job.py, leaving something behind that the next shut-in run must not find
 JOB = """
