@@ -33,7 +33,11 @@ directory:
                              sha256} of the accepted files, which B holds instead of the tree's
     card/<candidate>.json    {"not_run": why, "stand_in"} of one the machine did not start, having no time left for the
                              whole of it: it is not judged, and nothing else of it is written
-    stopped.json             {"why", "stand_in"}, where the program stopped before its end
+    stopped.json             {"why", "stand_in"}, where the program stopped before its end; with "card_broke" where
+                             a card of the job was found broken
+    card/<candidate>.json    also "card_broke": {"why", "suspect"} where a card was found broken after it: a suspect
+                             record may be of the broken card and is not judged
+    records/<run>/           the small files (json, jsonl, log) of each shut-in run, whatever came of it
 
 Nothing is taken from the machine on its word but these records; this stage and the next judge them. A candidate is
 judged on what was looked at: where a schema file of its plan has no result or says "not_measured", or the card check
@@ -417,9 +421,17 @@ class Card(ItemStage):
         if said and "server_stopped" in said:
             facts["server_stopped"] = said["server_stopped"] is True
         if said is None or "card" not in outputs:
-            return Outcome(FAILED, "no_card_record", "the card check", stopped(machine), facts=facts)
+            reason = (
+                "card_broke" if (read(machine / "stopped.json") or {}).get("card_broke") else "no_card_record"
+            )
+            return Outcome(FAILED, reason, "the card check", stopped(machine), facts=facts)
         if said.get("stand_in") and not context.rehearsal:
             return Outcome(FAILED, "stand_in", "the card check", "a stand-in's record", facts=facts)
+        if broke := said.get("card_broke"):
+            why = str(broke.get("why"))[:500] if isinstance(broke, dict) else "the card is broken"
+            if not isinstance(broke, dict) or broke.get("suspect") is not False:  # --resume runs it again
+                return Outcome(FAILED, "card_broke", "the card check", why, facts=facts)
+            facts["card_broke_later"] = why
         if said.get("not_run"):  # not judged: --resume runs it again
             return Outcome(FAILED, "no_time", "the card check", str(said["not_run"])[:500], facts=facts)
         if "measure_plan" in context.items("patch")[item]["outputs"]:

@@ -785,6 +785,7 @@ def test_a_kernel_that_crashes_costs_its_own_entry_and_its_other_sizes_go_last(t
     assert first["source_crashed"] == same["source_crashed"] == [SCHEMA]
     assert "source_crashed" not in third and "source_crashed" not in fourth
     assert steps.asked.count("card") == 1
+    assert first["card_sound"] is True and not any("card_sound" in one for one in (same, third, fourth))
     said = (tmp_path / "out/note.md").read_text()
     assert "## Kernels that crashed their process on the card" in said and "taken/a.json" in said
 
@@ -806,6 +807,7 @@ def test_a_kernel_that_only_raises_is_no_crash(tmp_path):
     first, second = rows_of(tmp_path)
     assert first["failed"] == "did_not_run" and second["suggested"]
     assert "crash" not in first and "source_crashed" not in second and "card" not in steps.asked
+    assert "card_sound" not in first
 
 
 def test_a_crash_in_validation_did_not_run_whatever_the_errors_said(tmp_path):
@@ -817,7 +819,7 @@ def test_a_crash_in_validation_did_not_run_whatever_the_errors_said(tmp_path):
 
     measure.run(tmp_path / "plan", tmp_path / "out", Dies(tmp_path, worse=["max_abs of out: 3 over 2"]), 1.0)
     [result] = rows_of(tmp_path)
-    assert result["failed"] == "did_not_run"
+    assert result["failed"] == "did_not_run" and result["card_sound"] is True
     assert "less exact than native" in result["why"] and "SIGABRT" in result["why"]
 
 
@@ -828,9 +830,21 @@ def test_a_card_that_fails_the_check_after_a_crash_measures_no_more(tmp_path):
         measure.run(tmp_path / "plan", tmp_path / "out", steps, 1.0)
     assert steps.measured == [SCHEMA] and not (tmp_path / "out/accepted").exists()
     first, *rest = rows_of(tmp_path)
-    assert first["failed"] == "did_not_run"
+    assert first["failed"] == "did_not_run" and first["card_sound"] is False
     for one in rest:
         assert one["failed"] == "not_measured" and "device lost" in one["why"] and SCHEMA in one["why"]
+        assert one["why"].startswith("not measured: the card is broken: ")
+
+
+def test_what_was_measured_before_the_card_broke_says_so(tmp_path):
+    of_kernels(tmp_path, "a", "b", "c")
+    steps = Faulting(tmp_path, {OTHER}, broken="in a new process, which exited 1")
+    with pytest.raises(SystemExit, match="did not pass a small check after a crash"):
+        measure.run(tmp_path / "plan", tmp_path / "out", steps, 1.0)
+    first, second, third = rows_of(tmp_path)
+    assert first["suggested"] and first["card_broke_later"] == "in a new process, which exited 1"
+    assert second["card_sound"] is False and third["failed"] == "not_measured"
+    assert "card_broke_later" not in third
 
 
 def test_a_program_cut_off_before_its_checks_are_done_has_every_row(tmp_path):

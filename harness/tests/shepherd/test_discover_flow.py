@@ -208,6 +208,36 @@ def test_why_the_machine_program_stopped_is_kept(tmp_path):
     (tmp_path / "stopped.json").write_text(json.dumps(said))
     outcome = Card()._judge(None, tmp_path, "decode-q1", {"gone_verified": True})
     assert (outcome.reason, outcome.error) == ("no_card_record", said["why"])
+    # one the program did not come to because a card broke is not one that left no record of itself
+    (tmp_path / "stopped.json").write_text(json.dumps(said | {"card_broke": True}))
+    outcome = Card()._judge(None, tmp_path, "decode-q1", {"gone_verified": True})
+    assert (outcome.status, outcome.reason, outcome.error) == ("failed", "card_broke", said["why"])
+
+
+@pytest.mark.parametrize(
+    ("broke", "judged"),
+    [
+        ({"why": "the card is broken", "suspect": False}, True),
+        ({"why": "the card is broken", "suspect": True}, False),
+        ({"why": "the card is broken"}, False),
+        ("garbled", False),
+    ],
+    ids=["taken before it broke", "taken since it was last right", "not said", "not a record"],
+)
+def test_a_record_of_a_broken_card_is_not_judged(tmp_path, broke, judged):
+    from discover.flow.stages.card import Card
+
+    (tmp_path / "card").mkdir()
+    record = {"card_broke": broke, "hit": {"served": False}, "precision": {"above_native": False}}
+    record["vram"] = {"fits": True}
+    (tmp_path / "card/c1.json").write_text(json.dumps(record))
+    context = SimpleNamespace(rehearsal=False, items=lambda _: {"c1": {"outputs": {}}})
+    outcome = Card()._judge(context, tmp_path, "c1", {"gone_verified": True})
+    if judged:  # its own numbers decide, and say when they were taken
+        assert (outcome.status, outcome.reason) == ("judged", "not_hit")
+        assert outcome.facts["card_broke_later"] == "the card is broken"
+    else:
+        assert (outcome.status, outcome.reason) == ("failed", "card_broke")
 
 
 @pytest.mark.parametrize(
@@ -1233,6 +1263,9 @@ def test_the_report_says_a_candidate_out_of_time_was_not_done_and_not_that_it_fa
     lines = written.markdown(said | {"used": {"machine_starts": 0, "card_hours": 0}})
     assert "| decode-Q9 | card | not done |  | not done: not enough time |" in lines
     assert "not judged" not in lines
+    entry["reason"] = "card_broke"
+    lines = written.markdown(said | {"used": {"machine_starts": 0, "card_hours": 0}})
+    assert "| decode-Q9 | card | not done |  | not done: the card broke |" in lines
 
 
 def test_the_machine_is_held_to_what_the_provider_says_of_its_set_up(monkeypatch):

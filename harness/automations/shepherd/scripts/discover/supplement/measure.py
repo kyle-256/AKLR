@@ -685,11 +685,17 @@ def run(plan_dir, out, steps, least):
             crashed.setdefault(entry["from"], []).append(entry["schema"])
             # the other sizes of a kernel that crashed are still tried, after every kernel that has not
             waiting.sort(key=lambda one: (kernel_at(one[1]) in late, one[1]["from"] in crashed))
-            if unusable := steps.card_fault():
-                why = f"after {entry['schema']} crashed, the card did not pass a small check, {unusable}"
+            unusable = steps.card_fault()
+            # the crash is an answer about the kernel only where the card is then seen to be right in a new process
+            results[index]["card_sound"] = not unusable
+            if unusable:
+                why = f"the card is broken: after {entry['schema']} crashed, it did not pass a small check, {unusable}"
                 for other, left, checked in waiting:
                     results[other] = unmeasured(left, checked, why)
                 waiting = []
+                for one in results:  # what was measured keeps its numbers and says when they were taken
+                    if one.get("failed") != "not_measured":
+                        one["card_broke_later"] = unusable
         for one in results:
             if one["from"] in crashed:
                 one["source_crashed"] = crashed[one["from"]]
