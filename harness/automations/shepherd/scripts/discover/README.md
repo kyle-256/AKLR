@@ -371,6 +371,37 @@ It is off. To turn it on (`workflows/discover-rehearsal.yml`), set the repositor
 Each of them also needs write access; with the list empty nobody can ask. The code that runs is the default branch's
 commit of the run. The command is read from that branch too, so it works once the workflow is merged there.
 
+## The whole chain for one workload
+
+`discover.flow` goes from the sample to the same workload served with and without the change, and keeps the change or
+rolls it back. `runner.json` describes the machine and is set up once; the run is said on the command line. The names
+and paths below are examples.
+
+```bash
+export PYTHONPATH=harness/automations/shepherd/scripts
+run="--runner runner.json --workload example-model/mi355x1/sglang/8k1k --concurrency 32 --out runs/example-1"
+# what there is to authorize; nothing is started
+python3 -m discover.flow $run --request-grant runs/example-1.asked.json
+# whoever assigns the cards fills in the limits left empty there, and signs
+python3 -m discover.grant sign --request runs/example-1.asked.json --out runs/example-1.grant.json --by someone
+# the run; after a stop, the same words with --resume
+python3 -m discover.flow $run --grant runs/example-1.grant.json
+```
+
+- Also: `--goal` (`total_token_throughput`, `p90_ttft_ms` or `p90_tpot_ms`), `--candidates` (4), and `--sample <id>` or
+  `--new-sample` where a kept sample that fits is not to be used.
+- The limits: `machine_starts`, `card_hours`, the `gpus` and `job_s` of one job, `queue_s`, `model` (requests, input,
+  output and weighted input tokens) and `not_after`.
+- An authorization holds for one run, and for the directory, configuration, runner, programs, provider of machines (with
+  the programs beside it) and gate it was asked for. `discover.grant show --out <grant>` says what was used.
+- A machine that was made and never ran the job counts as a start, and one more is had in its place. Once a job has run
+  on a machine and not ended well, nothing more is admitted: another try takes another authorization.
+- `runner.json` may name the card program as `{scripts}/discover/card/machine.py`, and its `provider_settings` name the
+  `name_prefix` of its machines. Where the provider can say that the machine's set-up lacks something, ① stops on it.
+
+The stages and what a resumed run does again: `flow/__init__.py`, `flow/engine.py`. Without a GPU or a model:
+`python3 -m discover.flow --rehearse --out <new directory>`.
+
 ## Limits
 
 - Every gain is an upper bound from the sample. None was measured.
@@ -413,6 +444,7 @@ commit of the run. The command is read from that branch too, so it works once th
 |---|---|
 | `local.py`, `simulate.py`, `demo/` | the three ways to run it by hand |
 | `intake.py`, `job.py`, `publish.py` | the steps of the workflow |
+| `flow/`, `grant.py` | the whole chain for one workload, and the authorization of its machines |
 | `new_sample.py`, `registry.py`, `verdicts.py`, `weights_first.py` | taking a new sample, keeping it, and what it has to show |
 | `capture.py` | sampling on the machine |
 | `warm_cache.py` | what one sampling compiled, kept for the next |
