@@ -174,6 +174,14 @@ def test_what_the_check_said_decides_where_a_change_goes(row, result, facts, des
     assert (place and place.destination) == destination
 
 
+def test_the_reason_keeps_what_became_of_the_builder():
+    result = {"verdict": "undecided", "why": "the sample gives no value for parameter 'self' of f"}
+    row = PASSING | {"why": f"{result['why']}; no builder made them: 3 tries, the last: it does not stand"}
+    assert routing.after_check(row, result)[1].why == row["why"]
+    # a row that says something else is not put in the record's place
+    assert routing.after_check(PASSING | {"why": "not asked for"}, result)[1].why == result["why"]
+
+
 def case_of(directory, function="f"):
     directory.mkdir(parents=True)
     case = {"call_site": {"file": "a.py", "function": function}, "takeover": {"contract": "gemm@1.0"}}

@@ -815,6 +815,7 @@ def main():
                 case["call_site"],
                 seen_by_engine,
                 device,
+                (case.get("native") or {}).get("chains") or [],
             )
         if problem or case.get("build_only"):
             why = f"the built call does not stand: {problem['why_not']}" if problem else "built"

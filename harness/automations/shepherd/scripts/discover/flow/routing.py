@@ -149,6 +149,8 @@ def after_check(row, result):
     cause = result.get("cause_code") or ""
     facts = {"wiring": wiring, "numbers": numbers, "cause": cause}
     why = str(result.get("why") or "the check gives no reason")
+    if str(row.get("why") or "").startswith(why):
+        why = str(row["why"])  # with what the chain added: what became of the builder that was asked
     if tests.get("exit") != 0:
         return facts, Place(UNCLEAR, "tests_failed", "the patch's tests did not pass")
     if tests.get("doubles_unheld"):

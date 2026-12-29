@@ -209,7 +209,15 @@ def told(t):
     return f"{t['op']} argument {t['position']}: {t['shape']} {t['dtype']} stride {t.get('stride')}"
 
 
-def unmet(records, native_ops, seen):
+def not_run(ops, chains, ran):
+    """The operators of ``ops`` that nothing in ``ran`` stands for. Each kind of launch of one needs the operator
+    itself or one it was launched inside (handoff.native_of "chains"): a card's run shows what a composite operator
+    runs inside it, a fake tensor's only the composite one."""
+    launched = {op: [chain for chain in chains if chain[0] == op] or [[op]] for op in ops}
+    return [op for op in ops if not all(ran.intersection(chain) for chain in launched[op])]
+
+
+def unmet(records, native_ops, seen, chains=()):
     missing = []
     for record in records:
         space, _, name = record["op"].partition("::")
@@ -226,7 +234,10 @@ def unmet(records, native_ops, seen):
             )
         if not hit:
             missing.append(told(record))
-    missing += [f"operator {op} never ran" for op in native_ops if op not in seen.names]
+    for op in not_run(native_ops, chains, seen.names):
+        outer = sorted({o for chain in chains if chain[0] == op for o in chain[1:]})
+        around = f" (nor, around it, {', '.join(outer)})" if outer else ""
+        missing.append(f"operator {op} never ran{around}")
     return missing
 
 
@@ -260,7 +271,7 @@ def kept(text, head=300, tail=1500):
     return text if len(text) <= head + tail else f"{text[:head]}\n[...]\n{text[-tail:]}"
 
 
-def check(torch, source, original, module, records, native_ops, stack, site, seen, device):
+def check(torch, source, original, module, records, native_ops, stack, site, seen, device, chains=()):
     """None if the built call reproduces the record; else what was wrong, said to whoever wrote build(). The
     caller holds the fake tensor mode."""
     if not records:
@@ -296,7 +307,7 @@ def check(torch, source, original, module, records, native_ops, stack, site, see
                 bodies_run(previous)
     if len(failed) == 2:
         return failed[0]
-    if missing := unmet(records, native_ops, seen):
+    if missing := unmet(records, native_ops, seen, chains):
         observed = sorted({told(t) for t in seen.ops + seen.launches})
         return {
             "why_not": "the run does not reproduce the record",

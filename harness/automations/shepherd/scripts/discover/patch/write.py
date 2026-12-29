@@ -13,6 +13,7 @@ a patch made outside the sandbox, and verify.py judges that patch, not the agent
 """
 
 import argparse
+import ast
 import io
 import json
 import os
@@ -207,12 +208,79 @@ def tests_of(stage, made, names, out):
 def unheld_doubles(tree, names):
     """The test files of ``names`` that stand something in for AKLR by other means than monkeypatch.setattr, which
     the run does not hold to a contract: what they show is no evidence that the op takes the call."""
-    other = re.compile(r"""mock\.patch|sys\.modules(\[|, )\s*["']aklr\.""")
     return [
         name
         for name in names
-        if (tree / name).is_file() and other.search((tree / name).read_text("utf-8", "replace"))
+        if (tree / name).is_file() and stands_in((tree / name).read_text("utf-8", "replace"))
     ]
+
+
+def stands_in(source):
+    """Whether ``source`` uses mock.patch, or puts something of its own where AKLR's is through sys.modules: an
+    entry of it, or an attribute of a module read out of it. Reading a module, deleting from it and
+    monkeypatch.setattr (which the run holds) put nothing there. A source that does not parse counts as one."""
+    if re.search(r"mock\.patch", source):
+        return True
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return True
+
+    def of_aklr(key):
+        return isinstance(key, ast.Constant) and str(key.value).startswith("aklr.")
+
+    def modules(node):
+        return ast.unparse(node) == "sys.modules"
+
+    names = set()  # bound to an AKLR module read out of sys.modules, or to something of one
+
+    def read(node):
+        """Whether ``node`` is an AKLR module of sys.modules, or something reached through one."""
+        while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
+            if isinstance(node, ast.Subscript) and modules(node.value):
+                return of_aklr(node.slice)
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr == "get" and modules(func.value):
+                    return bool(node.args) and of_aklr(node.args[0])
+                return False
+            node = node.value
+        return isinstance(node, ast.Name) and node.id in names
+
+    bound = [n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr))]
+    for _ in bound:  # one name may come from another
+        for node in bound:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if node.value is not None and read(node.value):
+                names |= {t.id for t in targets if isinstance(t, ast.Name)}
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store):
+            if (isinstance(node, ast.Subscript) and modules(node.value) and of_aklr(node.slice)) or read(
+                node.value
+            ):
+                return True
+        if not isinstance(node, ast.Call):
+            continue
+        func, args = node.func, node.args
+        method = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if method == "setattr" and isinstance(func, ast.Name) and args and read(args[0]):
+            return True
+        if method in ("setitem", "setdefault", "__setitem__", "update"):
+            if method == "setitem" and args:
+                where, args = args[0], args[1:]
+            else:
+                where = func.value if isinstance(func, ast.Attribute) else None
+            if where is None:
+                continue
+            keys = [k for a in args[:1] for k in (a.keys if isinstance(a, ast.Dict) else [a])]
+            if modules(where) and any(of_aklr(k) for k in keys if k is not None):
+                return True
+            if read(where) or (
+                isinstance(where, ast.Attribute) and where.attr == "__dict__" and read(where.value)
+            ):
+                return True
+    return False
 
 
 def outcome_of(patch, checked):
