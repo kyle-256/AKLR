@@ -186,6 +186,8 @@ def question_faults(row, handed, verdict):
         faults.append("its tests did not pass")
     if tests.get("doubles_unheld"):
         faults.append("its tests stand in for AKLR in a way nothing held to the op's contract")
+    if tests.get("wired") is not True:
+        faults.append("none of its tests shows the op's double taking a call of its contract")
     if fixed := (verdict.get("values") or {}).get("fixed_constants"):
         faults.append(f"the patch keeps {fixed[0]} where the engine's own follows what the call holds")
     return faults

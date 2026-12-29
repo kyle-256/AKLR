@@ -384,7 +384,9 @@ def tests_said(tests):
     if not tests:
         return "-"
     said = "passed" if tests.get("exit") == 0 else "failed"
-    return f"{said}, unheld doubles (no evidence)" if tests.get("doubles_unheld") else said
+    if tests.get("doubles_unheld"):
+        return f"{said}, unheld doubles (no evidence)"
+    return said if tests.get("wired") is True else f"{said}, no case reaches the op"
 
 
 def table(rows):
