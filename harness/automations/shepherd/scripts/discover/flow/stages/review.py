@@ -7,7 +7,7 @@ card/plan.py asks of a review record). A candidate of schema files alone passes 
 """
 
 from discover import agents, provider
-from discover.flow import rehearse, reviewer, state
+from discover.flow import rehearse, reviewer, routing, state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
 
 STEP = "the review"
@@ -62,6 +62,9 @@ class Review(ItemStage):
             record = {"patch_sha256": digest, "reviewer": name, "conclusion": reviewer.ALLOWED, "why": why}
             # the cause is the check's, never the reviewer's
             record["cause"] = reviewer.cause_of(context.facts("verify", item))
+            # for the person who reads the record: the agent judges where code may run and is not shown this
+            if differs := context.facts("triage", item).get("numeric_difference"):
+                record["left_for_a_person"] = routing.left_open(differs)
             state.write_json(out / f"{item}.json", record)
             outcomes[item] = Outcome(PASSED, outputs={"record": f"{item}.json"})
         return outcomes

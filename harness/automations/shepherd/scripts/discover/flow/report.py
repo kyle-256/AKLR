@@ -1,6 +1,6 @@
 """report.md and report.json of a run, made from its records alone."""
 
-from discover.flow import rounds, state
+from discover.flow import rounds, routing, state
 from discover.flow.interface import FAILED, JUDGED, PASSED
 
 ENDED = {0: "complete", 1: "stopped", 3: "complete, with something not confirmed"}
@@ -50,6 +50,8 @@ def collect(records, stages, ended, reached):
             # points of one question that need a kernel, whatever became of its others
             if to_write := entry.get("facts", {}).get("to_write"):
                 held["to_write"] = to_write
+            if differs := entry.get("facts", {}).get("numeric_difference"):
+                held["numeric_difference"] = differs
             # both versions of a measured schema file are kept: the one frozen before the card, and the machine's
             for of_stage, output, key in SCHEMA_FILES:
                 if stage.name == of_stage and output in entry.get("outputs", {}):
@@ -167,6 +169,8 @@ def markdown(said):
                 status, why = "not done", NOT_DONE[why]
             lines.append(f"| {item} | {held['stage']} | {status} | {held['destination']} | {why} |")
         for item, held in sorted(said["candidates"].items()):
+            if differs := held.get("numeric_difference"):
+                lines += ["", f"{item}: {routing.left_open(differs)}"]
             if to_write := held.get("to_write"):
                 points = "; ".join(f"{one['contract']} {list(one['axes'].values())}" for one in to_write)
                 lines += ["", f"{item}, points that still need a kernel: {points}."]

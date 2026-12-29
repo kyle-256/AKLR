@@ -199,6 +199,49 @@ def test_what_the_diagnosis_holds_on_precision_goes_with_the_case(dispatch, held
     assert handoff.precision_held({"dispatch": dispatch}) == held
 
 
+ONLY_DIFFERS = {"to": "hold", "holds": ["numeric_difference"], "said": []}
+BY_REVIEW = {"kind": "gain", "review_kind": "accuracy", "said": "read by name"}
+
+
+def differing(dispatch=ONLY_DIFFERS, after_wiring="ready", said="one side rounds once more"):
+    entry = answer() | ({"numeric_difference": said} if said else {})
+    return question("Q1", "declined", ["h1"], entry, after_wiring=after_wiring, dispatch=dispatch)
+
+
+def test_a_difference_of_numbers_alone_goes_with_the_case_to_the_comparison_in_service(tmp_path):
+    handed(tmp_path, [differing()], ["h1"])
+    case = json.loads((tmp_path / "out/decode-q1/case.json").read_text())
+    assert case["numeric_difference"] == ["one side rounds once more"] and "held" not in case
+    # so a match without a card stands, and the card is what compares
+    said = verdict.judge(CASE | {"numeric_difference": case["numeric_difference"]}, facts(), TOUCHED)
+    assert said["verdict"] == "taken"
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        {"after_wiring": "needs_points"},
+        {"after_wiring": None},
+        {"said": None},  # a hold that says nothing is not one that can be carried to whoever merges
+        {"dispatch": ONLY_DIFFERS | {"holds": ["numeric_difference", "constants"]}},
+        {"dispatch": ONLY_DIFFERS | {"holds": ["numeric_difference", "does_not_bind"]}},
+        {"dispatch": ONLY_DIFFERS | {"holds": ["numeric_difference", "doubted"]}},
+        {"dispatch": ONLY_DIFFERS | {"holds": ["numeric_difference", "incomplete"]}},
+        {"dispatch": ONLY_DIFFERS | {"holds": ["constants"]}},
+        {"dispatch": ONLY_DIFFERS | {"holds": []}},
+        {"dispatch": ONLY_DIFFERS | {"kinds": ["accuracy"]}},
+        {"dispatch": ONLY_DIFFERS | {"settle_first": [BY_REVIEW]}},
+    ],
+)
+def test_anything_beside_the_difference_leaves_the_question_as_it_was(tmp_path, more):
+    asked = differing(**more)
+    assert handoff.left_to_the_comparison(asked) == []
+    handed(tmp_path, [asked], ["h1"])
+    case = json.loads((tmp_path / "out/decode-q1/case.json").read_text())
+    assert "numeric_difference" not in case
+    assert ("held" in case) == (handoff.precision_held(asked) is not None)
+
+
 def test_a_match_does_not_settle_what_is_held_on_precision():
     assert verdict.judge(CASE, facts(), TOUCHED)["verdict"] == "taken"
     said = verdict.judge(CASE | {"held": "the native norm's precision was not read"}, facts(), TOUCHED)

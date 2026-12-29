@@ -103,12 +103,30 @@ def of_the_handoff(row, handed, held):
     return Place(ROUTE, "route", "wiring alone reaches AKLR; what serves it is found by the check")
 
 
-def place(row, handed=None, tiers=(), held=None):
+# the one hold of the ranking that the comparison in service answers, where the handoff's case says that it does
+DIFFERS = "numeric_difference"
+# what is said wherever a change that went on past that hold is named: a run cannot tell from a description of a
+# difference whether the calls it compared held the inputs that the description is about
+INPUTS_UNCHECKED = (
+    "Whether the workload reached the inputs on which the two sides are said to differ is not established: they count "
+    "as not checked, and a person has to look before this is merged."
+)
+
+
+def left_open(differs):
+    """The two sides' stated difference, on one line, with what it leaves to a person."""
+    said = "; ".join(" ".join(str(one).split()) for one in differs)
+    return f"AKLR and the engine are said to differ: {said.rstrip('.')}. {INPUTS_UNCHECKED}"
+
+
+def place(row, handed=None, tiers=(), held=None, differs=()):
     """``row``: the ranked question with its "section". ``handed``: its row of the handoff's index. ``tiers``: the
-    statuses of its points. ``held``: what the handoff's case says the diagnosis holds its precision on."""
+    statuses of its points. ``held``: what the handoff's case says the diagnosis holds its precision on. ``differs``:
+    the difference of the numbers that the case leaves to the comparison in service: a question that the ranking holds
+    on that and on nothing else goes on."""
     if row["section"] == "said" and (said := SAID.get(row.get("verdict"))):
         return Place(said[0], row["verdict"], said[1])
-    if row["section"] == "hold":
+    if row["section"] == "hold" and not (differs and set(row.get("holds") or {}) == {DIFFERS}):
         return Place(PERSON, "held", held_text(row.get("holds") or {}) or "the ranking holds it")
     if row["section"] == "low":
         return Place(LATER, "low_gain", "the most it could gain is under the ranking's floor")

@@ -240,6 +240,22 @@ def test_a_record_of_a_broken_card_is_not_judged(tmp_path, broke, judged):
         assert (outcome.status, outcome.reason) == ("failed", "card_broke")
 
 
+@pytest.mark.parametrize("outcome", ["undecided", "wired_numbers_unchecked"])
+def test_a_change_whose_numbers_the_card_did_not_compare_is_not_judged(tmp_path, outcome):
+    from discover.flow.stages.card import Card
+
+    (tmp_path / "card").mkdir()
+    evidence = {"outcome": outcome, "why": ["no served call was compared"], "served_calls": 3}
+    record = {"hit": {"served": True, "evidence": evidence}, "precision": {"above_native": True}}
+    record |= {"vram": {"fits": True}, "patch_sha256": "0" * 64}
+    (tmp_path / "card/c1.json").write_text(json.dumps(record))
+    held = {"c1": {"outputs": {"patch": {"sha256": "0" * 64}}}}
+    context = SimpleNamespace(rehearsal=False, items=lambda _: held)
+    judged = Card()._judge(context, tmp_path, "c1", {"gone_verified": True})
+    assert (judged.status, judged.reason) == ("failed", "card_undecided")
+    assert "no served call was compared" in judged.error
+
+
 @pytest.mark.parametrize(
     "fault, stage, expected",
     [
@@ -611,6 +627,36 @@ def left_open(place, run):
         for entry in decided
         if entry["destination"] not in ("kept", "rolled_back")
     }
+
+
+def test_a_stated_difference_is_said_to_be_unchecked_in_everything_that_is_kept(done, tmp_path):
+    """What ⑤ lets on past a difference of numbers: the rehearsal's own triage stands in for ⑤, so its record is given
+    what the real one leaves, and every later stage is made again from it."""
+    place = copy_of(done, tmp_path)
+    [record] = (place / "run").glob("*-triage/attempt-1/stage.json")
+    said = json.loads(record.read_text())
+    said["items"][KEPT]["facts"]["numeric_difference"] = ["one side rounds once more"]
+    record.write_text(json.dumps(said))
+    rehearse(place, "--resume")
+    assert candidate(place, KEPT)[0] == "kept"
+    *_, kept = sorted((place / "run").glob("*-decide/attempt-*/kept.json"))
+    for held in json.loads(kept.read_text())["kept"]:
+        assert "one side rounds once more" in held["before_merge"]
+        assert "before this is merged" in held["before_merge"]
+    *_, review = sorted((place / "run").glob(f"*-review/attempt-*/{KEPT}.json"))
+    assert "one side rounds once more" in json.loads(review.read_text())["left_for_a_person"]
+    *_, shown = sorted((place / "run").glob(f"*-review/attempt-*/{KEPT}.diff"))
+    assert "rounds once more" not in shown.read_text()  # the agent that allows the code is not shown it
+    assert f"{KEPT}: AKLR and the engine are said to differ" in (place / "run/report.md").read_text()
+    left = json.loads((place / "run/next/next.json").read_text())
+    assert "before this is merged" in left["patches"][0]["before_merge"]
+    message = subprocess.run(
+        ["git", "-C", str(place / "run/next/repo.git"), "log", "-1", "--format=%B", left["commit"]],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"- {KEPT}: AKLR and the engine are said to differ" in message.stdout
 
 
 def test_the_next_round_waits_for_a_person_who_names_what_was_kept(tmp_path):

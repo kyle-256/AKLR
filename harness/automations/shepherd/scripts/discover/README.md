@@ -402,6 +402,14 @@ python3 -m discover.flow $run --grant runs/example-1.grant.json
 - `runner.json` may name the card program as `{scripts}/discover/card/machine.py`, and its `provider_settings` name the
   `name_prefix` of its machines. Where the provider can say that the machine's set-up lacks something, ① stops on it.
 
+What the ranking holds goes to a person, with one exception. A question held on `numeric_difference` and on nothing
+else, whose kernel exists for every entry, gets its change written: the difference it states is one the comparison in
+service (⑧) answers, both sides against one reference on the same inputs, with the change kept only where its error is
+no larger than the engine's. Where ⑧ did not make that comparison, or could not make all of it, the change is not kept.
+The stated difference goes with the change into the review's record, the report and, where it is kept, `kept.json` and
+the next round's commit, each saying that whether the workload reached the inputs it is about is not established and
+that a person has to look before merging. The reviewing agent (⑦+) is not shown it.
+
 The stages and what a resumed run does again: `flow/__init__.py`, `flow/engine.py`. Without a GPU or a model:
 `python3 -m discover.flow --rehearse --out <new directory>`.
 
