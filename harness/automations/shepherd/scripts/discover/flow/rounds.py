@@ -207,7 +207,8 @@ def _commit(context, directory, kept):
                 raise Refused(f"two of what was kept change {name}, each in its own way")
             said = {"candidate": item, "path": name, "sha256": digest}
             measured.append(said | {"source": source.relative_to(context.out).as_posix()})
-        lines.append(f"- {item}")
+        note = f": {held_one['before_merge']}" if "before_merge" in held_one else ""
+        lines.append(f"- {item}{note}")
     made = _tree_of(repository, base, patches, files)
     name, email = _identity(tree)
     env = os.environ.copy()
@@ -312,7 +313,7 @@ def write(context, complete):
         if kept:
             commit, measured = _commit(context, directory, kept)
             patches = [
-                {"candidate": k["candidate"], "patch": k["patch"], "sha256": k["sha256"]}
+                {name: k[name] for name in ("candidate", "patch", "sha256", "before_merge") if name in k}
                 for k in kept
                 if "patch" in k
             ]

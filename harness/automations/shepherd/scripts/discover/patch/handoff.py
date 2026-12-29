@@ -493,12 +493,31 @@ def declined_findings(declined):
     )
 
 
+def reserved_on_accuracy(dispatch):
+    """Whether a reservation of the analysis or of its review is about accuracy."""
+    settle = dispatch.get("settle_first") or []
+    kinds = [*(dispatch.get("kinds") or []), *(one.get(k) for one in settle for k in ("kind", "review_kind"))]
+    return "accuracy" in kinds
+
+
+def left_to_the_comparison(question):
+    """What the diagnosis says the two sides' numbers differ in, where that is all it holds the question on and a
+    kernel that serves the call exists: comparing both sides with one reference on the same inputs in service, where
+    the new one may be no further off than the engine's, is the answer to it. Empty otherwise."""
+    dispatch = question.get("dispatch") or {}
+    if question.get("after_wiring") != "ready" or dispatch.get("holds") != ["numeric_difference"]:
+        return []
+    if reserved_on_accuracy(dispatch):
+        return []
+    said = [str(one.get("numeric_difference") or "") for one in question["originals"]]
+    return list(dict.fromkeys(filter(None, said)))
+
+
 def precision_held(question):
     """What the diagnosis left open about the two sides' numbers, or None."""
     dispatch = question.get("dispatch") or {}
     settle = dispatch.get("settle_first") or []
-    kinds = [*(dispatch.get("kinds") or []), *(one.get(k) for one in settle for k in ("kind", "review_kind"))]
-    if "accuracy" not in kinds and not set(dispatch.get("holds") or []) & set(PRECISION_HOLDS):
+    if not reserved_on_accuracy(dispatch) and not set(dispatch.get("holds") or []) & set(PRECISION_HOLDS):
         return None
     said = dispatch.get("said") or [one.get("said") for one in settle]
     said = [said] if isinstance(said, str) else said
@@ -694,7 +713,9 @@ def main(argv=None):
         }
         if declined:
             case["declined"] = {k: declined[k] for k in ("route", "file", "line", "source", "values")}
-        if held := precision_held(question):
+        if differs := left_to_the_comparison(question):
+            case["numeric_difference"] = differs
+        elif held := precision_held(question):
             case["held"] = held
         if aiter_said := aiter_of(manifest, sources):
             case["aiter"] = aiter_said

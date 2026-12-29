@@ -91,7 +91,9 @@ is handed back, and with the patch it is then tried at values of the condition t
 where nothing is handed back does not count. Where the source cannot be told, the change goes to a person, not to a
 refusal. Where either run does not get an answer, the check is tried once more with a builder, and else the row is
 undecided. What the diagnosis holds on precision stays unchecked here, whatever the comparison on this machine says
-(`numbers.cannot`: `held`).
+(`numbers.cannot`: `held`). One case is not held here: a question held on `numeric_difference` alone, with its kernel
+there (`after_wiring`: `ready`). Its case carries the stated difference under `numeric_difference` in place of `held`,
+and the comparison on a card is what answers it: a match on this machine keeps nothing by itself.
 
 ## What "taken" means
 

@@ -10,7 +10,7 @@ After a card was used, what it ran on has to be seen restored: the server stoppe
 tree as it was. Where one of them is not seen, this stage fails as unconfirmed and says which.
 """
 
-from discover.flow import state
+from discover.flow import routing, state
 from discover.flow.interface import PASSED, Done, Stage
 from discover.flow.stages.card import read
 from discover.flow.stages.compare import judge
@@ -81,6 +81,8 @@ class Decide(Stage):
             if decision["destination"] != "kept":
                 continue
             held = {"candidate": item}
+            if differs := tables["triage"].get(item, {}).get("facts", {}).get("numeric_difference"):
+                held["before_merge"] = routing.left_open(differs)
             if "patch" in tables["patch"][item]["outputs"]:
                 held["patch"] = str(context.output("patch", "patch", item).relative_to(context.out))
                 held["sha256"] = tables["patch"][item]["outputs"]["patch"]["sha256"]

@@ -97,9 +97,10 @@ def judged(context, out, item, row, handed, points):
     key = (row["phase"], str(row["id"]))
     passed, listed = handed.get(key), points.get(key, [])
     here = out / "targets" / passed["id"] if passed and passed.get("handed_over") else None
-    held = json.loads((here / "case.json").read_text()).get("held") if here else None
+    case = json.loads((here / "case.json").read_text()) if here else {}
+    differs = case.get("numeric_difference") or []
     tiers = {one["tier"] for one in listed}
-    place = routing.place(row, passed, tiers, held)
+    place = routing.place(row, passed, tiers, case.get("held"), differs)
     measuring = place.kind == routing.MEASURE and place.reason == "unmeasured"
     not_now = measurable(context, out, item, row) if measuring else ""
     lacking = [one for one in listed if one["tier"] in routing.NEEDS_WRITING]
@@ -112,6 +113,8 @@ def judged(context, out, item, row, handed, points):
     facts = {"class": place.kind, "handoff": passed["id"] if here else None}
     if to_write:
         facts["to_write"] = to_write
+    if differs and place.kind != routing.PERSON:
+        facts["numeric_difference"] = differs
     state.write_json(out / f"{item}.json", facts | {"why": place.why, "points": listed})
     outputs = {"triage": f"{item}.json"}
     if lacking:

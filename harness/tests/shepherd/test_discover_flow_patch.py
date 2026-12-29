@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
-from discover.flow import routing, state  # noqa: E402
+from discover.flow import report, routing, state  # noqa: E402
 from discover.flow.interface import FAILED, JUDGED, PASSED, Stop  # noqa: E402
 from discover.flow.stages import patch, triage, verify  # noqa: E402
 
@@ -71,6 +71,74 @@ def test_every_question_has_somewhere_to_go(given, kind, destination):
     place = routing.place(given["row"], given.get("handed"), given.get("tiers", ()), given.get("held"))
     assert (place.kind, place.destination) == (kind, destination)
     assert place.reason and place.why
+
+
+DIFFERS = ["one side rounds once more; an empty row gives 0 there\nand nan here"]
+
+
+def on_hold(*holds, **more):
+    return ranked("hold", holds=dict.fromkeys(holds), **more)
+
+
+def test_a_question_held_on_a_difference_of_numbers_alone_goes_on_where_the_case_leaves_it_to_the_card():
+    def placed(row, differs=DIFFERS, handed=ROUTED):
+        return routing.place(row, handed, differs=differs)
+
+    assert placed(on_hold("numeric_difference")).kind == "route"
+    assert placed(on_hold("numeric_difference"), differs=[]).kind == "person"
+    assert placed(on_hold("numeric_difference", needs=["faster_kernel"])).kind == "kernel"
+    assert placed(on_hold("numeric_difference"), handed={"why": "no takeover"}).destination == "cannot_judge"
+    assert placed(on_hold()).kind == "person"
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "constants",
+        "other_arithmetic",
+        "less_exact",
+        "accuracy_failed",
+        "points_unread",
+        "rule_unread",
+        "replaces_aiter",
+        "other_version",
+        "does_not_bind",
+        "params_incomplete",
+        "incomplete",
+        "doubted",
+        "not_confirmed",
+        "changed",
+    ],
+)
+def test_one_more_hold_of_any_kind_keeps_the_question_from_going_on(other):
+    for holds in ((other,), ("numeric_difference", other)):
+        place = routing.place(on_hold(*holds), ROUTED, differs=DIFFERS)
+        assert (place.kind, place.destination) == ("person", "waits_for_person"), holds
+
+
+@pytest.mark.parametrize("holds", [("numeric_difference",), ("numeric_difference", "less_exact")])
+def test_the_stated_difference_goes_with_the_candidate(tmp_path, holds):
+    case = case_of(tmp_path / "targets/decode-q1") / "case.json"
+    case.write_text(json.dumps(json.loads(case.read_text()) | {"numeric_difference": DIFFERS}))
+    handed = {("decode", "Q1"): ROUTED}
+    outcome = triage.judged(None, tmp_path, "decode-Q1", on_hold(*holds), handed, {})
+    if len(holds) == 1:
+        assert outcome.status == PASSED and outcome.facts["numeric_difference"] == DIFFERS
+    else:
+        assert (outcome.status, outcome.destination) == (JUDGED, "waits_for_person")
+        assert "numeric_difference" not in outcome.facts
+
+
+def test_the_report_says_what_of_a_stated_difference_nobody_has_checked():
+    held = {"destination": "kept", "history": [{"reason": ""}], "stage": "compare", "status": PASSED}
+    said = {"ended": "complete", "used": {"machine_starts": 1, "card_hours": 0}, "stages": []}
+    said |= {"earlier_programs": [], "interventions": []}
+    said["candidates"] = {"decode-Q1": held | {"numeric_difference": DIFFERS}}
+    line = next(one for one in report.markdown(said).splitlines() if one.startswith("decode-Q1: "))
+    assert "an empty row gives 0 there and nan here." in line  # on one line, whatever the analysis wrote
+    assert "count as not checked" in line and "before this is merged" in line
+    said["candidates"] = {"decode-Q1": held}
+    assert "not checked" not in report.markdown(said)
 
 
 def checked(verdict="taken", status="match", states=("served",), **more):
