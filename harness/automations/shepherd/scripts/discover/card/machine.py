@@ -69,6 +69,7 @@ import ctypes
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -123,6 +124,8 @@ INSTALL_S, FETCH_S, CARD_S, MEASURE_S, SHORT_S = 1800, 900, 3600, 7200, 300
 # what a run of one server is reckoned at until one of the job's has been timed, what measuring the entries of a
 # candidate may take, the servers of a card check, and what is left at the end to write the records
 SERVER_S, ENTRIES_S, CHECK_SERVERS, CHECK_SERVER_S, WRITE_S = 600, 600, 3, 150, 60
+# a server of a measurement may take longer than the ones timed before it: the measurement's limit has this much over them
+SERVER_SLACK = 1.5
 COLLECT_S = 1  # how often what has ended below this program is collected while a step runs
 LIVE_S = 30  # how often the end of the server log being written is put where whoever looks may read it
 SERVED, UNCHECKED = "wired_served", "wired_numbers_unchecked"
@@ -531,6 +534,13 @@ class Machine:
         # the longest a server of this job took; before one did, what the sample's took, where the job says it
         return max(self.server_runs_s, default=self.job.get("server_s") or SERVER_S)
 
+    def measure_s(self, versions, repeats):
+        """The most one `workload measure` of ``versions`` versions, ``repeats`` times each, is given: MEASURE_S, or more
+        where the servers it starts would not fit in that at what one has taken. run() ends it by the job's time anyway."""
+        # of two versions, one more server each is started first, to see what each of them serves
+        servers = versions * (repeats + (versions > 1))
+        return max(MEASURE_S, math.ceil(servers * self.server_s() * SERVER_SLACK))
+
     def too_late(self, needs):
         """Why work that may take ``needs`` seconds is not started, or None."""
         if (left := self.left()) is None or left >= needs + WRITE_S:
@@ -879,7 +889,7 @@ class Machine:
         print(f"warm cache: saved {record['saved'] or record.get('not_saved')}", flush=True)
         write(self.out / "warm_cache.json", record)
 
-    def watched(self, step, words, env, made):
+    def watched(self, step, words, env, made, seconds):
         """A measurement run with the cards' memory watched from outside: (the looks, what a card holds, when the run
         began and ended)."""
         samples = self.base / f"memory-{step}.jsonl"
@@ -892,7 +902,7 @@ class Machine:
         follower.start()
         began, self.ended_well = time.time(), False
         try:
-            self.run(step, words, MEASURE_S, self.tree / "benchmarks", env)
+            self.run(step, words, seconds, self.tree / "benchmarks", env)
             self.ended_well = True
         except Broke as broke:
             print(broke, flush=True)  # results.json says what came of it
@@ -928,7 +938,7 @@ class Machine:
         words = self.words("warm", sys.executable, "-B", "-m", "workload", "measure")
         words += self.measured_words([version], 1, out)
         env = self.env | {"PYTHONPATH": str(self.tree / "benchmarks")}
-        looked, total, _ = self.watched("warm", words, env, "warm")
+        looked, total, _ = self.watched("warm", words, env, "warm", self.measure_s(1, 1))
         if results := read(out / "results.json"):
             logs = logs_of(out, results)
             side = memory.record(looked, results, logs, 0, with_it="A")
@@ -1133,7 +1143,8 @@ class Machine:
         env = self.shut_env() | {"PYTHONPATH": str(self.tree / "benchmarks")}
         step, made = f"measure-{label}", f"compare-{label}"
         began = time.monotonic()
-        looked, total, window = self.watched(step, self.shut(words, self.work), env, made)
+        limit = self.measure_s(len(versions), self.job["goal"]["repeats"])
+        looked, total, window = self.watched(step, self.shut(words, self.work), env, made, limit)
         took = (time.monotonic() - began) / (len(versions) * self.job["goal"]["repeats"])
         out = self.take(out, f"compare-{label}")
         results = read(out / "results.json")
