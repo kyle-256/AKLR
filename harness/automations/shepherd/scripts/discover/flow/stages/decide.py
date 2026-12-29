@@ -56,9 +56,11 @@ class Decide(Stage):
             last_stage, last = entries[-1] if entries else ("discover", None)
             card = tables["card"].get(item, {})
             compared = tables["compare"].get(item)
+            found = card.get("facts", {}).get("rules", {})
             rules = {
-                name: {True: "yes", False: "no"}.get(card.get("facts", {}).get("rules", {}).get(name))
-                or NOT_REACHED
+                name: {True: "yes", False: "no", None: "not made out"}[found[name]]
+                if name in found
+                else NOT_REACHED
                 for name in ("hit", "precision", "vram")
             }
             faster = NOT_REACHED
@@ -67,6 +69,16 @@ class Decide(Stage):
             rules["faster end to end"] = faster
             rules["measured in service"] = "yes" if compared and compared["facts"] else NOT_REACHED
             decision = {"destination": "", "reason": "", "rules": rules, "stage": last_stage}
+            # what was said of the memory goes with the decision, also where it held
+            vram = card.get("facts", {}).get("vram", {})
+            if memory := [*vram.get("why_not", ()), *vram.get("unproven", ()), *vram.get("notes", ())]:
+                decision["memory"] = [" ".join(str(line).split())[:300] for line in memory]
+            if compared and compared["facts"]:  # what was measured, of the metric the goal names
+                metric = context.config["goal"]["metric"]
+                decision["measured"] = [
+                    f"c{conc} {metric}: gain {said['gain']:+.2%}, spread {said['noise']:.2%}"
+                    for conc, said in sorted(compared["facts"].items(), key=lambda one: int(one[0]))
+                ]
             if compared and compared["status"] == PASSED and all(value == "yes" for value in rules.values()):
                 decision["destination"] = "kept"
             elif last:

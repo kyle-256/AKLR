@@ -1,6 +1,7 @@
 """The unified entry (discover/flow), rehearsed: the whole chain to one candidate kept and one rolled back, a fault in
 each of the ten stages of the acceptance rules, going on after it, and what a resumed run refuses."""
 
+import hashlib
 import json
 import math
 import os
@@ -238,6 +239,91 @@ def test_a_record_of_a_broken_card_is_not_judged(tmp_path, broke, judged):
         assert outcome.facts["card_broke_later"] == "the card is broken"
     else:
         assert (outcome.status, outcome.reason) == ("failed", "card_broke")
+
+
+@pytest.mark.parametrize(
+    ("fits", "expected"),
+    [(True, ("passed", "")), (False, ("judged", "memory")), (None, ("failed", "memory_unproven"))],
+    ids=["held", "not held", "not made out"],
+)
+def test_memory_that_was_not_made_out_is_neither_held_nor_rolled_back(tmp_path, fits, expected):
+    from discover.flow.stages.card import Card
+
+    for name in ("card", "compare"):
+        (tmp_path / name).mkdir()
+    record = {"hit": {"served": True}, "precision": {"above_native": False}, "patch_sha256": "0" * 64}
+    record["vram"] = {"fits": fits, "unproven": ["the cards' readings are not all there"] * (fits is None)}
+    (tmp_path / "card/c1.json").write_text(json.dumps(record))
+    (tmp_path / "compare/c1.json").write_text("{}")
+    held = {"c1": {"outputs": {"patch": {"sha256": "0" * 64}}}}
+    context = SimpleNamespace(rehearsal=False, items=lambda _: held)
+    judged = Card()._judge(context, tmp_path, "c1", {"gone_verified": True})
+    assert (judged.status, judged.reason) == expected
+    assert judged.destination == ("rolled_back" if fits is False else "")
+    assert judged.facts["rules"]["vram"] is fits
+    if fits is None:
+        assert judged.error == "the cards' readings are not all there"
+
+
+def card_job(records, tree_commit, **memory):
+    """The files of a card job that ran, as --records reads them, all made up: one candidate with a patch, and a
+    server with the change that holds less beside its pool than the one without it."""
+    from discover.standins.flow import compared
+
+    name = "aklr/plugins/rehearsal_records.py"
+    patch = f"diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+RECORDED = 1\n"
+    reference = {"steady_gb": 100.0, "peak_gb": 110.0, "kv_tokens": 1_000_000, "gb_per_token": 0.00008}
+    vram = reference | {"steady_gb": 94.16, "peak_gb": 105.38, "total_gb": 192.0, "out_of_memory": False}
+    vram |= {"kv_left_gb": 80.0, "kv_needed_gb": 35.39, "why_not": [], "fits": None, "without": reference}
+    vram |= {"unproven": ["it says its pool is 80.00 GB; the cards' readings leave 74.16 GB"]} | memory
+    record = {"stand_in": True, "patch_sha256": hashlib.sha256(patch.encode()).hexdigest(), "vram": vram}
+    record |= {"hit": {"served": True}, "precision": {"above_native": False}}
+    comparison = compared(48, [record["patch_sha256"]], 1.17, 2)
+    comparison["versions"] = {"A": {"aklr_sha": tree_commit}}
+    goal = {"metric": "total_token_throughput", "repeats": 2, "points": [48], "max_noise": 0.05}
+    job = {"candidates": {"c1": {"patch": "inputs/c1/patch"}}, "goal": goal, "concurrency": 48}
+    for path, said in (
+        ("job/job.json", json.dumps(job)),
+        ("job/inputs/c1/patch", patch),
+        ("machine/isolation_check.json", json.dumps({"passed": True, "stand_in": True})),
+        ("machine/card/c1.json", json.dumps(record)),
+        ("machine/compare/c1.json", json.dumps(comparison)),
+    ):
+        (records / path).parent.mkdir(parents=True, exist_ok=True)
+        (records / path).write_text(said)
+    return records
+
+
+@pytest.mark.parametrize("as_written", [False, True], ids=["judged again", "as written"])
+def test_a_rehearsal_reads_the_records_of_a_card_job_from_the_card_on(tmp_path, as_written):
+    commit = subprocess.run(
+        ["git", "-c", "safe.directory=*", "-C", str(SCRIPTS), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    records = card_job(tmp_path / "records", commit)
+    place = tmp_path / "rehearsal"
+    argv = ["--records", records, *(["--as-written"] if as_written else [])]
+    rehearse(place, *argv, ends=3 if as_written else 0)
+    said = report(place)
+    decided = said["decisions"]["candidates"][KEPT]
+    text = (place / "run/report.md").read_text()
+    assert list(said["candidates"]).count(KEPT) == 1 and stages(place)["card"]["status"] == "passed"
+    note = "- memory: the fullest card holds, against without the change: -5.84 GB under load, -4.62 GB"
+    if as_written:  # the machine wrote that it did not make it out, and nothing is made of that
+        assert (decided["destination"], decided["reason"]) == ("", "memory_unproven")
+        assert said["decisions"]["kept"] == [] and f"### {KEPT}: not judged" in text
+        assert "- vram: not made out" in text and "- measured:" not in text
+    else:
+        assert decided["destination"] == "kept" and said["decisions"]["kept"] == [KEPT]
+        assert f"### {KEPT}: kept" in text and "- vram: yes" in text and note in text
+        assert "- measured: c48 total_token_throughput: gain +17.00%, spread 0.40%" in text
+
+
+def test_records_that_are_not_of_one_patched_candidate_are_refused(tmp_path):
+    ran = flow("--rehearse", "--out", tmp_path / "run", "--records", tmp_path / "nothing")
+    assert ran.returncode == 2 and "no card job of one patched candidate" in ran.stderr, ran.stderr[-600:]
 
 
 @pytest.mark.parametrize("outcome", ["undecided", "wired_numbers_unchecked"])

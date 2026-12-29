@@ -22,7 +22,8 @@ directory:
 
     isolation_check.json     {"passed": bool, "checks": {...}, "stand_in": bool}, before any server is started
     card/<candidate>.json    {"patch_sha256", "hit": {"served": bool, "evidence"}, "precision": {"above_native": bool},
-                              "vram": {"fits": bool, "steady_gb", "peak_gb", "kv_left_gb", "kv_needed_gb"}, "stand_in"}
+                              "vram": {"fits": bool or null, "steady_gb", "peak_gb", "kv_left_gb", "kv_needed_gb",
+                                       "why_not", "unproven", "notes"}, "stand_in"}
     compare/<candidate>.json a results.json of `python3 -m workload measure` with versions A (as sampled) and B (A and
                              this candidate alone), and "candidate": {"patches": [sha256], "schemas": {tree path:
                              sha256}}
@@ -465,13 +466,14 @@ class Card(ItemStage):
             found = {
                 "hit": said["hit"]["served"] is True,
                 "precision": said["precision"]["above_native"] is False,
-                "vram": said["vram"]["fits"] is True,
+                # None: not made out, which is neither held nor failed
+                "vram": None if said["vram"]["fits"] is None else said["vram"]["fits"] is True,
             }
         except (KeyError, TypeError) as error:
             return Outcome(FAILED, "card_record", "reading the card record", f"{error}", facts=facts)
         facts |= {"rules": found, "vram": said["vram"]}
         for rule, reason in (("hit", "not_hit"), ("precision", "precision"), ("vram", "memory")):
-            if not found[rule]:
+            if found[rule] is False:
                 return Outcome(
                     JUDGED,
                     reason,
@@ -482,4 +484,12 @@ class Card(ItemStage):
                 )
         if "compare" not in outputs:
             return Outcome(FAILED, "no_comparison", "the workload with and without it", facts=facts)
+        if found["vram"] is None:
+            why = (
+                "; ".join(map(str, said["vram"].get("unproven") or ()))
+                or "no reading of the memory was judged"
+            )
+            return Outcome(
+                FAILED, "memory_unproven", "the memory with and without it", why[:500], facts=facts
+            )
         return Outcome(PASSED, outputs=outputs, facts=facts)

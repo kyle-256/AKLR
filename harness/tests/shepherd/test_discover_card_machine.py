@@ -338,7 +338,7 @@ def test_a_served_kernel_gets_its_record_the_comparison_and_the_memory(real_worl
     ("wrong", "fits", "compared"),
     [
         ("set up otherwise", None, "measured"),
-        ("bigger pool", None, "measured"),
+        ("bigger pool", True, "measured"),
         ("failed requests", False, "unverified"),
         ("throughput", True, "unverified"),
     ],
@@ -351,6 +351,9 @@ def test_what_the_run_with_the_change_says_of_itself_is_held_against_the_rest(
     assert code == 0, said
     record = json.loads((out / "card/c1.json").read_text())
     assert record["vram"]["fits"] is fits, record["vram"]
+    # a pool that is not the one the cards' readings give is said, and not held against the change
+    pool = any("it says its pool is" in line for line in record["vram"]["notes"])
+    assert pool is (wrong == "bigger pool"), record["vram"]
     found = json.loads((out / "compare/c1.json").read_text())
     assert found["outcome"] == compared, found.get("error")
     digest = hashlib.sha256(patch.read_bytes()).hexdigest()

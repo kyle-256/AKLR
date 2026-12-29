@@ -4,6 +4,10 @@ and what needs a model or a card is stood in for. discover/standins/flow.py hold
 A rehearsal's set-up directory holds runner.json, flow.json and fault.json. The first two are what a run is started on;
 fault.json is read as the run goes and says what to break, so a run can be stopped by a fault and gone on with once it
 is taken away. Two candidates are walked to the card: one that gains, and one that does not and is rolled back.
+
+A set-up made with the records of a card job that really ran (--records) walks one candidate, which carries that job's
+patch, and the stand-in for the card's machine returns what that machine returned: from ⑧ on the flow reads real
+records. The stages before it are stood in for as ever.
 """
 
 import contextlib
@@ -39,10 +43,11 @@ FAULTS = {
 WALKED = 2
 
 
-def own_checkout(into):
-    """The commit of this repository checked out in ``into``. A run on a runner has its AKLR tree in a checkout beside
-    the one its programs are in, and so does a rehearsal: a program that runs apart is given that tree and not the
-    repository it is part of, and here it shows if it needs more of its own than it is given."""
+def own_checkout(into, commit=None):
+    """``commit`` of this repository, or the one it is at, checked out in ``into``. A run on a runner has its AKLR
+    tree in a checkout beside the one its programs are in, and so does a rehearsal: a program that runs apart is
+    given that tree and not the repository it is part of, and here it shows if it needs more of its own than it is
+    given."""
     repository = SCRIPTS.parents[3]
     git = ["git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 
@@ -52,22 +57,51 @@ def own_checkout(into):
             raise Refused(f"no checkout for the rehearsal's tree: git: {done.stderr.strip()[-300:]}")
         return done.stdout.strip()
 
-    commit = run("-C", str(repository), "rev-parse", "HEAD")
+    commit = commit or run("-C", str(repository), "rev-parse", "HEAD")
     run("clone", "-q", "--shared", "--no-checkout", str(repository), str(into))
     run("-C", str(into), "checkout", "-q", "--detach", commit)
     return into
 
 
-def set_up(directory, tree, faults):
+def card_job(records):
+    """``(job.json, candidate, its patch, its comparison)`` of the card job kept at ``records``: job/ as it was sent to
+    the machine and machine/ as it came back. It is of one candidate, which has a patch."""
+    records = Path(records)
+    try:
+        job = json.loads((records / "job/job.json").read_text())
+        ((name, files),) = job["candidates"].items()
+        compared = json.loads((records / f"machine/compare/{name}.json").read_text())
+        return job, name, records / "job" / files["patch"], compared
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refused(f"no card job of one patched candidate at {records}: {error}") from error
+
+
+def recorded(setup):
+    """What a set-up says of the card job it replays, {"records", "as_written"}; None where it replays none."""
+    path = Path(setup) / "records.json"
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def set_up(directory, tree, faults, records=None, as_written=False):
     """Write the files of a rehearsal and return the path of its flow.json. A set-up that is there is kept as it is,
-    but for the faults. ``tree``: the AKLR tree it runs on; None: a checkout of its own (own_checkout)."""
+    but for the faults. ``tree``: the AKLR tree it runs on; None: a checkout of its own (own_checkout). ``records``:
+    a card job that really ran (card_job), whose records the card's stand-in returns; ``as_written``: without judging
+    its memory again."""
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     state.write_json(directory / "fault.json", faults)
     config = directory / "flow.json"
+    replay = {"records": str(Path(records).resolve()), "as_written": as_written} if records else None
     if config.exists():
+        if replay and replay != recorded(directory):
+            raise Refused(f"the set-up at {directory} was not made with these records: give another")
         return config
-    tree = own_checkout(directory / "tree") if tree is None else Path(tree).resolve()
+    commit, goal = None, None
+    if replay:
+        job, _, _, compared = card_job(replay["records"])
+        commit, goal = compared["versions"]["A"]["aklr_sha"], job["goal"]
+        state.write_json(directory / "records.json", replay)
+    tree = own_checkout(directory / "tree", commit) if tree is None else Path(tree).resolve()
     program = ["{python}", "-B", "-m", "discover.standins.flow", str(directory)]
     runner = {
         "rehearsal": True,
@@ -98,6 +132,8 @@ def set_up(directory, tree, faults):
     del model["weights"]
     limits = {"machine_starts": 8, "card_hours": 100, "candidates": 8, "rounds": 3, "model": model}
     said |= {"concurrency": CONCURRENCY, "limits": limits}
+    if goal:
+        said["goal"] = goal
     state.write_json(config, said)
     return config
 
@@ -127,7 +163,8 @@ def _candidates(context):
 
 def triage(context, out, items):
     found = _candidates(context)
-    walked = sorted(context.record("discover")[0]["candidates"])[:WALKED]
+    walked = 1 if recorded(context.runner["provider_settings"]["setup"]) else WALKED
+    walked = sorted(context.record("discover")[0]["candidates"])[:walked]
     outcomes = {}
     for item in items:
         section = found[item]["section"]
@@ -146,7 +183,12 @@ def triage(context, out, items):
 
 def patch(context, out, items):
     outcomes = {}
+    replay = recorded(context.runner["provider_settings"]["setup"])
     for index, item in enumerate(sorted(items)):
+        if replay:  # the recorded job's own, byte for byte: its records are of this patch
+            (out / f"{item}.patch").write_bytes(card_job(replay["records"])[2].read_bytes())
+            outcomes[item] = Outcome(PASSED, outputs={"patch": f"{item}.patch"})
+            continue
         below = "aklr/core" if context.fault.get("patch") == "core" and index == 0 else "aklr/plugins"
         name = f"{below}/rehearsal_{item.replace('-', '_').lower()}.py"
         lines = [f"diff --git a/{name} b/{name}", "new file mode 100644", "--- /dev/null", f"+++ b/{name}"]
