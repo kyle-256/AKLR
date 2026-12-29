@@ -91,6 +91,7 @@ def digest(value, each=None):
             held.update(f"a {type(value).__name__};".encode())
 
     add(value)
+    add = None  # it calls itself, a cycle: left standing, it holds the tensors of each until a gc run
     return held.hexdigest(), shapes
 
 
@@ -146,7 +147,13 @@ def tensors_of(function, args, kwargs):
         add(value, names[index] if index < len(names) else f"argument {index}")
     for name, value in kwargs.items():
         add(value, name)
+    add = None  # as in digest(): the engine counts on the memory of these tensors once a call is over
     return list(found.values())
+
+
+def memory_of(function, value):
+    """{(address, size)} of the tensors in ``value``: where they are, without holding on to them."""
+    return {(tensor.data_ptr(), tensor.numel()) for tensor, _ in tensors_of(function, (value,), {})}
 
 
 class Arguments:
@@ -183,12 +190,10 @@ class Arguments:
 
     def left_behind(self, first, returned, result, written_by_contract):
         """(what each of the two runs returned and left in its arguments, the arguments only the first run wrote of
-        those the contract does not have the kernel write). ``first``: what the first run changed."""
+        those the contract does not have the kernel write). ``first``: what the first run changed; ``returned``,
+        ``result``: the memory_of() what each run returned."""
         second = self.changed()
-        handed, again = (
-            {(tensor.data_ptr(), tensor.numel()) for tensor, _ in one} for one in (returned, result)
-        )
-        handed &= again
+        handed = returned & result
         # an argument that both runs hand back is compared as what was returned; where only one does, the other may
         # have left it unfilled, so it is compared as an argument too
         own = {i for i, (tensor, _) in enumerate(self.given) if (tensor.data_ptr(), tensor.numel()) in handed}
@@ -476,8 +481,8 @@ class Recorder:
                 except Exception as error:  # noqa: BLE001
                     why = f"what the first run changed could not be put back: {type(error).__name__}: {error}"
                     arguments.why = why[:300]
-            # listed before the second run, which may hand back the same objects
-            returned = tensors_of(function, (returned,), {})
+            # only where its results were: held on to, they would take device memory through the second run
+            returned = memory_of(function, returned)
             result = function(*args, **kwargs)
         finally:
             self.inside = False
@@ -487,7 +492,7 @@ class Recorder:
                 if arguments.why:
                     line["unsaved"] = arguments.why
                 else:
-                    handed = tensors_of(function, (result,), {})
+                    handed = memory_of(function, result)
                     writes = set(captured[0].pop("writes"))
                     (left, own), stray = arguments.left_behind(first, returned, handed, writes)
                     line["saved"] = self.save(line, captured[0], theirs + left, held(result) + own, stray)

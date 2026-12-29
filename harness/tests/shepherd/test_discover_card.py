@@ -2,6 +2,7 @@
 for the comparison of numbers, which runs AKLR's own dispatcher, contract and reference with a kernel in Python."""
 
 import argparse
+import gc
 import hashlib
 import importlib.util
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -854,15 +856,42 @@ def test_a_buffer_one_run_leaves_unfilled_is_compared(monkeypatch):
     x, out = torch.arange(8.0), torch.zeros(8)
     given = card_probe.Arguments(add, (x, out), {})
     # the run with AKLR hands back a tensor of its own and leaves the caller's buffer; the engine's fills it
-    returned = card_probe.tensors_of(add, (x + 1,), {})
+    returned = card_probe.memory_of(add, x + 1)
     first = given.changed()
     given.put_back(first)
     out.copy_(x + 1)
-    (theirs, native), stray = given.left_behind(
-        first, returned, card_probe.tensors_of(add, (out,), {}), set()
-    )
+    (theirs, native), stray = given.left_behind(first, returned, card_probe.memory_of(add, out), set())
     assert [t.tolist() for t in theirs] == [[0.0] * 8] and [t.tolist() for t in native] == [(x + 1).tolist()]
     assert not stray
+
+
+def test_a_compared_call_holds_on_to_none_of_the_engines_tensors(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+    import torch
+
+    shadow = {"dir": str(tmp_path / "dumps"), "contracts": {"site": ["gemm@1.0"]}}
+    recorder = card_probe.Recorder({"out": str(tmp_path), "shadow": shadow})
+    results, alive = [], []
+
+    def add(x):
+        alive.extend(result() is not None for result in results)
+        result = x + 1
+        results.append(weakref.ref(result))
+        return result
+
+    line = {"target": "site", "window": "s1.0", "n": 0, "rank": 0, "asked": []}
+    given, digested = torch.zeros(8), torch.zeros(8)
+    gone = [weakref.ref(given), weakref.ref(digested)]
+    gc.disable()  # what only a gc run would free takes device memory until one comes
+    try:
+        recorder.shadowed(line, add, (given,), {})
+        card_probe.digest([digested], [])
+        del given, digested
+        assert alive == [False]  # the result of the run with AKLR, when the engine's run starts
+        assert [tensor() for tensor in (*gone, *results)] == [None] * 4
+    finally:
+        gc.enable()
 
 
 def test_a_call_too_large_to_keep_is_not_saved_and_the_question_stays_open(tmp_path, monkeypatch):
