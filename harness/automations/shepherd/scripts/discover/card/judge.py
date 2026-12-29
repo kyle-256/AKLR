@@ -14,6 +14,12 @@ judge.json also says of each server what each of its ranks did: how often AKLR s
 question's contracts and how often a collective was entered inside its sampled functions. Where the ranks did not do
 the same, that is said and the question is not passed, whether or not the server answered.
 
+Bits are compared inside one server on one call's inputs (probe/card_probe.py), which holds for any engine: the
+engine's own function twice without the change, and twice and then as patched with every contract handed back; where
+AKLR serves, the engine's answer before AKLR's run of a call and after it. Calls of the two servers that were given the
+same inputs have to have answered them alike as well: that is where a change that alters something else as it loads
+shows. The servers' answers are compared in text only where the engine's own two passes answer alike.
+
 What could not be checked of the machine or of one of the question's servers (aiter.json and facts.json "unchecked") is
 said, and nothing of it passes: what would have been wired ends "undecided", with "seen" saying how it would have ended.
 """
@@ -119,39 +125,89 @@ def returns_tensors(run, target):
     return any(line.get("out_shapes") for line in run.calls.get(target, []))
 
 
+def texts_alike(native):
+    """Whether the engine's own two passes answered alike: where not, no two servers' texts can be compared."""
+    return native.texts(0) == native.texts(1)
+
+
+def differs_from_itself(native, target):
+    """Whether without the change the function answered the same inputs otherwise: run twice in the server, or from one
+    pass to the other."""
+    one, two = native.outputs(target, 1), native.outputs(target, 2)
+    twice = any(line.get("alike") is False for line in native.calls.get(target, []))
+    return twice or bool(compare(one, two)[1] or compare(two, one)[1])
+
+
+def in_server(run, target):
+    """(the calls that were run beside the engine's own function, why the first that could not be was not)."""
+    lines = run.calls.get(target, [])
+    done = [line for line in lines if "alike" in line and "uncompared" not in line]
+    return done, next((line["uncompared"] for line in lines if "uncompared" in line), None)
+
+
 def equality(native, off, target, contract, alone):
     """(outcome or None where it holds, why): with AKLR handing every call back, the patch changes no output. ``off``
     is None where there is no patch."""
     if fault := native.fault():
         return UNDECIDED, f"the server without the change did not run: {fault}"
-    one, two = native.outputs(target, 1), native.outputs(target, 2)
-    steady = native.texts(0) == native.texts(1) and not compare(one, two)[1] and not compare(two, one)[1]
-    unsteady = "without the change the engine differs from itself: equality bit for bit cannot be asked"
+    if off is not None:
+        if fault := off.fault():
+            return FAILED, f"the patched server with the contracts off did not run: {fault}"
+        if any(a == "served" for _, a in answers(off, target, contract)):
+            return UNDECIDED, "AKLR_DISABLE did not take: AKLR still serves calls"
+    if differs_from_itself(native, target):
+        return (
+            UNDECIDED,
+            "without the change the engine differs from itself on the same inputs: equality bit for bit cannot be asked",
+        )
+    steady = texts_alike(native)
+    no_text = "the engine's own two passes answer differently, so texts cannot be compared"
     if off is None:
-        return (None, "no code is changed") if steady else (UNDECIDED, unsteady)
-    if fault := off.fault():
-        return FAILED, f"the patched server with the contracts off did not run: {fault}"
-    if any(a == "served" for _, a in answers(off, target, contract)):
-        return UNDECIDED, "AKLR_DISABLE did not take: AKLR still serves calls"
-    if not steady:
-        return UNDECIDED, unsteady
+        return None, "no code is changed" if steady else f"no code is changed; {no_text}"
+    (before, unrun), (beside, uncompared) = in_server(native, target), in_server(off, target)
+    if unlike_itself := sum(not line["alike"] for line in beside):
+        return FAILED, (
+            f"with the change loaded the engine's own function differs from itself on {unlike_itself} of {len(beside)} "
+            "calls, which without the change it does not"
+        )
+    if other := sum(line.get("same") is False for line in beside):
+        if any(line.get("same") is False for line in before):
+            return UNDECIDED, (
+                "without the change the server does not answer as the engine's own function does: what the patched "
+                "one is to answer cannot be asked of that function"
+            )
+        return FAILED, (
+            f"with AKLR handing back, {other} of {len(beside)} calls returned or wrote other than the engine's own "
+            "function did on the same inputs"
+        )
+    one = native.outputs(target, 1)
     compared, differing = compare(one, off.outputs(target, 1))
     if differing:
         return (
             FAILED,
             f"{differing} of {compared} calls returned what the unpatched engine never did for the same inputs",
         )
-    if off.texts(0) != native.texts(0):
+    if steady and off.texts(0) != native.texts(0):
         if alone:
             return FAILED, "the answers differ from the unpatched engine's"
         return UNDECIDED, "the answers of this shared server differ: serve its questions apart"
-    if not compared:
+    if steady and not compared:
         lines = [line for run in (native, off) for line in run.calls.get(target, [])]
         first = next((f"; {line['undigested']}" for line in lines if "undigested" in line), "")
         return UNDECIDED, f"no call could be compared: no inputs in common, or none written down{first}"
     if not returns_tensors(native, target):
         return UNDECIDED, "the function returns and writes no tensor: only the answers' text was compared"
-    return None, f"{compared} calls bit for bit as unpatched, and the same answers"
+    if missed := uncompared or unrun:
+        return UNDECIDED, f"some calls could not be run beside the engine's own function: {missed}"
+    if not before or not beside:
+        return UNDECIDED, "no call was run beside the engine's own function, without the change or with it"
+    ran_beside = f"{len(beside)} calls bit for bit as the engine's own function on the same inputs"
+    if steady:
+        return None, f"{compared} calls bit for bit as unpatched, and the same answers; {ran_beside}"
+    return None, (
+        f"{ran_beside}; of calls with the same inputs in both servers there are {compared}, none differing, and the "
+        f"rest rests on the review of the change; {no_text}"
+    )
 
 
 def above(sides, metric, output):
@@ -197,7 +253,20 @@ def shadowed(plan, run, native, name, question):
     wrote = next((", ".join(line["wrote_input"]) for line in lines if line.get("wrote_input")), None)
     if wrote:
         wrote = f"the kernel writes into an input the contract does not have it write: {wrote}"
-    if run.texts(0) != native.texts(0):
+    checked = [line for line in lines if "alike" in line]
+    if left := sum(not line["alike"] for line in checked):
+        if wrote:
+            return FAILED, wrote
+        if differs_from_itself(native, question["target"]):
+            return (
+                UNDECIDED,
+                "the function differs from itself without the change: what AKLR's run leaves is not seen",
+            )
+        return FAILED, (
+            f"after AKLR's run of a call the engine's own function answers other than before it, on {left} of "
+            f"{len(checked)} calls: that run leaves something behind"
+        )
+    if texts_alike(native) and run.texts(0) != native.texts(0):
         if wrote:
             return FAILED, wrote
         return (
@@ -243,8 +312,10 @@ def shadowed(plan, run, native, name, question):
         return UNDECIDED, f"above the engine's in sum, but not in every request: {said}"
     if entry["unbounded"]:
         return UNDECIDED, f"the contract's error bound could not be checked: {entry['unbounded'][0]}"
-    if entry["why_not"] or unsaved:
-        return UNDECIDED, f"some served calls could not be compared: {entry['why_not'] or unsaved}"
+    uncompared = next((line["uncompared"] for line in lines if "uncompared" in line), None)
+    if entry["why_not"] or unsaved or uncompared:
+        missed = entry["why_not"] or unsaved or uncompared
+        return UNDECIDED, f"some served calls could not be compared: {missed}"
     against = ", against the contract's Baseline (the function does more than the op)" if by_baseline else ""
     if small_batches_alone(entry, lines):
         compared = f"{entry['compared']} calls compared{reach(entry)}"
@@ -252,6 +323,12 @@ def shadowed(plan, run, native, name, question):
     capped = sum(bool(line.get("capped")) for line in lines)
     left_out = f"; {capped} more calls of shapes compared here were left out, for the disk" if capped else ""
     said = f"{entry['compared']} calls compared{against}: no error above the engine's"
+    if checked:
+        left_out += (
+            f"; the engine's own answers to {len(checked)} calls are bit for bit the same after AKLR's run"
+        )
+    if not texts_alike(native):
+        left_out += "; the engine's own two passes answer differently, so texts cannot be compared"
     return SERVED, f"{said}{reach(entry)}{left_out}"
 
 

@@ -417,8 +417,8 @@ def first(args, plan, said, port, facts):
 
 
 def drive(args, plan, said, port, facts):
-    """The serial requests, pass by pass, labelled s<pass>.<request>; for P and S then the load, all at once (labelled
-    "load", and for S "s1.load", so that its calls are compared too).
+    """The serial requests, pass by pass, labelled s<pass>.<request>; then the load, all at once (labelled "load", and
+    for S "s1.load"): N, F and S compare calls of it too.
 
     A label is changed only once the engine has finished what the last request left running, so that every rank of a
     model finds the same label at the same call: they have to agree on which calls run twice."""
@@ -439,17 +439,16 @@ def drive(args, plan, said, port, facts):
             answers.append(answered(ask(port, model, prompt, said["max_tokens"], plan["request_s"])))
             settle(args, plan, facts)
         facts["passes"].append(answers)
-    if args.arm in ("P", "S"):
-        label(window, "load" if args.arm == "P" else "s1.load")
-        with ThreadPoolExecutor(said["concurrency"]) as pool:
-            facts["load"] = list(
-                pool.map(lambda p: ask(port, model, p, said["max_tokens"], plan["request_s"]), said["load"])
-            )
-        for one in facts["load"]:
-            answered(one)
-        # an engine may run a step on after its last answer: a server stopped in the middle of one leaves a rank one
-        # collective ahead of the others
-        settle(args, plan, facts)
+    label(window, "s1.load" if args.arm == "S" else "load")
+    with ThreadPoolExecutor(said["concurrency"]) as pool:
+        facts["load"] = list(
+            pool.map(lambda p: ask(port, model, p, said["max_tokens"], plan["request_s"]), said["load"])
+        )
+    for one in facts["load"]:
+        answered(one)
+    # an engine may run a step on after its last answer: a server stopped in the middle of one leaves a rank one
+    # collective ahead of the others
+    settle(args, plan, facts)
 
 
 def main(argv=None):
@@ -487,6 +486,9 @@ def main(argv=None):
         "limit": plan["limit"],
         "window": str(args.out / "window"),
         "collectives": plan["collectives"],
+        "twice": None
+        if args.arm not in ("N", "F")
+        else {"every": plan["shadow_every"], "calls": plan["shadow_calls"], "total": plan["shadow_total"]},
         "shadow": None
         if args.arm != "S"
         else {
@@ -525,8 +527,6 @@ def main(argv=None):
             first(args, plan, said, args.port, facts)
             drive(args, plan, said, args.port, facts)
             facts["requests_s"] = round(time.monotonic() - started) - facts["ready_s"]
-            if (code := process.poll()) is not None:
-                facts["fault"] = f"the server ended with {code} under the requests"
         elif process.poll() is None and (why := incomplete(rank_states(calls))):
             # still starting, as it captures its graphs, and its ranks no longer in step
             facts["comm"] = hung(process, calls, f"{facts['fault']}: {why}")
@@ -539,12 +539,18 @@ def main(argv=None):
     except (OSError, urllib.error.URLError) as error:
         facts["fault"] = f"the server could not be driven: {type(error).__name__}: {error}"[:300]
     finally:
+        if facts["ready"] and not facts["fault"] and (code := process.poll()) is not None:
+            facts["fault"] = f"the server ended with {code} under the requests"
+        # what is logged from here on is the stopping's: an engine that is told to stop logs what it gives up on
+        facts["stop_at_byte"] = (args.out / "server.log").stat().st_size
         stopping = time.monotonic()
         stop(process)
         facts["stop_s"] = round(time.monotonic() - stopping)
-        lines = (args.out / "server.log").read_text(errors="replace").splitlines()
+        logged = (args.out / "server.log").read_bytes()
+        lines = logged.decode(errors="replace").splitlines()
+        served = logged[: facts["stop_at_byte"]].decode(errors="replace").splitlines()
         # anywhere in a line: the engine logs one behind its own words
-        facts["tracebacks"] = sum("Traceback (most recent call last)" in line for line in lines)
+        facts["tracebacks"] = sum("Traceback (most recent call last)" in line for line in served)
         if failed := next((line[line.index(NOT_STARTED) :] for line in lines if NOT_STARTED in line), None):
             facts.setdefault("unchecked", []).append(f"a process of the server: {failed[:300]}")
         facts["log_tail"] = lines[-40:]
