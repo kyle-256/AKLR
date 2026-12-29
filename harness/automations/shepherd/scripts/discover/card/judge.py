@@ -160,6 +160,31 @@ def above(sides, metric, output):
     return mine is None or not mine <= sides["native"][metric][output]
 
 
+def reach(entry):
+    """Which requests and batch sizes the compared calls were of."""
+    calls = entry.get("calls") or []
+    requests = sorted({call["request"] for call in calls})
+    if not requests:
+        return ""
+    said = f"; compared were calls of request{'s' * (len(requests) > 1)} {', '.join(requests)}"
+    if sizes := sorted({call["lead"] for call in calls if call.get("lead") is not None}):
+        said += f" at leading sizes {sizes[0]} to {sizes[-1]}"
+    return said
+
+
+def small_batches_alone(entry, lines):
+    """Whether AKLR took calls of the load segment, the requests sent at once, and none of them was compared: what was
+    checked is then the small batches alone. Of schema files, only the calls their kernels took count."""
+    own = {tuple(one) for one in entry.get("own") or ()}
+    taken = any(
+        str(line.get("window", "")).endswith(".load")
+        and line.get("served")
+        and (not own or any(tuple(one) in own for one in line.get("served_by") or ()))
+        for line in lines
+    )
+    return taken and all(call["request"] != "load" for call in entry.get("calls") or ())
+
+
 def shadowed(plan, run, native, name, question):
     """(outcome, why) of the calls arm S compared (shadow.py): every metric of every output, pooled over all of them,
     with no margin. A metric above the engine's fails where every request that was compared has it above too; where the
@@ -168,19 +193,26 @@ def shadowed(plan, run, native, name, question):
         return UNDECIDED, f"arm S did not run: {fault}"
     if raised := run.raised(question["target"]):
         return FAILED, f"with AKLR serving the call raised: {raised}"
+    lines = run.calls.get(question["target"], [])
+    wrote = next((", ".join(line["wrote_input"]) for line in lines if line.get("wrote_input")), None)
+    if wrote:
+        wrote = f"the kernel writes into an input the contract does not have it write: {wrote}"
     if run.texts(0) != native.texts(0):
+        if wrote:
+            return FAILED, wrote
         return (
             UNDECIDED,
             "the compared run changed the answers: a second run of a call is not the engine's own",
         )
     file = run.path / "shadow.json"
     entry = json.loads(file.read_text()).get(name) if file.is_file() else None
-    lines = run.calls.get(question["target"], [])
     unsaved = next((line["unsaved"] for line in lines if "unsaved" in line), None)
     if entry and entry["stray"]:
         return FAILED, (
             "with the kernel serving, the call writes what it leaves alone without AKLR: " + entry["stray"][0]
         )
+    if wrote:  # what the function's own arguments do not show: an input the kernel got by another way
+        return FAILED, wrote
     if not entry or not entry["compared"]:
         if not entry:
             why = "no served call was saved" if file.is_file() else "shadow.py did not run"
@@ -214,9 +246,13 @@ def shadowed(plan, run, native, name, question):
     if entry["why_not"] or unsaved:
         return UNDECIDED, f"some served calls could not be compared: {entry['why_not'] or unsaved}"
     against = ", against the contract's Baseline (the function does more than the op)" if by_baseline else ""
+    if small_batches_alone(entry, lines):
+        compared = f"{entry['compared']} calls compared{reach(entry)}"
+        return UNDECIDED, f"only small batches were checked, no call of the load segment: {compared}"
     capped = sum(bool(line.get("capped")) for line in lines)
     left_out = f"; {capped} more calls of shapes compared here were left out, for the disk" if capped else ""
-    return SERVED, f"{entry['compared']} calls compared{against}: no error above the engine's{left_out}"
+    said = f"{entry['compared']} calls compared{against}: no error above the engine's"
+    return SERVED, f"{said}{reach(entry)}{left_out}"
 
 
 def arms_of(plan, number):

@@ -190,9 +190,16 @@ A route that drops or adds a step after the op shows there and nowhere else. An 
 wrote, and that the contract does not have the kernel write, is `failed` whatever its size. A call whose tensor
 arguments are too large to keep a copy of (4 GiB) is not compared, and the question is `undecided` with that reason.
 
-What one server saves stops at 60 GiB, of which 12 GiB are held for shapes that have no call saved yet; the ranks that
-save share it. A call past the limit of a shape that has one saved is left out, and the verdict says how many were. A
-shape none of whose calls could be saved leaves the question `undecided`. `shadow.py` loads one saved call at a time.
+What one server saves stops at 60 GiB, shared by the ranks that save. A large argument is saved in pieces of 16 MiB,
+each once by its content, so a KV pool saved again costs the pieces that changed. The saves are shared out over the
+requests: of each request one call of each shape, then further ones only where they add little. The requests before the
+load segment take at most half of the disk and 18 of the 24 calls a server saves, which `shadow.py` loads and compares
+one at a time. A call left out of a shape that has one saved is counted in the verdict; a shape none of whose calls
+could be saved leaves the question `undecided`. The verdict names the requests and leading tensor sizes compared, and
+where AKLR took calls of the load segment and none of them was compared the question is `undecided`: only small batches
+were checked. An input of the op that the kernel wrote into although the contract does not have it, seen by the
+dispatcher right after the kernel on the first calls of a contract, is `failed`; a tensor that hangs on the engine's
+objects and is no argument of the op is not looked at.
 
 Then the numbers, against the contract's reference:
 

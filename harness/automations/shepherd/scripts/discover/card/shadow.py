@@ -23,8 +23,10 @@ Writes shadow.json into the run's directory. A call that cannot be compared is c
 """
 
 import argparse
+import ctypes
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -67,6 +69,36 @@ def row_major(variant, name, value, shape):
     return decode(variant.layout_of(name), value, shape)
 
 
+def assembled(blobs, saved):
+    """The tensor card_probe.py saved in pieces."""
+    import torch
+
+    dtype = getattr(torch, saved["dtype"])
+    total = math.prod(saved["shape"]) * torch.empty(0, dtype=dtype).element_size()
+    data, at = torch.empty(total, dtype=torch.uint8), 0
+    for key in saved["pieces"]:
+        with open(blobs / f"{key}.bin", "rb") as file:
+            size = os.fstat(file.fileno()).st_size
+            if at + size > total:
+                raise ValueError("the saved pieces are more than the tensor")
+            view = (ctypes.c_char * size).from_address(data.data_ptr() + at)
+            if file.readinto(view) != size:
+                raise ValueError("a saved piece is not whole")
+        at += size
+    if at != total:
+        raise ValueError("the saved pieces are less than the tensor")
+    return data.view(dtype).reshape(tuple(saved["shape"]))
+
+
+def lead_of(dump):
+    """The leading size of the call's first tensor, its batch where it has one, for whoever reads what was compared."""
+    for value in dump["args"].values():
+        shape = value["shape"] if isinstance(value, dict) else getattr(value, "shape", ())
+        if len(shape):
+            return int(shape[0])
+    return None
+
+
 def calls_of(contract, dump, blobs, held, device):
     """(the call as the kernel got it, the call with every tensor row-major) on ``device``. ``held``: the large tensors
     already read, by their content."""
@@ -75,10 +107,11 @@ def calls_of(contract, dump, blobs, held, device):
     variant = contract.layout_variants.by_name[dump["variant"]]
     kernel, plain = {}, {}
     for name, value in dump["args"].items():
-        if isinstance(value, dict) and set(value) == {"blob"}:
-            if value["blob"] not in held:
-                held[value["blob"]] = torch.load(blobs / f"{value['blob']}.pt", weights_only=True)
-            value = held[value["blob"]]
+        if isinstance(value, dict) and set(value) == {"pieces", "dtype", "shape"}:
+            key = (*value["pieces"], value["dtype"], *value["shape"])
+            if key not in held:
+                held[key] = assembled(blobs, value)
+            value = held[key]
         kernel[name] = plain[name] = value
         if isinstance(value, torch.Tensor):
             if name in dump["shapes"]:
@@ -216,6 +249,7 @@ def judged(question, dumps, run, plan_dir, device):
         errors = {side: by_metric(alone[side]) for side in SIDES}
         entry["calls"].append(
             {"file": file.name, "request": request, "n": dump["n"], "ruler": ruler, "errors": errors}
+            | {"lead": lead_of(dump)}
         )
         entry["rulers"] = sorted({*entry["rulers"], ruler})
         entry["glue"] = max(glue[0], entry["glue"] or 0.0)
@@ -228,6 +262,9 @@ def judged(question, dumps, run, plan_dir, device):
             entry["unbounded"].append(f"{where}: {type(error).__name__}: {error}"[:300])
     if ready:
         contract.baseline.teardown()
+    # of a schema question, the kernels and keys its files serve: a call another kernel took is not its own
+    if own is not None:
+        entry["own"] = sorted([kernel, repr(tuple(key))] for kernel, key in own)
     errors = {scope: {side: by_metric(one[side]) for side in SIDES} for scope, one in pools.items()}
     entry["total"] = errors.pop("total", None)
     entry["requests"] = errors

@@ -1007,6 +1007,166 @@ def test_calls_left_out_for_the_disk_are_counted_in_the_verdict(tmp_path, monkey
     assert outcome == "undecided" and "no call of its shape" in why, why
 
 
+def recorder_of(tmp_path, ranks=(0,)):
+    import card_probe
+
+    shadow = {"dir": str(tmp_path / "dumps"), "ranks": list(ranks)}
+    return card_probe.Recorder({"out": str(tmp_path), "shadow": shadow})
+
+
+def saved_call(recorder, window, shape="a", where=(1,), **args):
+    line = {"target": "site", "window": window, "n": 0, "rank": 0}
+    given = {"contract": "gemm@1.0", "kernel": "k", "match": [shape], "args": dict(args), "filled": []}
+    recorder.save(line, given | {"where": where}, [], [], [])
+    return line
+
+
+def test_a_pool_saved_again_costs_the_pieces_that_changed_and_reads_back_whole(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    monkeypatch.syspath_prepend(str(CARD.parents[1]))
+    import card_probe
+    import torch
+    from discover.card import shadow
+
+    monkeypatch.setattr(card_probe, "PIECE_BYTES", 1 << 20)
+    recorder = recorder_of(tmp_path)
+    pool = (torch.arange(4 << 20) % 251).to(torch.uint8).view(torch.float8_e4m3fn).reshape(4096, 1024)
+    first = saved_call(recorder, "s1.0", pool=pool.clone())
+    pool.view(torch.uint8)[3000, 7] += 1  # one row written since
+    second = saved_call(recorder, "s1.1", pool=pool.clone())
+    blobs = tmp_path / "dumps/blobs"
+    assert len(list(blobs.glob("*.bin"))) == 5, "four pieces, and the one that changed once more"
+    assert recorder.kept < 6 << 20, recorder.kept
+    for line, expected in ((first, None), (second, pool)):
+        saved = torch.load(tmp_path / "dumps" / line["saved"], weights_only=True)["args"]["pool"]
+        got = shadow.assembled(blobs, saved)
+        assert got.dtype == torch.float8_e4m3fn and got.shape == (4096, 1024)
+        if expected is not None:
+            assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_the_disk_is_shared_out_over_the_requests_and_the_load_segment_keeps_room(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+    import torch
+
+    monkeypatch.setattr(card_probe, "PIECE_BYTES", 1 << 20)
+    monkeypatch.setattr(card_probe, "CHEAP_BYTES", 1 << 20)
+    # pools of 4 MiB, each of its own content: the requests before the load may take half of 24 MiB
+    monkeypatch.setattr(card_probe, "KEPT_BYTES", 24 << 20)
+    monkeypatch.setattr(card_probe, "FIRST_BYTES", 4 << 20)
+    pools = [torch.full((4 << 20,), n, dtype=torch.uint8) for n in range(9)]
+    for n, pool in enumerate(pools):
+        pool[:: 1 << 20] = torch.arange(4, dtype=torch.uint8) + 100  # no two pieces alike
+
+    recorder = recorder_of(tmp_path)
+    lines = [saved_call(recorder, f"s1.{n}", pool=pools[n], where=(n,)) for n in range(4)]
+    assert ["saved" in line for line in lines] == [True, True, False, False], lines
+    assert all(line.get("capped") for line in lines[2:]) and not any("unsaved" in line for line in lines)
+    # a request's second call of a shape is saved only where it costs little: a pool saved before, unchanged
+    assert "saved" in saved_call(recorder, "s1.0", pool=pools[0], where=(0,))
+    assert saved_call(recorder, "s1.0", pool=pools[4], where=(0,)).get("capped")
+    # one whose large arguments are where no saved call's were is not even looked at
+    assert saved_call(recorder, "s1.0", pool=pools[0], where=(7,)).get("capped")
+    # the load segment has what the others left alone, and a shape none of which is saved still gets one
+    assert "saved" in saved_call(recorder, "s1.load", pool=pools[5], where=(5,))
+    assert "saved" in saved_call(recorder, "s1.load", shape="b", pool=pools[6], where=(6,))
+
+
+def test_no_more_calls_are_saved_than_can_be_compared_in_time(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+
+    monkeypatch.setattr(card_probe, "MOST_SAVED", 4)
+    monkeypatch.setattr(card_probe, "SERIAL_SAVED", 2)
+    recorder = recorder_of(tmp_path)
+    serial = [saved_call(recorder, f"s1.{n}") for n in range(4)]
+    assert ["saved" in line for line in serial] == [True, True, False, False], serial
+    load = [saved_call(recorder, "s1.load") for _ in range(3)]
+    assert ["saved" in line for line in load] == [True, True, False], load
+
+
+def compared_verdict(tmp_path, monkeypatch, lines, requests, own=None):
+    monkeypatch.syspath_prepend(str(CARD.parents[1]))
+    from discover.card import judge
+
+    entry = {"stray": [], "compared": len(requests), "why_not": {}, "others": 0, "past_bound": []}
+    entry |= {"unbounded": [], "glue_calls": 1, "glue": 0.0, "rulers": ["engine"]}
+    entry |= {"total": {"aklr": {}, "native": {}}, "requests": {}}
+    entry["calls"] = [{"request": request, "lead": lead} for request, lead in requests]
+    entry |= {"own": own} if own else {}
+    (tmp_path / "shadow.json").write_text(json.dumps({"q": entry}))
+
+    class Served:
+        path, calls = tmp_path, {"site": lines}
+
+        def fault(self):
+            return None
+
+        def raised(self, target):
+            return None
+
+        def texts(self, number):
+            return []
+
+    return judge.shadowed({"glue": 0.1}, Served(), Served(), "q", {"target": "site"})
+
+
+def test_small_batches_alone_are_not_a_pass_where_the_load_segment_was_taken(tmp_path, monkeypatch):
+    lines = [{"window": "s1.0", "served": 1, "saved": "1.pt"}, {"window": "s1.load", "served": 1}]
+    outcome, why = compared_verdict(tmp_path, monkeypatch, lines, [("0", 1), ("1", 5)])
+    assert outcome == "undecided" and "only small batches were checked" in why, why
+    outcome, why = compared_verdict(tmp_path, monkeypatch, lines, [("0", 1), ("load", 160)])
+    assert outcome == "wired_served" and "calls of requests 0, load at leading sizes 1 to 160" in why, why
+    # a load segment AKLR took no call of leaves nothing to compare there
+    lines[1]["served"] = 0
+    outcome, why = compared_verdict(tmp_path, monkeypatch, lines, [("0", 1)])
+    assert outcome == "wired_served", why
+    # of schema files, a call of the load segment counts where one of their kernels took it
+    lines[1] |= {"served": 1, "served_by": [["committed", "(1,)"]]}
+    own = [["new", "(1,)"]]
+    outcome, why = compared_verdict(tmp_path, monkeypatch, lines, [("0", 1)], own=own)
+    assert outcome == "wired_served", why
+    lines[1]["served_by"] = [["new", "(1,)"]]
+    outcome, why = compared_verdict(tmp_path, monkeypatch, lines, [("0", 1)], own=own)
+    assert outcome == "undecided" and "only small batches were checked" in why, why
+
+
+def test_a_read_only_input_the_kernel_wrote_into_fails_the_question(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+    import torch
+
+    recorder = recorder_of(tmp_path)
+    recorder.config["shadow"] |= {"hand_back": [], "contracts": {"site": ["gemm@1.0"]}}
+    monkeypatch.setattr(card_probe, "snapshot", lambda dispatcher, call, before: {"args": {}})
+
+    class Contract:
+        contract_id, outputs, mutable_inputs = "gemm@1.0", ("output",), ("state",)
+
+    class Dispatcher:
+        contract = Contract()
+
+    def kernel(dispatcher, call):
+        call["pool"][3] += 1  # read only, by the contract
+        call["state"][0] += 1  # the contract has the kernel write it
+        return call["output"]
+
+    recorder.watched = recorder.watching("dispatch", kernel)
+
+    def site(pool, state):
+        if recorder.capture is not None:  # the run with AKLR
+            call = {"pool": pool, "state": state, "output": torch.zeros(2)}
+            recorder.watched(Dispatcher(), call)
+
+    line = {"target": "site", "window": "s1.0", "n": 0, "rank": 0, "asked": []}
+    recorder.shadowed(line, site, (torch.zeros(8), torch.zeros(8)), {})
+    written = json.loads((tmp_path / f"calls-{os.getpid()}.jsonl").read_text())
+    assert written["wrote_input"] == ["pool"], written
+    outcome, why = compared_verdict(tmp_path, monkeypatch, [written], [("0", 1)])
+    assert outcome == "failed" and "writes into an input" in why and "pool" in why, why
+
+
 def schema_file(change="pass", rows=(4, 5, 6, 7, 8)):
     """(its path in the tree, its text): a gemm schema file with measurements, its kernel Python that does ``change``."""
     if str(REPO) not in sys.path:
@@ -1176,7 +1336,7 @@ def test_schema_files_alone_on_eight_ranks_are_judged_at_the_op(real_world):
     assert entry["rulers"] == ["baseline"] and entry["compared"] >= 5 and not entry["why_not"]
     assert below_native(entry["total"])
     assert entry["glue"] < 0.1 and entry["glue_calls"] == entry["compared"]
-    assert list((runs / "g0-S/dumps/blobs").glob("*.pt")), "large weights are saved once, by their content"
+    assert list((runs / "g0-S/dumps/blobs").glob("*.bin")), "large weights are saved once, by their content"
     # calls past the compared ones were handed back too: the server answered as without AKLR
     facts = {arm: json.loads((runs / f"g0-{arm}/facts.json").read_text()) for arm in ("N", "S")}
     assert facts["S"]["passes"][0] == facts["N"]["passes"][0]

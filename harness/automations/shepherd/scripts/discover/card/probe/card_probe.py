@@ -22,9 +22,12 @@ disabled, except while a compared call runs the first time: then the target's co
 runs again on the same arguments, every tensor the first run changed put back as it was, and the engine gets this second
 result, so it goes on as the unpatched one would. What the kernel was given, what each run returned and what it left in
 the arguments it wrote, what the kernel filled and what served it are saved for shadow.py to judge afterwards; so is
-every argument the run with AKLR changed that the other did not and the contract does not have the kernel write. A call
-whose arguments are too large to keep a copy of (PUT_BACK_BYTES) is not saved, and says so ("unsaved"). Which calls are compared depends on their shapes and order alone, which the ranks of a
-model share: every rank runs a compared call twice, saved or not, as a function with a collective in it needs them to.
+every argument the run with AKLR changed that the other did not and the contract does not have the kernel write. An
+input of the op that the kernel wrote into although the contract does not have it, which only the dispatcher sees, is
+named in the call's line ("wrote_input"). A call whose arguments are too large to keep a copy of (PUT_BACK_BYTES) is
+not saved, and says so ("unsaved"). Which calls are compared depends on their shapes and order alone, which the ranks of
+a model share: every rank runs a compared call twice, saved or not, as a function with a collective in it needs them to.
+Which of them are saved is each saving rank's own choice (save()).
 """
 
 import ctypes
@@ -49,6 +52,13 @@ PUT_BACK_BYTES = 4 << 30  # of the tensor arguments of one compared call: a copy
 # what one server's saved calls may take on the machine's disk until shadow.py has read them, and the part of it that
 # is held back for shapes of which no call is saved yet
 KEPT_BYTES, FIRST_BYTES = 60 << 30, 12 << 30
+# the load segment comes last: the requests before it take at most half of KEPT_BYTES, and at most SERIAL_SAVED of the
+# MOST_SAVED calls a server saves, which shadow.py has one by one to read and compare in the time it is given
+MOST_SAVED, SERIAL_SAVED = 24, 18
+PIECE_BYTES = 16 << 20  # a large tensor is saved in pieces of this size, each once by its content
+# a second call of a request and shape is saved only where it adds this much or less
+CHEAP_BYTES = 1 << 30
+INPUTS_LOOKED = 8  # served calls of a contract whose read-only inputs are held against what they were
 
 
 def as_bytes(tensor):
@@ -133,6 +143,16 @@ def once(*lists):
 
 def copied(tensor):
     return tensor.detach().to("cpu", copy=True).contiguous()
+
+
+def pieces(tensor):
+    """(the bytes of a CPU tensor, [(digest, start, size)] of them in pieces of PIECE_BYTES)."""
+    flat, found = as_bytes(tensor), []
+    for start in range(0, flat.numel(), PIECE_BYTES):
+        size = min(PIECE_BYTES, flat.numel() - start)
+        view = (ctypes.c_char * size).from_address(flat.data_ptr() + start)
+        found.append((hashlib.sha256(view).hexdigest(), start, size))
+    return flat, found
 
 
 def without(value, written):
@@ -330,6 +350,10 @@ class Recorder:
         self.saved = 0
         self.kept = 0  # bytes of the saved calls
         self.kept_of = set()  # {(contract, kernel, match)} of them
+        self.kept_in = set()  # {(request, (contract, kernel, match))} of them
+        self.kept_where = set()  # the addresses their large arguments were at
+        self.pieces = set()  # the digests of the pieces on the disk
+        self.looked = {}  # {contract: served calls whose read-only inputs were looked at}
         self.comm = {
             "served": {},
             "handed_back": {},
@@ -512,6 +536,13 @@ class Recorder:
         finally:
             self.inside = False
         line["served"] = len(captured)
+        if wrote := sorted({name for said in captured if said for name in said.pop("wrote", ())}):
+            line["wrote_input"] = wrote
+        # which kernels took it, for the judge to tell whether a question's own kernels served what was sent at once
+        if taken := [
+            [said["kernel"], repr(tuple(said["match"]))] for said in captured if said and "kernel" in said
+        ]:
+            line["served_by"] = taken
         try:
             if theirs is not None and len(captured) == 1 and captured[0] is not None:
                 if arguments.why:
@@ -527,21 +558,44 @@ class Recorder:
         return result
 
     def save(self, line, given, theirs, native, stray):
-        """One compared call as a file, named in line["saved"]; a large tensor, as the weights every call passes, once
-        by its content. Past the limit of what a server keeps, a call of a shape that has one saved is left out
-        (line["capped"]); the first of a shape has the part held back for it, and says why where that is full too."""
+        """One compared call as a file, named in line["saved"]; a large argument in pieces, each once by its content,
+        so that a pool that changed here and there since it was last saved costs those pieces. What is saved is shared
+        out over the requests: of each request one call of each shape, the load segment's half of the disk kept free
+        for it, and further calls only where they cost little. A call left out so says line["capped"]; one of a shape
+        none of which could be saved says why in line["unsaved"]."""
         import torch
 
         directory = self.config["shadow"]["dir"]
+        request = line["window"].split(".", 1)[-1]
         shape = (given["contract"], given["kernel"], tuple(given["match"]))
-        first = shape not in self.kept_of
-        # every rank that saves has its share
-        limit = (KEPT_BYTES if first else KEPT_BYTES - FIRST_BYTES) // len(self.config["shadow"]["ranks"])
+        where = given.pop("where", ())
+        first, new_request = shape not in self.kept_of, (request, shape) not in self.kept_in
+        ranks = len(self.config["shadow"]["ranks"])  # every rank that saves has its share
+        if first:
+            limit, most = KEPT_BYTES, None
+        elif request == "load":
+            limit, most = KEPT_BYTES - FIRST_BYTES, MOST_SAVED
+        else:
+            limit, most = KEPT_BYTES // 2, SERIAL_SAVED
+        # a second one of a request is looked at further only where its large arguments are where a saved one's were
+        if most is not None and (self.saved >= most or not new_request and where not in self.kept_where):
+            line["capped"] = True
+            return
         size = once(given["filled"], theirs, native)
-        size += sum(
-            v.numel() * v.element_size() for v in given["args"].values() if isinstance(v, torch.Tensor)
-        )
-        if self.kept + size > limit:
+        large, new = {}, {}
+        for name, value in given["args"].items():
+            if not isinstance(value, torch.Tensor):
+                continue
+            if value.numel() * value.element_size() <= 1 << 20:
+                size += value.numel() * value.element_size()
+                continue
+            flat, found = large[name] = pieces(value)
+            new |= {key: (flat, start, length) for key, start, length in found if key not in self.pieces}
+        size += sum(length for _, _, length in new.values())
+        if not first and not new_request and size > CHEAP_BYTES:
+            line["capped"] = True
+            return
+        if self.kept + size > limit // ranks:
             if first:
                 line["unsaved"] = (
                     f"no call of its shape could be kept: a server's saved calls stop at {KEPT_BYTES >> 30} GiB"
@@ -549,16 +603,22 @@ class Recorder:
             else:
                 line["capped"] = True
             return
-        os.makedirs(os.path.join(directory, "blobs"), exist_ok=True)
-        for name, value in given["args"].items():
-            if isinstance(value, torch.Tensor) and value.numel() * value.element_size() > 1 << 20:
-                key = digest(value)[0]
-                path = os.path.join(directory, "blobs", f"{key}.pt")
-                if not os.path.exists(path):
-                    torch.save(value, f"{path}.{os.getpid()}")
-                    os.replace(f"{path}.{os.getpid()}", path)
-                    self.kept += os.path.getsize(path)
-                given["args"][name] = {"blob": key}
+        blobs = os.path.join(directory, "blobs")
+        os.makedirs(blobs, exist_ok=True)
+        for key, (flat, start, length) in new.items():
+            path = os.path.join(blobs, f"{key}.bin")
+            with open(f"{path}.{os.getpid()}", "wb") as file:
+                file.write((ctypes.c_char * length).from_address(flat.data_ptr() + start))
+            os.replace(f"{path}.{os.getpid()}", path)
+            self.pieces.add(key)
+            self.kept += length
+        for name, (_, found) in large.items():
+            value = given["args"][name]
+            given["args"][name] = {
+                "pieces": [key for key, _, _ in found],
+                "dtype": str(value.dtype).removeprefix("torch."),
+                "shape": list(value.shape),
+            }
         self.saved += 1
         name = f"{os.getpid()}-{self.saved}.pt"
         who = {key: line[key] for key in ("target", "window", "n", "rank")}
@@ -566,6 +626,8 @@ class Recorder:
         torch.save(given | who | outcome, os.path.join(directory, name))
         self.kept += os.path.getsize(os.path.join(directory, name))
         self.kept_of.add(shape)
+        self.kept_in.add((request, shape))
+        self.kept_where.add(where)
         line["saved"] = name
 
     def watching(self, method, real):
@@ -596,6 +658,23 @@ class Recorder:
                     said = snapshot(dispatcher, call, before)
                     said["filled"] = [None if one is None else held(one)[0] for one in filled]
                     contract = dispatcher.contract
+                    said["where"] = tuple(
+                        v.data_ptr()
+                        for n, v in call.items()
+                        if n not in contract.outputs
+                        and isinstance(v, torch.Tensor)
+                        and v.numel() * v.element_size() > 1 << 20
+                    )
+                    # an input the contract does not have the kernel write, among them what hangs on the engine's
+                    # objects and reaches the kernel as an argument: written into, the second run would read it
+                    if self.looked.get(contract.contract_id, 0) < INPUTS_LOOKED:
+                        self.looked[contract.contract_id] = self.looked.get(contract.contract_id, 0) + 1
+                        said["wrote"] = [
+                            n
+                            for n, was in before.items()
+                            if n not in contract.mutable_inputs
+                            and not torch.equal(as_bytes(copied(call[n])), as_bytes(was))
+                        ]
                     said["writes"] = [
                         call[n].untyped_storage().data_ptr()
                         for n in (*contract.outputs, *contract.mutable_inputs)
