@@ -365,6 +365,8 @@ class Card(ItemStage):
             job_file = job_dir / "job.json"
             words = {"python": sys.executable, "job": str(job_file), "out": str(machine)}
             words["tree"] = context.runner["tree"]
+            # where these programs are: a runner names the card program in the checkout the run is made with
+            words["scripts"] = str(Path(__file__).resolve().parents[3])
             job = {
                 "name": f"flow-card-{go}",
                 "command": [word.format(**words) for word in command],

@@ -4,7 +4,7 @@ it is what the later stages ask a machine for, and a configuration that says ano
 
 from pathlib import Path
 
-from discover import intake, new_sample, registry
+from discover import intake, new_sample, provider, registry
 from discover.flow import state
 from discover.flow.interface import Done, Stage, Stop
 from discover.flow.stages.card import AROUND_S, SECONDS
@@ -20,6 +20,18 @@ def kept_cards(entry):
         why = f"{entry['id']}: {path.name}: {type(error).__name__}: {error}"
         raise Stop("no_card_count", "reading the kept sample's number of cards", why) from error
     return cards
+
+
+def hold_the_machine_to(runner, image):
+    """Stops where the provider of machines can say that what it was set up with is not there for ``image``. One that
+    cannot say is not asked."""
+    try:
+        machines = provider.load(runner["provider"], runner.get("provider_settings", {}))
+        faults = machines.machine_check(image) if hasattr(machines, "machine_check") else []
+    except provider.MachineError as error:
+        faults = [str(error)]
+    if faults:
+        raise Stop("machine_not_ready", "checking the machine's set-up", "; ".join(faults)[:3000])
 
 
 def cards_of_the_run(config, cards):
@@ -62,6 +74,8 @@ class Preflight(Stage):
                 if why:
                     raise Stop("no_such_sample", "looking for the sample", why)
                 cards = cards_of_the_run(config, kept_cards(found))
+                if not context.rehearsal:
+                    hold_the_machine_to(context.runner, found["image"])
                 state.write_json(out / "chosen.json", {"sample": found["id"]})
                 return Done({"chosen": "chosen.json"}, {"reused": True, "sample": found["id"], "gpus": cards})
             prepared = new_sample.prepare(context.target(), context.runner_file, out, context.samples)
@@ -70,6 +84,8 @@ class Preflight(Stage):
         except registry.Refused as error:
             raise Stop("samples_unreadable", "looking for the sample", str(error)) from error
         plan = prepared["plan"]
+        if not context.rehearsal:
+            hold_the_machine_to(context.runner, plan["image"])
         if prepared["found"]:
             entry = prepared["found"][0]
             facts = {

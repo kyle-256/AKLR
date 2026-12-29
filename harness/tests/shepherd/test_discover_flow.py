@@ -1218,3 +1218,37 @@ def test_the_words_of_a_run_go_together_or_nothing_starts(tmp_path, words, said)
     ran = flow(*words, "--out", tmp_path / "run")
     assert ran.returncode == 2 and said in ran.stderr, ran.stderr[-4000:]
     assert not (tmp_path / "run").exists() and not (tmp_path / "run.flow.json").exists()
+
+
+def test_the_report_says_a_candidate_out_of_time_was_not_done_and_not_that_it_failed():
+    from discover.flow import report as written
+
+    entry = {"status": "failed", "reason": "no_time", "step": "the card check", "stage": "card"}
+    said = {"ended": "complete", "stages": [], "earlier_programs": [], "interventions": []}
+    said["candidates"] = {
+        "decode-Q9": {"destination": "", "history": [entry], "stage": "card", "status": "failed"}
+    }
+    lines = written.markdown(said | {"used": {"machine_starts": 0, "card_hours": 0}})
+    assert "| decode-Q9 | card | not done |  | not done: not enough time |" in lines
+    assert "not judged" not in lines
+
+
+def test_the_machine_is_held_to_what_the_provider_says_of_its_set_up(monkeypatch):
+    from discover import provider
+    from discover.flow.interface import Stop
+    from discover.flow.stages.preflight import hold_the_machine_to
+
+    asked = []
+
+    class Says:
+        def machine_check(self, image):
+            asked.append(image)
+            return ["no TraceLens", "no cache"]
+
+    runner = {"provider": "p"}
+    monkeypatch.setattr(provider, "load", lambda name, settings: Says())
+    with pytest.raises(Stop, match="machine_not_ready") as refused:
+        hold_the_machine_to(runner, "image@sha256:0")
+    assert asked == ["image@sha256:0"] and "no TraceLens; no cache" in refused.value.error
+    monkeypatch.setattr(provider, "load", lambda name, settings: object())  # one that cannot say is not asked
+    hold_the_machine_to(runner, "image@sha256:0")

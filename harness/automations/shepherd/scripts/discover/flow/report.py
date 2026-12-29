@@ -4,6 +4,8 @@ from discover.flow import rounds, state
 from discover.flow.interface import FAILED, JUDGED, PASSED
 
 ENDED = {0: "complete", 1: "stopped", 3: "complete, with something not confirmed"}
+# a candidate the job's time never reached was not tried: it is not one that failed
+NOT_DONE = {"no_time": "not done: not enough time"}
 # (stage, output, key of a candidate) of the directories that hold its schema files
 SCHEMA_FILES = (
     ("patch", "measure_plan", "schema_files_frozen"),
@@ -161,6 +163,8 @@ def markdown(said):
             if held.get("measured_earlier"):
                 why += "; measured on a card, not compared in service"
             status = {PASSED: "passed", JUDGED: "judged", FAILED: "not judged"}[held["status"]]
+            if why in NOT_DONE:
+                status, why = "not done", NOT_DONE[why]
             lines.append(f"| {item} | {held['stage']} | {status} | {held['destination']} | {why} |")
         for item, held in sorted(said["candidates"].items()):
             if to_write := held.get("to_write"):
