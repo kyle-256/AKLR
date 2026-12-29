@@ -95,14 +95,22 @@ from workload.version import Version
 
 fraction = "0.5" if wrong == "set up otherwise" and not warming else "0.9"
 workload = {"id": "w", "isl": 900, "osl": 100, "num_prompts_per_conc": 1, "min_num_prompts": 4, "seed": 1,
-            "random_range_ratio": 1.0, "warmups_per_conc": 0, "dry_run_prompts_per_conc": 0, "concurrency": [4]}
+            "random_range_ratio": 1.0, "warmups_per_conc": 0, "dry_run_prompts_per_conc": 0}
 plan = {"framework": {"id": "sglang"}, "image": "stand/in", "client": {"repo": "o/c", "sha": "0" * 40},
         "weights": {"repo": "org/m"}, "recipe_sha256": "0" * 64, "hardware": {}, "workloads": [workload],
         "recipe": {"gpus": 1, "served_model_name": "m",
                    "launch": {"command": ["serve", "--mem-fraction-static", fraction], "env": {}},
                    "runtime": {"ready_timeout_s": 60, "poll_s": 1, "point_timeout_s": 60}}}
+
+
 # the workload, the image and the cards
-command.resolve = lambda *a: plan
+def resolve(name, concurrency, *a):
+    # as the real one does, it measures at the points asked for, which are the ones the change is then judged at
+    workload["concurrency"] = concurrency
+    return plan
+
+
+command.resolve = resolve
 # the tests' trees are not whole checkouts: a version is read without the look for stack.json
 command.load = lambda path, label: Version(
     label, (path.parent / json.loads(path.read_text())["checkout"]).resolve(), None, [], {})
