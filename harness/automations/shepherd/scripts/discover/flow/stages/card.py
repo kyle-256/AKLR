@@ -49,7 +49,7 @@ from datetime import datetime
 from pathlib import Path
 
 from discover import provider
-from discover.flow import gate, state
+from discover.flow import checkimage, gate, state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
 from discover.flow.stages.analyse import ranked
 
@@ -354,7 +354,7 @@ class Card(ItemStage):
             said["server_s"] = took
         said |= {name: context.config[name] for name in ("workload", "concurrency")}
         if measuring := [item for item, sent in candidates.items() if "measure_plan" in sent]:
-            said["image_ref"] = context.runner["check"]["image_ref"]
+            said["image_ref"] = checkimage.image_ref(context)
             said["sites"] = {item: context.items("patch")[item]["facts"]["sites"] for item in measuring}
         state.write_json(directory / "job.json", said)
         return directory

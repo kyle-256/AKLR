@@ -332,7 +332,8 @@ def test_a_runner_that_does_not_say_how_to_check_starts_nothing(tmp_path, monkey
         ({"gate": []}, ['it needs "gate", a command as a list of words']),
         ({"gate": "python gate.py"}, ['it needs "gate", a command as a list of words']),
         ({"image": None}, ['it needs "image", a directory']),
-        ({"image": "{tmp}"}, ['"image" has no rootfs', '"image" has no config.json']),
+        ({"image": "{tmp}/nothing"}, ['"image" has no rootfs', '"image" has no config.json']),
+        ({"image": "{tmp}"}, []),  # a directory that holds unpacked images
         ({"aiter_repo": "{tmp}/absent"}, ['"aiter_repo" is not a directory']),
         ({"target_python": 3}, ['"target_python" is not a command']),
         ({"parallel": 0}, ['"parallel" is not a number of chains, 1 or more']),

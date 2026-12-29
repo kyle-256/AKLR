@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from discover import run, sandbox
-from discover.flow import measure, rehearse, routing, state
+from discover.flow import checkimage, measure, rehearse, routing, state
 from discover.flow.interface import JUDGED, PASSED, ItemStage, Outcome, Stop
 from discover.patch import chain
 from discover.trusted_tree import DECLARED
@@ -82,8 +82,8 @@ def lacked(context, out, job):
 
 def measurable(context, out, item, row):
     """ "" where the candidate can be measured, its rows of the listing written in ``out``; else why it cannot."""
-    if not (context.runner.get("check") or {}).get("image_ref"):
-        return "the runner's check names no image_ref, so no measurement plan can be sealed"
+    if not checkimage.image_ref(context):
+        return "the runner's check names no image_ref and no sample gave one, so no measurement plan can be sealed"
     if not (row.get("call_site") or {}).get("function"):
         return "the question names no call site"
     key = f"{row['phase']}:{row['id']}"
