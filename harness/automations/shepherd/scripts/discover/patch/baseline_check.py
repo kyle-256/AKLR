@@ -193,16 +193,19 @@ def baseline_check(contract, call_args, sample):
         why = f"a pass stopped with {said['stopped']}; what ran inside {', '.join(inside_both)} cannot be compared"
         return said | {"status": "unchecked", "why": why[:600]}
     wrong = []
-    missing = sorted(set(wanted) - set(said["baseline_ops"]))
+    chains = sample.get("chains") or []
+    missing = built_call.not_run(wanted, chains, {op for op, _ in every})
     if missing:
         wrong.append(f"the Baseline does not run {', '.join(missing)}")
     # inside a routed op the two sides are held to each other both ways: another branch of it is another computation
     for name in sorted(set(within) & opened):
         # the last pass that ran went deepest, and its operators are the ones nearest the kernels
         deepest = {op for op, inside in passes[-1] if name in inside} - SILENT
-        seen = {op for op, inside in every if name in inside} - VIEWS
-        lacking = sorted(set(within[name]) - seen - VIEWS)
-        more = sorted(deepest - set(within[name]))
+        seen = {op for op, inside in every if name in inside}
+        lacking = built_call.not_run(sorted(set(within[name]) - VIEWS), chains, seen)
+        # what a fake tensor shows in place of the operator a card ran inside it
+        outer = {o for chain in chains if chain[0] in within[name] for o in chain[1:]}
+        more = sorted(deepest - set(within[name]) - outer)
         if lacking:
             wrong.append(f"inside {name} the Baseline does not run {', '.join(lacking)}")
         if more:

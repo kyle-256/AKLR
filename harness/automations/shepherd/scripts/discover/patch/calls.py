@@ -56,12 +56,23 @@ the whole model). Change nothing of the engine's modules or classes, and do not 
 should compute.
 
 It is accepted only if the function itself, run on what you built, issues every recorded operator with the recorded
-shapes, dtypes and strides, through the same functions as the sampled stack. You cannot run the engine here. If an
-earlier attempt is in {OUT}/previous_build.py, {OUT}/problem.json says why it was not accepted: fix that.
+shapes, dtypes and strides, through the same functions as the sampled stack. Where "around" names composite
+operators for one of them, the card ran it inside those, and issuing one of those counts. You cannot run the engine
+here. If an earlier attempt is in {OUT}/previous_build.py, {OUT}/problem.json says why it was not accepted: fix that.
 
 When done, write {OUT}/report.json: {"built": true or false, "summary": "..."}. If it cannot be built, say why
 instead of faking it.
 """
+
+
+def around_said(native):
+    """{"around": {operator: the composite ones it ran inside}} for the operators that every sampled launch had one
+    around; nothing where no operator is such."""
+    kinds = {}
+    for chain in native.get("chains") or []:
+        kinds.setdefault(chain[0], []).append(chain[1:])
+    around = {op: sorted({o for one in found for o in one}) for op, found in kinds.items() if all(found)}
+    return {"around": around} if around else {}
 
 
 def asked(case):
@@ -82,6 +93,7 @@ def asked(case):
         "line": site["line"],
         "recorded": recorded,
         "operators": (case.get("native") or {}).get("ops") or [],
+        **around_said(case.get("native") or {}),
         "stack": [f for f in case.get("stack") or [] if str(f.get("rel")).startswith(ENGINE)],
         "server": {"command": served.get("command"), "env": env},
     } | ({"values_at_this_call": case["declined"]["values"]} if case.get("declined") else {})

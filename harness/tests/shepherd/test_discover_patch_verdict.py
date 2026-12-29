@@ -2,7 +2,9 @@
 nothing from facts that are incomplete, speak of another call or name code the patch did not touch."""
 
 import ast
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import traceback
@@ -12,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"))
 
+from discover.flow import reviewer, routing  # noqa: E402
 from discover.patch import verdict  # noqa: E402
 
 CASE = {
@@ -265,8 +268,13 @@ def test_only_a_reason_of_the_environment_gets_a_cause_code(said, cause):
 def test_the_cause_codes_are_the_ones_the_card_takes():
     check = (Path(verdict.__file__).parent / "verify_in_image.py").read_text()
     assert f'TOO_BIG = "{verdict.TOO_BIG}"' in check
-    plan = (Path(verdict.__file__).parents[1] / "card/plan.py").read_text()
-    assert f"ENVIRONMENT = {verdict.CAUSES}".replace("'", '"') in plan
+    plan = ast.parse((Path(verdict.__file__).parents[1] / "card/plan.py").read_text())
+    (taken,) = [
+        ast.literal_eval(node.value)
+        for node in plan.body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "ENVIRONMENT"
+    ]
+    assert taken == verdict.CAUSES
 
 
 UNPUBLISHED = {"type": "ValueError", "said": "config namespace 'exec' not published", "at": f"{ROUTE}:9"}
@@ -300,11 +308,11 @@ def raised_at(filename, text):
     return caught.value
 
 
-def of_the_check(*names):
+def of_the_check(*names, **held):
     """Functions of verify_in_image.py, which is a program and cannot be imported."""
     source = ast.parse((Path(verdict.__file__).parent / "verify_in_image.py").read_text())
     picked = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    space = {"traceback": traceback}
+    space = {"traceback": traceback} | held
     exec(compile(ast.Module(picked, []), "verify_in_image", "exec"), space)
     return [space[name] for name in names]
 
@@ -342,3 +350,145 @@ def test_a_compiled_call_that_asks_for_the_current_stream_is_answered_without_a_
     done = subprocess.run(argv, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "0 a card"
+
+
+READ_AT = f"{ROUTE}:30"
+# the route reads a value after the contract took the call: the engine's own function returned, the patched one did not
+STOPPED = {
+    "raised": {
+        "type": "DataDependentOutputException",
+        "said": "aten._local_scalar_dense.default",
+        "at": READ_AT,
+        "broken": False,
+        "unpublished": False,
+        "value_read": True,
+        "reader": READ_AT,
+    },
+    "dispatches": [asked(result="served")],
+    "patched": {"raised": "DataDependentOutputException", "said": "aten._local_scalar_dense.default"},
+}
+
+
+def test_a_route_stopped_only_by_its_value_read_is_left_for_the_card():
+    result = verdict.judge(CASE, facts(**STOPPED), TOUCHED)
+    assert result["verdict"] == "undecided" and verdict.cause_of(result) == "reads_values"
+    assert result["reads_values"] == READ_AT and READ_AT in result["why"]
+    # it says the check could not follow the route, not that the route was found to do anything
+    assert "wiring" not in result and "numbers" not in result
+
+
+ELSEWHERE = {
+    # asked for by the engine's code or AKLR's core, the route being the innermost plugin file
+    "the engine reads": {"raised": STOPPED["raised"] | {"reader": "/venv/sglang/srt/util.py:4"}},
+    "the core reads": {
+        "raised": STOPPED["raised"] | {"reader": "aklr/core/runtime/dispatch/_dispatcher.py:9"}
+    },
+    "another plugin file": {"raised": STOPPED["raised"] | {"reader": "aklr/plugins/sglang/untouched.py:9"}},
+    "no reader": {"raised": STOPPED["raised"] | {"reader": None}},
+    # not torch's own refusal of a read, whatever the exception is called
+    "not a value read": {"raised": STOPPED["raised"] | {"value_read": False}},
+    "native raises too": {"native": {"raised": "DataDependentOutputException", "said": "w"}},
+    "no op asked": {"dispatches": []},
+    "another contract": {"dispatches": [asked(contract="other@1.0", result="served")]},
+    "not taken": {"dispatches": [asked(result="served", takes=False)]},
+    "no kernel": {"dispatches": [asked(result="served"), asked(result="no_workload")]},
+    "handed back": {"route_returns": [{"at": f"{ROUTE}:20", "fallback": "out_of_contract"}]},
+}
+
+
+def card_planner():
+    path = Path(verdict.__file__).parents[1] / "card/plan.py"
+    spec = importlib.util.spec_from_file_location("card_plan_of_verdict", path)
+    plan = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plan)
+    return plan
+
+
+def review_and_plan(changes):
+    """(destination, whether the review refuses, what the card planner holds against it) of the check's facts."""
+    result = verdict.judge(CASE, facts(**STOPPED | changes), TOUCHED)
+    cause = verdict.cause_of(result)
+    result |= {"cause_code": cause} if cause else {}
+    said, place = routing.after_check({"tests": {"exit": 0}}, result)
+    plan = card_planner()
+    record = {"patch_sha256": "0" * 64, "reviewer": "r", "why": "w", "cause": plan.CARRIED}
+    record |= {"conclusion": plan.ISOLATED_OK}
+    checked = result | {"aiter": {"commit": "1" * 40, "from": "image"}}
+    faults, _ = plan.verdict_faults(checked, [record], "1" * 40)
+    return place, reviewer.not_for_the_card(said), faults
+
+
+@pytest.mark.parametrize("changes", ELSEWHERE.values(), ids=ELSEWHERE)
+def test_a_value_read_anywhere_else_or_before_the_call_was_taken_is_no_cause(changes):
+    result = verdict.judge(CASE, facts(**STOPPED | changes), TOUCHED)
+    assert result["verdict"] == "undecided" and verdict.cause_of(result) is None
+    place, refused, faults = review_and_plan(changes)
+    assert place.destination == "cannot_judge" and refused and "no cause code" in faults[0]
+
+
+def test_the_value_read_that_is_excused_passes_the_review_s_rule_and_the_card_planner_s():
+    assert review_and_plan({}) == (None, None, [])
+
+
+def test_without_a_patch_a_value_read_is_no_cause():
+    assert verdict.cause_of(verdict.judge(CASE, facts(**STOPPED), None)) is None
+
+
+def test_the_sandbox_cannot_say_that_a_value_read_is_what_stopped_it():
+    for said in ({"verdict": "undecided", "why": "w", "reads_values": READ_AT}, facts(reads_values=READ_AT)):
+        result = verdict.judge(CASE, said, TOUCHED)
+        assert "reads_values" not in result and verdict.cause_of(result) != "reads_values"
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["check elsewhere", "tree below the check's directory"])
+def test_a_value_read_is_told_with_whose_code_asked(tmp_path, beside):
+    torch = pytest.importorskip("torch")
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    tree = os.path.join(os.path.realpath(tmp_path), "tree")
+    # in the sandbox the check's programs and the tree they check share a directory above the tree
+    check = str(Path(tree).parent / "verify_in_image.py")
+    if not beside:
+        check = str(Path(verdict.__file__).parent / "verify_in_image.py")
+    value_read, reader_of, _ = of_the_check(
+        "value_read", "reader_of", "place", os=os, TREE=tree, __file__=check
+    )
+
+    def function(filename, source):
+        space = {}
+        exec(compile(source, filename, "exec"), space)
+        return space["read"]
+
+    def error_of(call):
+        with FakeTensorMode(), pytest.raises(RuntimeError) as caught:
+            call(torch.empty(4))
+        return caught.value
+
+    reads = "def read(x):\n    return bool((x > 0).all())\n"
+    route = f"{tree}/aklr/plugins/sglang/route.py"
+    error = error_of(function(route, reads))
+    assert value_read(error) and reader_of(error) == "aklr/plugins/sglang/route.py:2"
+    for elsewhere in ("/venv/sglang/srt/util.py", f"{tree}/aklr/core/util.py"):
+        inner = function(elsewhere, reads)
+        outer = function(route, "def read(x):\n    return helper(x)\n")
+        outer.__globals__["helper"] = inner
+        said = reader_of(error_of(outer))
+        assert said == (f"{elsewhere}:2" if not elsewhere.startswith(tree) else "aklr/core/util.py:2")
+    # a mode of the check's own that the read passes through is not who asked
+    hooked = (
+        "from torch.utils._python_dispatch import TorchDispatchMode\n\n\nclass Tape(TorchDispatchMode):\n"
+    )
+    hooked += "    def __torch_dispatch__(self, func, types, args=(), kwargs=None):\n"
+    hooked += "        return func(*args, **(kwargs or {}))\n"
+    space = {}
+    exec(compile(hooked, str(Path(check).parent / "value_check.py"), "exec"), space)
+
+    def under(x):
+        with space["Tape"]():
+            return function(route, reads)(x)
+
+    assert reader_of(error_of(under)) == "aklr/plugins/sglang/route.py:2"
+    # another error, or the same words raised by the code itself, is no refusal of a read
+    mine = "class DataDependentOutputException(RuntimeError):\n    pass\n\n\ndef read(x):\n"
+    mine += "    raise DataDependentOutputException('aten._local_scalar_dense.default')\n"
+    assert not value_read(error_of(function(route, mine)))

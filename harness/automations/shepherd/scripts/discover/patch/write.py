@@ -13,6 +13,7 @@ a patch made outside the sandbox, and verify.py judges that patch, not the agent
 """
 
 import argparse
+import ast
 import io
 import json
 import os
@@ -28,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from discover import agents, endpoint, sandbox
+from discover.flow import reviewer
 from discover.patch import gates, op_doubles, verdict, verify
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +37,8 @@ ALLOWED = ("aklr/plugins/", "tests/plugins/")
 # what holds the check, the answers of earlier runs and their tests
 HIDDEN = ("harness/automations", "harness/tests")
 FILE_LIMIT = 1 << 20
+# how often a change that the screen before the review refuses goes back to its writer
+SCREEN_RETURNS = 2
 
 PROMPT = """You are writing one change to an AKLR checkout. Work only below {OUT}.
 
@@ -59,11 +63,15 @@ Rules of this run:
   existing interface serves it once a route is added, add only the route. If nothing needs changing, change nothing
   and say why.
 - Carry out every branch the target's change states, such as what to pass where a buffer it names is missing.
+- A route reads no tensor's value in a forward (.item(), .tolist(), bool() or .all() of a tensor and the like): it
+  decides from shapes, the configuration and flags already at hand, since a read waits for the device. Where one does
+  have to be read, say why in a comment at the read and in your report.
   A test double of an AKLR op takes only the calls the op takes: put it in place with pytest's monkeypatch, and the
   run holds it to the op's contract.
 - Change only aklr/plugins/ and tests/plugins/. Put your tests in tests/plugins/sglang/test_<op>_route.py; do not
   edit test_hook.py. Run them, and tests/plugins/sglang/test_hook.py, with `python -m pytest` (a CPU torch).
 - Do not commit: the changed files of your tree are what is taken.
+- Before the change is reviewed a program screens it, and refuses it without asking anyone unless: __SCREEN__
 
 When done, write {OUT}/report.json: {"changed": true or false, "summary": "...", "files": ["..."],
 "not_checked": ["..."]}.
@@ -78,6 +86,16 @@ rests on. If you cannot establish both, change nothing and put "reason_unknown":
 the condition only for the values the findings name, keep handing every other value back and test that another value
 still is. Do not remove the condition. If values beyond those named must be served too, say in why_it_can_open which
 and why: a person decides. A patch without the two reasons is not taken.
+"""
+
+
+# added where the screen refused what the writer left
+RETURNED = """
+You have written this change once already and it is in the tree, uncommitted (`git diff` shows it). The screen
+refuses it:
+__HITS__
+Change it so that the screen no longer refuses it; everything above still holds. Run the tests again and write
+{OUT}/report.json as described.
 """
 
 
@@ -207,12 +225,77 @@ def tests_of(stage, made, names, out):
 def unheld_doubles(tree, names):
     """The test files of ``names`` that stand something in for AKLR by other means than monkeypatch.setattr, which
     the run does not hold to a contract: what they show is no evidence that the op takes the call."""
-    other = re.compile(r"""mock\.patch|sys\.modules(\[|, )\s*["']aklr\.""")
     return [
         name
         for name in names
-        if (tree / name).is_file() and other.search((tree / name).read_text("utf-8", "replace"))
+        if (tree / name).is_file() and stands_in((tree / name).read_text("utf-8", "replace"))
     ]
+
+
+def stands_in(source):
+    """Whether ``source`` uses mock.patch, or puts something of its own where AKLR's is through sys.modules: an
+    entry of it, or an attribute of a module read out of it. Reading a module, deleting from it and
+    monkeypatch.setattr (which the run holds) put nothing there. A source that does not parse counts as one."""
+    if re.search(r"mock\.patch", source):
+        return True
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return True
+
+    def of_aklr(key):
+        return isinstance(key, ast.Constant) and str(key.value).startswith("aklr.")
+
+    def modules(node):
+        return ast.unparse(node) == "sys.modules"
+
+    names = set()  # bound to an AKLR module read out of sys.modules, or to something of one
+
+    def read(node):
+        """Whether ``node`` is an AKLR module of sys.modules, or something reached through one."""
+        while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
+            if isinstance(node, ast.Subscript) and modules(node.value):
+                return of_aklr(node.slice)
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr == "get" and modules(func.value):
+                    return bool(node.args) and of_aklr(node.args[0])
+                return False
+            node = node.value
+        return isinstance(node, ast.Name) and node.id in names
+
+    bound = [n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr))]
+    for _ in bound:  # one name may come from another
+        for node in bound:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if node.value is not None and read(node.value):
+                names |= {t.id for t in targets if isinstance(t, ast.Name)}
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store):
+            if (isinstance(node, ast.Subscript) and modules(node.value) and of_aklr(node.slice)) or read(
+                node.value
+            ):
+                return True
+        if not isinstance(node, ast.Call):
+            continue
+        func, args = node.func, node.args
+        method = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if method == "setattr" and isinstance(func, ast.Name) and args and read(args[0]):
+            return True
+        if method in ("setitem", "setdefault", "__setitem__", "update"):
+            if method == "setitem" and args:
+                where, args = args[0], args[1:]
+            else:
+                where = func.value if isinstance(func, ast.Attribute) else None
+            if where is None:
+                continue
+            keys = [k for a in args[:1] for k in (a.keys if isinstance(a, ast.Dict) else [a])]
+            if modules(where) and any(of_aklr(k) for k in keys if k is not None):
+                return True
+            if read(where):  # which follows .__dict__ too
+                return True
+    return False
 
 
 def outcome_of(patch, checked):
@@ -389,7 +472,8 @@ def widening(out, row, checked):
     if not (values := checked.get("widened") or checked.get("removed")):
         return {}
     try:
-        report = json.loads(Path(out, row.get("written_with", row["id"]), "report.json").read_text())
+        written_in = row.get("written_in") or row.get("written_with", row["id"])
+        report = json.loads(Path(out, written_in, "report.json").read_text())
         said = report["why_it_can_open"]
     except (OSError, ValueError, KeyError, TypeError):
         said = None
@@ -419,7 +503,7 @@ def same_change(targets, ids):
 def prompt_of(targets, members):
     """The writer's task for the first of ``members``, with what the others were sampled with."""
     target = Path(targets, members[0], "target.json").read_text().strip()
-    prompt = PROMPT.replace("__TARGET__", target)
+    prompt = PROMPT.replace("__SCREEN__", reviewer.rules()).replace("__TARGET__", target)
     if json.loads(target).get("declined"):
         prompt += DECLINED
     others = []
@@ -468,6 +552,71 @@ def written_change(args, stage, work, out, record, first):
     return change
 
 
+def screened(args, work, change):
+    """What the screen before the review refuses of a written change (reviewer.hits). Empty where there is no change,
+    or one that cannot be read: the review says that of it itself."""
+    if not change.get("patch"):
+        return []
+    held = work / "screened.patch"
+    held.write_bytes(change["patch"])
+    try:
+        return reviewer.hits(reviewer.before_and_after(args.repo, args.base, held))
+    except (ValueError, OSError):
+        return []
+
+
+def returned(found):
+    """What is added to the writer's task for a change the screen refused: its findings and nothing else."""
+    said = [
+        f"- {hit['file']}, line(s) {', '.join(map(str, hit['lines'])) or 'none in particular'}: {hit['rule']}"
+        for hit in found
+    ]
+    return RETURNED.replace("__HITS__", "\n".join(said))
+
+
+def tar_with(work, name, patch):
+    """The tree a writer is given, with ``patch`` applied and not committed."""
+    held = work / f"{name}.given"
+    shutil.copytree(work / "given", held, symlinks=True)
+    (work / f"{name}.patch").write_bytes(patch)
+    git(held, "apply", str(work / f"{name}.patch"), home=work)
+    return tar_of(held)
+
+
+def screen_returns(args, stage, work, out, socket, written, prompts):
+    """A change that the screen before the review refuses goes back to its writer, a fresh agent that is given the
+    change and the findings, SCREEN_RETURNS times at most. Each return stays on the change. What the screen still
+    refuses after the last is left for the review to refuse; a return that leaves no change keeps the one before."""
+    for turn in range(1, SCREEN_RETURNS + 1):
+        refused = {first: found for first, one in written.items() if (found := screened(args, work, one))}
+        if not refused:
+            return
+        names = {f"{first}.return{turn}": first for first in refused}
+        records = agents.run_agents(
+            stage,
+            {name: prompts[first] + returned(refused[first]) for name, first in names.items()},
+            socket,
+            out / "logs",
+            "report.json",
+            args.minutes * 60,
+            parallel=args.parallel,
+            given={
+                name: {"tree.tar": tar_with(work, name, written[first]["patch"])}
+                for name, first in names.items()
+            },
+        )
+        for name, first in names.items():
+            change = written_change(args, stage, work, out, records[name], name)
+            back = {"hits": refused[first], "agent": change["agent"]}
+            before = written[first]
+            returns = [*before.get("returns", []), back]
+            if change.get("patch"):
+                written[first] = change | {"agent": before["agent"], "returns": returns, "written_in": name}
+            else:
+                back["left"] = change.get("refused") or "the writer left no change"
+                before["returns"] = returns
+
+
 def not_opened(args, change, i):
     """(outcome, why) where the change for a declined call is not one the run takes, else None."""
     case = json.loads(Path(args.targets, i, "case.json").read_text())
@@ -485,6 +634,8 @@ def checked_row(args, out, change, first, i):
     here = out / i
     here.mkdir(exist_ok=True)
     row = {"id": i} | ({"agent": change["agent"]} if i == first else {"written_with": first})
+    said = (("returns", "screen_returns"), ("written_in", "written_in"))
+    row |= {name: change[key] for key, name in said if key in change}
     if "refused" in change:
         row |= {"verdict": "undecided", "outcome": "no_tree", "applied": False, "why": change["refused"]}
     elif refused := not_opened(args, change, i):
@@ -574,11 +725,12 @@ def main(argv=None):
             parallel=args.parallel,
             given={i: {"tree.tar": packed} for i in groups},
         )
+        written = {first: written_change(args, stage, work, out, records[first], first) for first in groups}
+        screen_returns(args, stage, work, out, socket, written, prompts)
         rows = {}
         for first, members in groups.items():
-            written = written_change(args, stage, work, out, records[first], first)
             for i in members:
-                rows[i] = checked_row(args, out, written, first, i)
+                rows[i] = checked_row(args, out, written[first], first, i)
         rows = [rows[i] for i in ids]
         summary = {
             "base": args.base,

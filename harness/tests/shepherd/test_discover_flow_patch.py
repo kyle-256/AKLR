@@ -174,6 +174,46 @@ def test_what_the_check_said_decides_where_a_change_goes(row, result, facts, des
     assert (place and place.destination) == destination
 
 
+def test_the_reason_keeps_what_became_of_the_builder():
+    result = {"verdict": "undecided", "why": "the sample gives no value for parameter 'self' of f"}
+    row = PASSING | {"why": f"{result['why']}; no builder made them: 3 tries, the last: it does not stand"}
+    assert routing.after_check(row, result)[1].why == row["why"]
+    # a row that says something else is not put in the record's place
+    assert routing.after_check(PASSING | {"why": "not asked for"}, result)[1].why == result["why"]
+
+
+def test_a_return_to_the_writer_at_the_screen_is_in_the_stage_and_the_report():
+    hit = {"file": "tests/plugins/sglang/t.py", "lines": [2, 9], "rule": "calls vars"}
+    said = patch.sent_back({"hits": [hit]})
+    assert said == "tests/plugins/sglang/t.py:2/9 calls vars"
+    lost = patch.sent_back({"hits": [hit], "left": "the writer left no change"})
+    assert lost == f"{said} (no other change came of it: the writer left no change)"
+    held = {"destination": "cannot_judge", "history": [], "stage": "card", "status": "judged"}
+    record = {"ended": "complete", "used": {"machine_starts": 0, "card_hours": 0}, "stages": []}
+    record |= {"earlier_programs": [], "interventions": []}
+    record["candidates"] = {"a": held | {"screen_returns": [said, lost]}}
+    text = report.markdown(record)
+    assert f"sent the change back to its writer 2 time(s): {said}; then {lost}." in text
+
+
+def test_a_change_let_on_for_its_value_read_says_so_wherever_it_is_named():
+    where = "aklr/plugins/sglang/route.py:9"
+    result = {"verdict": "undecided", "why": "w", "cause_code": "reads_values", "reads_values": where}
+    facts, place = routing.after_check(PASSING, result)
+    assert place is None and facts["value_read"] == where
+    assert (facts["wiring"], facts["numbers"], facts["cause"]) == ("undecided", "unchecked", "reads_values")
+    # without the cause nothing of it goes on, and nothing is said of a read
+    facts, place = routing.after_check(PASSING, {"verdict": "undecided", "why": "w"})
+    assert place.destination == "cannot_judge" and "value_read" not in facts
+    said = {"ended": "complete", "used": {"machine_starts": 0, "card_hours": 0}, "stages": []}
+    held = {"destination": "cannot_judge", "history": [], "stage": "card", "status": "judged"}
+    said |= {"earlier_programs": [], "interventions": [], "candidates": {"a": held | {"value_read": where}}}
+    text = report.markdown(said)
+    assert f"a: {routing.reads_a_value(where)}" in text and "once more" in text
+    said["candidates"]["a"] = held
+    assert "reads a tensor" not in report.markdown(said)
+
+
 def case_of(directory, function="f"):
     directory.mkdir(parents=True)
     case = {"call_site": {"file": "a.py", "function": function}, "takeover": {"contract": "gemm@1.0"}}
@@ -317,6 +357,13 @@ def test_one_change_is_one_chain_and_a_chain_that_ended_is_not_run_again(tmp_pat
     (run.cases["decode-q3"] / "target.json").write_text("{}")
     run.patch(3)
     assert run.chains()[2:] == ["decode-q3"]
+
+
+def test_the_returns_a_chain_records_are_facts_of_its_candidate(tmp_path, monkeypatch):
+    back = {"hits": [{"file": "tests/plugins/sglang/t.py", "lines": [4], "rule": "calls vars"}]}
+    run = Run(tmp_path, monkeypatch, ["f"], rows={"decode-q1": {"row": {"screen_returns": [back]}}})
+    _, outcomes = run.patch(1)
+    assert outcomes["decode-Q1"].facts["screen_returns"] == ["tests/plugins/sglang/t.py:4 calls vars"]
 
 
 def test_a_chain_that_did_not_end_is_run_again_and_judges_nothing(tmp_path, monkeypatch):

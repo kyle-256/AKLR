@@ -55,6 +55,8 @@ def per_group_quant(x, branch):
         return torch.tanh(x)
     if branch == 3:
         return torch.ops.aiter.per_group(x)
+    if branch == 4:  # composites: a card's profiler also names what runs inside them
+        return x.masked_fill(x > 0, -1.0)
     out = torch.ops.aiter.per_token(x)
     return torch.ops.aiter.smooth(out) if branch == 2 else out
 """
@@ -195,6 +197,25 @@ def test_a_routed_operator_that_ran_whole_is_not_checked(check):
     said = check(sampled("aiter::per_token"), open=False)
     assert said["status"] == "unchecked", said
     assert "ran whole" in said["why"]
+
+
+def test_inside_the_routed_one_too_a_composite_stands_for_what_is_inside_it(check):
+    records = [record(0, 0, "aten::gt"), record(0, 1, ROUTED)]
+    chains = [
+        ("aten::copy_", "aten::clone", "aten::masked_fill"),
+        ("aten::masked_fill_", "aten::masked_fill"),
+    ]
+    for number, chain in enumerate(chains, 1):
+        records += [record(number, level, op) for level, op in enumerate([*chain, ROUTED])]
+    sample = handoff.native_of(records)
+    assert sample["within"] == {ROUTED: ["aten::copy_", "aten::gt", "aten::masked_fill_"]}
+    said = check(sample, branches=[4])
+    assert said["status"] == "same", said
+    said = check(sample, branches=[1])
+    assert said["status"] == "differs", said
+    assert (
+        f"inside {ROUTED} the Baseline does not run aten::copy_, aten::gt, aten::masked_fill_" in said["why"]
+    )
 
 
 def test_the_outer_name_alone_is_never_the_same(check):

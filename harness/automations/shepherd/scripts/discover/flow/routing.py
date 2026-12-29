@@ -137,6 +137,15 @@ def place(row, handed=None, tiers=(), held=None, differs=()):
     return Place(UNCLEAR, "unlisted_verdict", f"the ranking lists it with verdict {row.get('verdict')!r}")
 
 
+def reads_a_value(where):
+    """What is said wherever a change that reads a tensor's value is named."""
+    return (
+        f"The route reads a tensor's value at {where}: every forward outside a graph capture that reaches it waits for "
+        "the device once more. A check without values could not follow the route past that read, so nothing there "
+        "counts as checked until a card has compared it."
+    )
+
+
 def after_check(row, result):
     """``(facts, place)`` of a written change, from its row of the chain and the record of the check without a card.
     facts: {"wiring", "numbers", "cause"}. ``place`` is None where the change goes on to the review."""
@@ -148,7 +157,11 @@ def after_check(row, result):
         wiring = "undecided" if result.get("verdict") == "undecided" else "not_taken"
     cause = result.get("cause_code") or ""
     facts = {"wiring": wiring, "numbers": numbers, "cause": cause}
+    if cause == "reads_values":
+        facts["value_read"] = str(result.get("reads_values"))
     why = str(result.get("why") or "the check gives no reason")
+    if str(row.get("why") or "").startswith(why):
+        why = str(row["why"])  # with what the chain added: what became of the builder that was asked
     if tests.get("exit") != 0:
         return facts, Place(UNCLEAR, "tests_failed", "the patch's tests did not pass")
     if tests.get("doubles_unheld"):

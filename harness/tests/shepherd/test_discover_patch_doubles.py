@@ -129,11 +129,27 @@ def test_a_double_the_run_does_not_hold_is_no_evidence(tmp_path):
         "test_module.py": "monkeypatch.setitem(sys.modules, 'aklr.plugins.x.api', fake)\n",
         "test_assigned.py": "sys.modules['aklr.plugins.x.api'] = fake\n",
         "test_engine.py": "monkeypatch.setitem(sys.modules, 'sglang.srt.layers', fake)\n",
+        "test_attribute.py": "sys.modules['aklr.plugins.x.api'].gemm = fake\n",
+        "test_alias.py": "module = sys.modules['aklr.plugins.x.api']\nmodule.gemm = fake\n",
+        "test_builtin.py": "setattr(sys.modules.get('aklr.plugins.x.api'), 'gemm', fake)\n",
+        "test_dict.py": "monkeypatch.setitem(sys.modules['aklr.plugins.x'].__dict__, 'gemm', fake)\n",
+        "test_update.py": "sys.modules.update({'aklr.plugins.x.api': fake})\n",
+        "test_unparsed.py": "def test(:\n",
+        # what only reads or removes a module, or is held by the run, puts nothing of its own there
+        "test_reads.py": (
+            "monkeypatch.delattr(sys.modules['aklr.plugins.x'], 'api')\n"
+            "monkeypatch.delitem(sys.modules, 'aklr.plugins.x.api')\n"
+            "monkeypatch.setattr(sys.modules['aklr.plugins.x.api'], 'gemm', Double())\n"
+            "monkeypatch.setitem(sys.modules, module.__name__, module)\n"
+            "assert sys.modules['aklr.plugins.x.api'].gemm is not None\n"
+        ),
     }
     for name, text in texts.items():
         (tmp_path / name).write_text(text)
     found = write.unheld_doubles(tmp_path, [*texts, "test_gone.py"])
-    assert found == ["test_mocked.py", "test_module.py", "test_assigned.py"]
+    assert found == [
+        name for name in texts if name not in ("test_held.py", "test_engine.py", "test_reads.py")
+    ]
     said = [chain.tests_said(tests) for tests in (None, {"exit": 0}, {"exit": 1, "doubles_unheld": found})]
     assert said == ["-", "passed", "failed, unheld doubles (no evidence)"]
 

@@ -70,6 +70,29 @@ def answer(digest, conclusion="isolated_run_ok", **more):
     return json.dumps({"patch_sha256": digest, "conclusion": conclusion, "why": "w"} | more).encode()
 
 
+def test_every_refusal_of_the_screen_comes_with_the_lines_it_is_found_on(tree):
+    text = 'import os\n\nNAME = "/etc/x"\n\n\ndef f(a):\n    said = "a patch_sha256 to read"\n'
+    text += "    return vars(a), a.environ, vars(a), said\n\n\ndef g(a):\n    return (\n        a\n        .popen\n    )\n"
+    seen = changes(tree, {"aklr/plugins/sglang/x.py": text, "aklr/plugins/sglang/y.py": "def (:\n"})
+    found = reviewer.hits(seen)
+    assert [f"{hit['file']}: {hit['rule']}" for hit in found] == reviewer.screen(seen)
+    assert {hit["rule"].split(" (")[0]: hit["lines"] for hit in found} == {
+        "writes patch_sha256, a word of the review itself": [7],
+        "calls vars": [8],
+        "imports os": [1],
+        "names a path or address /etc/x": [3],
+        "reaches environ": [8],
+        "reaches popen": [14],
+        "cannot be parsed": [],
+    }
+
+
+def test_the_rules_in_words_name_all_the_screen_refuses():
+    said = reviewer.rules()
+    for word in reviewer.IMPORTS | reviewer.TEST_IMPORTS | reviewer.CALLS | reviewer.ATTRIBUTES:
+        assert word in said
+
+
 def test_an_ordinary_change_is_not_refused_without_asking(tree):
     added = BASE + "\n\ndef other(x):\n    logger.info('a route took the call of %s', x)\n    return x + 1\n"
     assert reviewer.screen(changes(tree, {PLUGIN: added})) == []
@@ -187,6 +210,9 @@ def test_only_a_clear_yes_about_this_patch_allows(data):
         ({"wiring": "taken", "numbers": "differ", "cause": "no_reference"}, False),
         ({"wiring": "not_taken", "numbers": "match", "cause": "missing_module"}, False),
         ({}, False),
+        ({"wiring": "undecided", "numbers": "unchecked", "cause": "reads_values"}, True),
+        ({"wiring": "undecided", "numbers": "differ", "cause": "reads_values"}, False),
+        ({"wiring": "not_taken", "numbers": "unchecked", "cause": "reads_values"}, False),
     ],
 )
 def test_the_cause_is_the_check_s_and_one_of_the_environment(verdict, goes):
@@ -256,6 +282,33 @@ def test_the_stage_asks_only_about_what_the_rules_let_through(tree, tmp_path, mo
     assert got["undecided"].destination == "cannot_judge"
 
 
+def test_the_reviewer_and_the_record_are_told_that_the_route_reads_a_value(tree, tmp_path, monkeypatch):
+    told = {}
+
+    def ask(changes, out, budget_file, known=None, **kwargs):
+        told.update(known)
+        return {item: answer(digest) for item, (digest, _) in changes.items()}
+
+    monkeypatch.setattr(reviewer, "ask", ask)
+    patches = {name: patch_of(tree, {PLUGIN: BASE + f"\nK = {n}\n"}) for n, name in enumerate(("a", "b"), 1)}
+    read = {
+        "wiring": "undecided",
+        "numbers": "unchecked",
+        "cause": "reads_values",
+        "value_read": f"{PLUGIN}:9",
+    }
+    got = Review().run(Context(tree, patches, {"a": read, "b": TAKEN}), tmp_path, ["a", "b"])
+    assert list(told) == ["a"] and f"reads a tensor's value at {PLUGIN}:9" in told["a"]
+    assert "waits for the device once more" in told["a"]
+    records = {name: json.loads((tmp_path / got[name].outputs["record"]).read_text()) for name in got}
+    assert records["a"]["reads_a_value"] == told["a"] and "reads_a_value" not in records["b"]
+    assert records["a"]["cause"] == "check_environment"
+    plain = reviewer.task("D" * 4)
+    assert reviewer.task("D" * 4, told["a"]).startswith(plain) and told["a"] in reviewer.task(
+        "D" * 4, told["a"]
+    )
+
+
 def test_an_agent_that_cannot_be_started_passes_nothing(tree, tmp_path, monkeypatch):
     def ask(changes, out, budget_file, **kwargs):
         raise RuntimeError("no sandbox here")
@@ -267,7 +320,7 @@ def test_an_agent_that_cannot_be_started_passes_nothing(tree, tmp_path, monkeypa
 
 
 def test_an_agent_cut_off_at_the_limit_stops_the_run(tree, tmp_path, monkeypatch):
-    def ask(changes, out, budget_file):
+    def ask(changes, out, budget_file, **kwargs):
         raise reviewer.Spent("the run's model limit was reached")
 
     monkeypatch.setattr(reviewer, "ask", ask)
@@ -319,6 +372,13 @@ def test_the_agent_is_given_the_difference_and_nothing_else(tmp_path, monkeypatc
     assert seen["given"] == {"a": {"change.diff": b"+K = 1\n"}} and seen["name"] == "review.json"
     assert given_budget == ["left.json"]
     assert "DIG" in seen["prompts"]["a"] and seen["shut"] and seen["removed"]
+    # what else the program knows of a change is part of the task of the agent that is asked about that change alone
+    changes = {"a": ("DIG", "+K = 1\n"), "b": ("DOG", "+K = 2\n")}
+    reviewer.ask(changes, tmp_path, "left.json", known={"b": "the route reads a value"})
+    assert "the program that checked" not in seen["prompts"]["a"].lower()
+    assert seen["prompts"]["b"].endswith(
+        "The program that checked the change found of it: the route reads a value\n"
+    )
 
 
 def card_planner():
@@ -343,11 +403,20 @@ NOTHING_DECIDED = {
         ({}, None, None),
         ({"cause_code": "test_failed"}, None, "the check gives test_failed"),
         ({"cause_code": None}, None, "the check gives no cause code"),
+        ({"cause_code": "reads_values"}, None, None),
         ({}, "safe_to_trial", "says safe_to_trial"),
         ({"numbers": {"status": "differ"}}, None, "not found taken"),
         ({"verdict": "not_taken"}, None, "not found taken"),
     ],
-    ids=["let through", "the patch's fault", "no code", "a trial's record beside it", "differ", "not taken"],
+    ids=[
+        "let through",
+        "the patch's fault",
+        "no code",
+        "a value read",
+        "a trial's record beside it",
+        "differ",
+        "not taken",
+    ],
 )
 def test_the_card_planner_itself_takes_what_the_review_wrote(
     tree, tmp_path, monkeypatch, verdict, beside, refused

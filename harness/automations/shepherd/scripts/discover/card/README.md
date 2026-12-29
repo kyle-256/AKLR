@@ -89,7 +89,7 @@ JSON file a record passed with `--review-record FILE`, may stand for it:
 | `conclusion` | Who says it | What else is needed |
 | --- | --- | --- |
 | `verify_on_card` | a person who read the patch and why the check decided nothing | nothing |
-| `isolated_run_ok` | the automatic review (`discover/flow`), which says only that the patch may be run on an isolated machine | the check's own `cause_code` in `verify.json` (or `verify_built.json`) is one of `missing_module`, `aiter_version`, `too_large_here`, `no_reference` or `config_unpublished`; that the check ran another AITER than the sample, or does not say which, `plan.py` sees itself and counts as `aiter_version` |
+| `isolated_run_ok` | the automatic review (`discover/flow`), which says only that the patch may be run on an isolated machine | the check's own `cause_code` in `verify.json` (or `verify_built.json`) is one of `missing_module`, `aiter_version`, `too_large_here`, `no_reference`, `config_unpublished` or `reads_values` (the patched route reads a tensor's value, which no check without values can follow: said only where torch refused such a read, a file the patch changes asked for it, the expected contract had taken every call and a kernel would serve each, and the engine's own function had returned; the review and the report say that the route waits for the device there); that the check ran another AITER than the sample, or does not say which, `plan.py` sees itself and counts as `aiter_version` |
 
 All five are needed. Any other conclusion or cause keeps the patch off the card, and so does a record of another sha256:
 a patch changed by a byte is reviewed again. A record is a permission to try and nothing more: whether the patch is

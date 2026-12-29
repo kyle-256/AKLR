@@ -114,7 +114,14 @@ def cannot_of(values):
 
 
 # the only reasons of the check's environment for which a change it did not decide may still go on a card (card/plan.py)
-CAUSES = ("missing_module", "aiter_version", "too_large_here", "no_reference", "config_unpublished")
+CAUSES = (
+    "missing_module",
+    "aiter_version",
+    "too_large_here",
+    "no_reference",
+    "config_unpublished",
+    "reads_values",
+)
 # how a module that the image holds no build of shows: AITER tries to compile it on its first call, which fails here
 NOT_BUILT = ("failed jit build", "raise_build_error", "] build [module_")
 # verify_in_image.TOO_BIG and the words of publish_server, which this process does not import
@@ -135,6 +142,8 @@ def cause_of(result):
     aiter = result.get("aiter") or {}
     if aiter and aiter.get("from") is None:
         return "aiter_version"  # the sample's AITER could not be put there
+    if result.get("reads_values"):
+        return "reads_values"  # judge() alone says this (stopped_at_a_value_read)
     said = json.dumps([result.get(name) for name in ("why", "raised", "log")] + [numbers.get("why")])
     if any(one in said for one in NOT_BUILT):
         return "missing_module"
@@ -145,10 +154,29 @@ def cause_of(result):
     return None
 
 
+def stopped_at_a_value_read(case, facts, touched):
+    """Whether all that kept the patched route from being followed is that it reads a tensor's value, which no check
+    without values has: torch's own refusal of the read, asked for by a file the patch changes, after the expected
+    contract had taken every call made of it and a kernel would serve each, while the engine's own function had
+    returned. It says that the check could not follow the route, never that the route is right."""
+    raised = facts["raised"]
+    asked = [r for r in facts["dispatches"] if r["contract"] == case["takeover"]["contract"]]
+    return bool(
+        raised.get("value_read") is True
+        and touched is not None
+        and file_of(raised.get("reader")) in touched
+        and "returned" in facts["native"]
+        and asked
+        and all(r["contract_takes_it"] is True and r["result"] == "served" for r in asked)
+        and not any(x["fallback"] for x in facts["route_returns"])
+    )
+
+
 def judge(case, facts, touched):
     """The verdict on ``case`` from ``facts``. ``touched``: the files the patch changes, None without a patch."""
     if not isinstance(facts, dict):
         return undecided("the check left no facts")
+    facts = {name: said for name, said in facts.items() if name != "reads_values"}  # only said below
     if "verdict" in facts:
         if facts["verdict"] not in ("not_taken", "undecided"):
             return undecided("the check itself cannot say a call is taken", facts)
@@ -176,6 +204,9 @@ def judge(case, facts, touched):
         if raised.get("unpublished"):
             why = (facts.get("server_config") or {}).get("why") or "the part it reads is not among them"
             return undecided(f"the check did not publish the engine's config ({why}): {said}", facts)
+        if stopped_at_a_value_read(case, facts, touched):
+            why = f"the route reads a tensor's value at {raised['reader']}, which a check without values cannot follow"
+            return undecided(why, facts | {"reads_values": raised["reader"]})
         if raised.get("at") and raised.get("broken") and "returned" in native:
             return not_taken(f"the route raises {said}", facts)
         return undecided(f"the call raised {said}", facts)

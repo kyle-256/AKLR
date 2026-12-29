@@ -171,10 +171,26 @@ def seen_in(records, arg):
     return None
 
 
-def native_of(records):
+def around_of(records):
+    """The operators around each launch the records are of, innermost first. A level whose arguments another launch
+    recorded first is not among them."""
+    launches = {}
+    for record in records:
+        if record.get("level") is not None:
+            key = (record.get("trace"), record.get("correlation"))
+            launches.setdefault(key, {})[record["level"]] = str(record.get("op") or "")
+    return [[levels[level] for level in sorted(levels)] for levels in launches.values()]
+
+
+def native_of(records, stacks=None):
     """The operators that launched the sampled kernels (the innermost of each launch's chain). A launch the profiler
     recorded only shapes for names none. Where AITER routes an operator around a launch, "routed" names it and "within"
-    what launched inside it (baseline_check.ROUTED)."""
+    what launched inside it (baseline_check.ROUTED).
+
+    A card's profiler also names what a composite operator runs inside it (masked_fill's copy_), which a check on
+    fake tensors does not see. Where a launch has torch operators around its innermost one, "chains" lists, for each
+    kind of launch, the operator of "ops" followed by those around it. ``stacks``: the evidence's launch stacks, whose
+    "ops" name them all; without them they are put together from the records."""
     launches, routed = {}, {}
     for record in records:
         key = (record.get("trace"), record.get("correlation"))
@@ -194,7 +210,22 @@ def native_of(records):
             for name, keys in routed.items()
         }
         found |= {"routed": sorted(routed), "within": {name: ops for name, ops in within.items() if ops}}
+    around = around_of(records) if stacks is None else [stack.get("ops") or [] for stack in stacks]
+    chains = {
+        (chain[0], *(op for op in chain[1:] if op.startswith("aten::")))
+        for chain in around
+        if chain and chain[0] in found["ops"]
+    }
+    if any(len(chain) > 1 for chain in chains):
+        found["chains"] = sorted(map(list, chains))
     return found
+
+
+def witnesses_of(records, native):
+    """``records`` in the order an argument is looked up in: an operator that a check on fake tensors can see it at
+    comes before one that only a card runs inside another."""
+    inner = {chain[0] for chain in native.get("chains") or [] if len(chain) > 1}
+    return sorted(records, key=lambda record: record.get("op") in inner)
 
 
 def aiter_of(manifest, sources):
@@ -698,8 +729,9 @@ def main(argv=None):
         folder.mkdir()
         target = target_of(identifier, question, answer, stack, manifest, declined, aiter if own else ())
         recorded = records_of(args.pack, covers)
-        given = [a | {"seen": seen_in(recorded, a)} for a in answer.get("args") or []]
-        native = native_of(recorded)
+        native = native_of(recorded, [s for i in items_of(args.pack, covers) for s in i.get("stacks") or []])
+        witnesses = witnesses_of(recorded, native)
+        given = [a | {"seen": seen_in(witnesses, a)} for a in answer.get("args") or []]
         case = {
             "engine": engine,
             "device": device,
