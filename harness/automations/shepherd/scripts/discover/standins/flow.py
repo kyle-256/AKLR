@@ -9,6 +9,7 @@ As a provider of machines (provider.py) it is fake_machine's, which isolates not
 import hashlib
 import json
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -16,7 +17,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from discover import fake_machine  # noqa: E402
-from discover.flow.rehearse import fault_of  # noqa: E402
+from discover.card import crosscheck  # noqa: E402
+from discover.flow.rehearse import card_job, fault_of, recorded  # noqa: E402
 from discover.standins import admission, capture, preflight  # noqa: E402
 
 THROUGHPUT, TTFT, TPOT = 1000.0, 500.0, 20.0
@@ -73,7 +75,48 @@ def compared(conc, patches, scale, repeats):
     return said | {"repetitions": repetitions(conc, scales, repeats)}
 
 
-def card(fault, argv):
+def judged_again(vram):
+    """The memory verdict of a card record judged anew from the readings the record holds; what the load holds is what
+    the record says it needs, in tokens of the server without the change."""
+    reference, needed = vram.get("without") or {}, vram.get("kv_needed_gb")
+    load = needed / reference["gb_per_token"] if needed and reference.get("gb_per_token") else float("inf")
+    added = ("fits", "kv_left_gb", "kv_needed_gb", "why_not", "unproven", "notes", "from", "without", "more")
+    own = {name: value for name, value in vram.items() if name not in added}
+    otherwise = "the server without the change was set up otherwise: "
+    differs = [
+        name
+        for line in vram.get("unproven", ())
+        if line.startswith(otherwise)
+        for name in line[len(otherwise) :].split(", ")
+    ]
+    said = crosscheck.judged(own, vram.get("without"), vram.get("why_not", ()), load, differs)
+    said["why_not"] = list(dict.fromkeys(said["why_not"]))
+    return said | {name: vram[name] for name in ("without", "more") if name in vram}
+
+
+def replayed(replay, job, out, sent):
+    """The card job's machine returns what one that really ran returned (rehearse.card_job): its isolation check, and
+    its card and comparison records for the candidate that carries its patch. Unless "as_written", the memory is judged
+    again from the record's own readings, as these programs would have judged it on the machine."""
+    records = Path(replay["records"])
+    _, name, patch, _ = card_job(records)
+    kept = records / "machine"
+    write(out / "isolation_check.json", json.loads((kept / "isolation_check.json").read_text()))
+    for item, files in job["candidates"].items():
+        if (sent / files["patch"]).read_bytes() != patch.read_bytes():
+            print(f"{item} does not carry the patch of the records", file=sys.stderr)
+            return 2
+        for kind in ("card", "compare"):
+            (out / kind).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(kept / f"{kind}/{name}.json", out / f"{kind}/{item}.json")
+        if not replay.get("as_written"):
+            record = json.loads((out / f"card/{item}.json").read_text())
+            record["vram"] = judged_again(record["vram"])
+            write(out / f"card/{item}.json", record)
+    return 0
+
+
+def card(fault, argv, replay=None):
     """A candidate with an odd number gains 8 %, one with an even number less than the spread of its repetitions: what
     one gains does not depend on which others came along."""
     job, out, sent = json.loads(Path(argv[0]).read_text()), Path(argv[1]), Path(argv[0]).parent
@@ -84,6 +127,8 @@ def card(fault, argv):
     if missing := [path for path in named if Path(path).is_absolute() or not (sent / path).exists()]:
         print(f"the job directory does not hold {missing}", file=sys.stderr)
         return 2
+    if replay:
+        return replayed(replay, job, out, sent)
     checks = {"stand_in": "no server is started"}
     passed = fault.get("card") != "isolation"
     write(out / "isolation_check.json", {"passed": passed, "checks": checks, "stand_in": True})
@@ -115,7 +160,9 @@ def run(argv):
     if program == "preflight":
         extra = ["--block", "image"] if fault.get("preflight") == "image" else []
         return preflight.main(rest + extra)
-    return {"capture": sample, "card": card}[program](fault, rest)
+    if program == "card":
+        return card(fault, rest, recorded(setup))
+    return sample(fault, rest)
 
 
 class Provider(fake_machine.Provider):

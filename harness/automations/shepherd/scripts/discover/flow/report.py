@@ -186,10 +186,12 @@ def markdown(said):
                 points = "; ".join(f"{one['contract']} {list(one['axes'].values())}" for one in to_write)
                 lines += ["", f"{item}, points that still need a kernel: {points}."]
     for item, decision in sorted(said.get("decisions", {}).get("candidates", {}).items()):
-        lines += ["", f"### {item}: {decision['destination']}", ""]
+        lines += ["", f"### {item}: {decision['destination'] or 'not judged'}", ""]
         if decision["reason"]:
             lines.append(f"Why: {decision['reason']}.")
         lines += [f"- {name}: {value}" for name, value in decision["rules"].items()]
+        lines += [f"- measured: {line}" for line in decision.get("measured", ())]
+        lines += [f"- memory: {line}" for line in decision.get("memory", ())]
         for _, _, key in SCHEMA_FILES:
             if place := said["candidates"].get(item, {}).get(key):
                 lines.append(f"- {key.replace('_', ' ')}: {place}")

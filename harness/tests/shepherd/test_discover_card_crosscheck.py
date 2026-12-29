@@ -33,7 +33,9 @@ def judged(said, faults=(), reference=REFERENCE, load=LOAD):
 
 def test_what_the_readings_bear_out_fits():
     found = judged(vram())
-    assert found["fits"] is True and found["why_not"] == [] and found["unproven"] == []
+    assert (
+        found["fits"] is True and found["why_not"] == [] and found["unproven"] == [] and found["notes"] == []
+    )
     assert found["kv_left_gb"] == 80.0 and found["kv_needed_gb"] == pytest.approx(LOAD * 0.00008, abs=0.01)
     # a pool that shrank, with the cards' readings down by as much
     assert judged(vram(kv_tokens=900_000, steady_gb=92.0))["fits"] is True
@@ -42,25 +44,67 @@ def test_what_the_readings_bear_out_fits():
 @pytest.mark.parametrize(
     ("said", "why"),
     [
-        (vram(kv_tokens=1_020_000, steady_gb=101.6), "more than the 80.00 GB without the change"),
-        (vram(steady_gb=104.0), "the cards' readings leave 84.00 GB"),
-        (vram(kv_tokens=900_000), "the cards' readings leave 80.00 GB"),
         (vram(kv_tokens=None), "left no reading"),
         (vram(steady_gb=None), "left no reading"),
         (vram(peak_gb=None), "readings are not all there"),
+        # 80 GB by its own word, 30 by the cards': only the larger of the two holds the 35 GB of the load
+        (vram(steady_gb=50.0, peak_gb=60.0), "the cards' readings leave 30.00 GB for a load of 35.39 GB"),
     ],
-    ids=[
-        "a bigger pool",
-        "the cards hold more",
-        "a smaller pool than the cards hold",
-        "no pool",
-        "no steady",
-        "no peak",
-    ],
+    ids=["no pool", "no steady", "no peak", "only the larger estimate holds the load"],
 )
 def test_a_number_that_is_not_borne_out_leaves_it_unproven(said, why):
     found = judged(said)
     assert found["fits"] is None and why in "; ".join(found["unproven"]), found
+
+
+@pytest.mark.parametrize(
+    ("said", "notes"),
+    [
+        (
+            vram(steady_gb=94.16, peak_gb=105.38),
+            [
+                "it says its pool is 80.00 GB; the cards' readings leave 74.16 GB; without the change the pool is 80.00 GB",
+                "the fullest card holds, against without the change: -5.84 GB under load, -4.62 GB at its peak",
+            ],
+        ),
+        (
+            vram(steady_gb=104.0, peak_gb=115.0),
+            [
+                "it says its pool is 80.00 GB; the cards' readings leave 84.00 GB; without the change the pool is 80.00 GB",
+                "the fullest card holds, against without the change: +4.00 GB under load, +5.00 GB at its peak",
+            ],
+        ),
+        (
+            vram(kv_tokens=900_000),
+            [
+                "it says its pool is 72.00 GB; the cards' readings leave 80.00 GB; without the change the pool is 80.00 GB",
+                "the KV pool holds 100000 tokens fewer with the change: 900000 against 1000000, 10.00% less",
+            ],
+        ),
+        (
+            vram(kv_tokens=1_020_000, steady_gb=101.6),
+            [
+                "it says its pool is 81.60 GB; the cards' readings leave 81.60 GB; without the change the pool is 80.00 GB",
+                "the fullest card holds, against without the change: +1.60 GB under load, +0.00 GB at its peak",
+            ],
+        ),
+        (
+            vram(kv_tokens=999_000, steady_gb=99.92),
+            ["the KV pool holds 1000 tokens fewer with the change: 999000 against 1000000, 0.10% less"],
+        ),
+    ],
+    ids=[
+        "holds less memory",
+        "holds more and fits",
+        "a smaller pool that holds the load",
+        "a bigger pool",
+        "a little smaller",
+    ],
+)
+def test_memory_that_differs_and_still_holds_the_load_fits_and_says_how(said, notes):
+    found = judged(said)
+    assert (found["fits"], found["why_not"], found["unproven"]) == (True, [], []), found
+    assert found["notes"] == notes
 
 
 def test_nothing_is_said_without_the_server_without_the_change():
@@ -76,8 +120,16 @@ def test_nothing_is_said_without_the_server_without_the_change():
         (vram(out_of_memory=True), [], LOAD),
         (vram(peak_gb=193.0), [], LOAD),
         (vram(), [], 2_000_000),
+        # 32 GB of pool by its own word for a load of 35, whatever the cards' readings leave
+        (vram(kv_tokens=400_000), [], LOAD),
     ],
-    ids=["failed requests under a clean log", "out of memory", "above the card", "a load above the pool"],
+    ids=[
+        "failed requests under a clean log",
+        "out of memory",
+        "above the card",
+        "a load above the pool",
+        "a pool that shrank below the load",
+    ],
 )
 def test_what_does_not_fit(said, faults, load):
     found = judged(said, faults, load=load)

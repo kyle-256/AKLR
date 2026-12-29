@@ -21,6 +21,8 @@ RECORDS_BYTES = 4 * 1024 * 1024
 MORE, APART = 0.01, 0.02
 # results.json against the client's own file of a point
 SUM_APART = 0.005
+# the GB a card holds more or less with the change than without it from which that is said
+HELD = 0.1
 # the seconds a time written to the second may be off by
 SECOND = 2
 SOURCES = {
@@ -178,8 +180,11 @@ def judged(vram, reference, faults, load, differs=()):
     """``vram`` of memory.record with what it may be believed for. ``reference``: the same of the server without the
     change, read before anything of the change ran; ``faults``: why the load was not served whole; ``load``: the tokens
     it holds at once; ``differs``: what the run of the reference was set up differently in, which makes it none.
-    ``fits`` is True, False, or None where a number is not borne out, with why under "unproven"."""
-    no, unproven = list(faults), []
+
+    ``fits`` is False where something says it does not, with why under "why_not"; None where it was not made out, with
+    why under "unproven"; else True. "notes" says what of the memory is other than without the change and does not by
+    itself keep the load out: it goes to whoever reads the verdict."""
+    no, unproven, notes = list(faults), [], []
     if differs:
         reference = None
         unproven.append(f"the server without the change was set up otherwise: {', '.join(differs)}")
@@ -197,22 +202,36 @@ def judged(vram, reference, faults, load, differs=()):
     elif vram.get("kv_tokens") is None or vram.get("steady_gb") is None:
         unproven.append("the server with the change left no reading")
     else:
-        each = reference["gb_per_token"]
-        left, before = vram["kv_tokens"] * each, reference["kv_tokens"] * each
-        # what the server without the change holds beside its pool is what one with it is taken to hold
+        each, tokens = reference["gb_per_token"], vram["kv_tokens"]
+        left, before = tokens * each, reference["kv_tokens"] * each
+        # A second estimate of the pool, from the cards: what the server without the change holds beside its pool is
+        # taken to be what one with it holds. A change that holds less there, or more, moves this and not the pool.
         derived = before + vram["steady_gb"] - reference["steady_gb"]
-        if left > before * (1 + MORE):
-            unproven.append(
-                f"it says its pool is {left:.2f} GB, more than the {before:.2f} GB without the change"
+        if abs(left - derived) > APART * before or left > before * (1 + MORE):
+            notes.append(
+                f"it says its pool is {left:.2f} GB; the cards' readings leave {derived:.2f} GB; "
+                f"without the change the pool is {before:.2f} GB"
             )
-        if abs(left - derived) > APART * before:
-            unproven.append(f"it says its pool is {left:.2f} GB; the cards' readings leave {derived:.2f} GB")
+        if (fewer := reference["kv_tokens"] - tokens) > 0:
+            notes.append(
+                f"the KV pool holds {fewer} tokens fewer with the change: {tokens} against "
+                f"{reference['kv_tokens']}, {fewer / reference['kv_tokens']:.2%} less"
+            )
         if load == float("inf"):
             unproven.append("the plan does not say what the load holds")
         else:
             needed = load * each
+            # the load goes into the pool the engine says it has: too small by its own word is too small. Above that,
+            # the smaller of the two estimates has to hold the load
             if not left >= needed:
                 no.append(f"a pool of {left:.2f} GB for a load of {needed:.2f} GB")
+            elif not derived >= needed:
+                unproven.append(
+                    f"the cards' readings leave {derived:.2f} GB for a load of {needed:.2f} GB, "
+                    f"though it says its pool is {left:.2f} GB"
+                )
+    if beside := held_beside(vram, reference or {}):
+        notes.append(beside)
     fits = False if no else None if unproven else True
     return vram | {
         "fits": fits,
@@ -220,5 +239,20 @@ def judged(vram, reference, faults, load, differs=()):
         "kv_needed_gb": None if needed is None else round(needed, 2),
         "why_not": no,
         "unproven": unproven,
+        "notes": notes,
         "from": SOURCES,
     }
+
+
+def held_beside(vram, reference):
+    """What the fullest card holds more or less with the change than without it, or "" where that is not worth
+    saying."""
+    by = {
+        said: vram[name] - reference[name]
+        for name, said in (("steady_gb", "under load"), ("peak_gb", "at its peak"))
+        if vram.get(name) is not None and reference.get(name) is not None
+    }
+    if not any(abs(more) > HELD for more in by.values()):
+        return ""
+    held = ", ".join(f"{more:+.2f} GB {said}" for said, more in by.items())
+    return f"the fullest card holds, against without the change: {held}"

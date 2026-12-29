@@ -101,6 +101,16 @@ def arguments(argv):
     )
     parser.add_argument("--setup", type=Path, help="of a rehearsal (default: <out>.setup)")
     parser.add_argument(
+        "--records",
+        type=Path,
+        help="of a rehearsal: a card job that really ran (its job/ and machine/), for ⑧ on to read its records",
+    )
+    parser.add_argument(
+        "--as-written",
+        action="store_true",
+        help="with --records: return them as the machine wrote them, its memory not judged again",
+    )
+    parser.add_argument(
         "--break", action="append", default=[], dest="broken", metavar="STAGE:FAULT", help="of a rehearsal"
     )
     args = parser.parse_args(argv)
@@ -117,6 +127,10 @@ def arguments(argv):
         parser.error("give --config, --workload, or --rehearse which writes its own")
     if args.broken and not args.rehearse:
         parser.error("--break is for a rehearsal")
+    if (args.records or args.as_written) and not args.rehearse:
+        parser.error("--records is for a rehearsal")
+    if args.as_written and not args.records:
+        parser.error("--as-written goes with --records")
     if args.after and args.rehearse:
         parser.error("--after goes with the --config that run left in next/")
     if (args.grant or args.request_grant) and (args.rehearse or args.after or args.add_limits):
@@ -222,7 +236,7 @@ def main(argv=None):
             args.config = write_config(args)
         elif args.rehearse:
             setup = args.setup or args.out.with_name(args.out.name + ".setup")
-            args.config = rehearse.set_up(setup, args.tree, args.faults)
+            args.config = rehearse.set_up(setup, args.tree, args.faults, args.records, args.as_written)
         authorization, granted = None, None
         if args.grant:
             authorization = grant.load(args.grant)
