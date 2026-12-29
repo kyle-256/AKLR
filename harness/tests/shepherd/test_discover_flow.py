@@ -177,6 +177,7 @@ def test_the_card_stage_asks_for_the_number_of_cards_the_sample_was_taken_with(t
             config={},
             rehearsal=True,
             machine=machine,
+            admission=lambda: None,  # a run with no authorization
         )
         with pytest.raises(Asked if found else Stop):
             Card()._on_a_machine(context, tmp_path, tmp_path / f"machine-{go}", ["run"], tmp_path)
@@ -289,8 +290,8 @@ def test_a_fault_before_the_analysis_stops_the_run_there_and_goes_on_from_there(
     if not again:
         assert all(rows[name]["attempt"] == attempt for name, attempt in before.items())
     assert rows[stage]["attempt"] == 2
-    if fault == "sample:machine":  # asked for once more before giving up, and each start counted
-        assert report(tmp_path)["used"]["machine_starts"] == 3
+    if fault == "sample:machine":  # it ran and failed: not asked for again, and each run's start counted
+        assert report(tmp_path)["used"]["machine_starts"] == 2
 
 
 def test_a_fault_of_the_analysis_stops_the_run_and_goes_on_from_there(done, tmp_path):
@@ -1046,7 +1047,7 @@ def authorized(tmp_path, **limits):
     model = {name: said["limits"]["model"][name] for name in grant.MODEL}
     said["limits"] = {"candidates": said["limits"]["candidates"], "rounds": 1}
     config.write_text(json.dumps(said))
-    runner = Path(said["runner"])
+    runner = config.parent / said["runner"]
     machine = json.loads(runner.read_text())
     machine["provider_settings"]["name_prefix"] = "ours"
     runner.write_text(json.dumps(machine))
@@ -1055,7 +1056,7 @@ def authorized(tmp_path, **limits):
     assert ran.returncode == 0 and not (tmp_path / "run").exists(), ran.stderr[-4000:]
     asked = json.loads((tmp_path / "asked.json").read_text())
     until = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
-    signed = {"machine_starts": 2, "card_hours": 1, "gpus": 1, "job_s": 600, "queue_s": 60}
+    signed = {"machine_starts": 2, "card_hours": 20, "gpus": 8, "job_s": 600, "queue_s": 60}
     signed |= {"model": model, "not_after": until} | limits
     grant.sign(asked | signed, tmp_path / "grant.json", "a person")
     return words, tmp_path / "grant.json"
@@ -1165,3 +1166,55 @@ def test_a_machine_that_is_waited_out_is_no_start_and_a_record_may_give_longer_t
     assert said["used"]["machine_starts"] == 4
     assert said["used"]["card_hours"] >= used["card_hours"]
     assert "queue_s 120" in (tmp_path / "run/report.md").read_text()
+
+
+def test_a_run_is_said_on_the_command_line_and_held_to_its_authorization(tmp_path):
+    from discover import grant
+    from discover.flow import rehearse as rehearsal
+
+    config = rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
+    said = json.loads(config.read_text())
+    runner = tmp_path / "setup/runner.json"
+    machine = json.loads(runner.read_text())
+    machine["provider_settings"]["name_prefix"] = "ours"
+    runner.write_text(json.dumps(machine))
+    words = ["--runner", runner, "--workload", said["workload"], "--concurrency", said["concurrency"]]
+    words += ["--out", tmp_path / "run"]
+
+    ran = flow(*words)
+    assert ran.returncode == 2 and "the limits are the authorization's" in ran.stderr, ran.stderr[-4000:]
+    ran = flow(*words, "--request-grant", tmp_path / "asked.json")
+    assert ran.returncode == 0 and not (tmp_path / "run").exists(), ran.stderr[-4000:]
+    written = json.loads((tmp_path / "run.flow.json").read_text())
+    assert written["sample"] == "new" and written["again"] is False and "goal" not in written
+    assert set(written["limits"]) == {"candidates", "rounds"} and written["base_commit"]
+
+    until = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    signed = {"machine_starts": 2, "card_hours": 20, "gpus": 8, "job_s": 600, "queue_s": 60}
+    signed |= {"model": {n: said["limits"]["model"][n] for n in grant.MODEL}, "not_after": until}
+    asked = json.loads((tmp_path / "asked.json").read_text())
+    grant.sign(asked | signed, tmp_path / "grant.json", "a person")
+
+    ran = flow(*words, "--grant", tmp_path / "grant.json", "--new-sample")
+    assert ran.returncode == 2 and "says another run than these words" in ran.stderr, ran.stderr[-4000:]
+    assert not (tmp_path / "run").exists()
+    ran = flow(*words, "--grant", tmp_path / "grant.json")
+    assert ran.returncode == 0, ran.stdout[-4000:] + ran.stderr[-4000:]
+    assert report(tmp_path)["used"]["machine_starts"] == 2
+
+
+@pytest.mark.parametrize(
+    "words, said",
+    [
+        (["--concurrency", "48"], "goes with --workload"),
+        (["--new-sample", "--config", "f"], "goes with --workload"),
+        (["--workload", "w", "--config", "f"], "in place of --config"),
+        (["--workload", "w", "--rehearse"], "in place of --config"),
+        (["--workload", "w", "--concurrency", "1"], "takes --runner and --concurrency"),
+        (["--workload", "w", "--runner", "r"], "takes --runner and --concurrency"),
+    ],
+)
+def test_the_words_of_a_run_go_together_or_nothing_starts(tmp_path, words, said):
+    ran = flow(*words, "--out", tmp_path / "run")
+    assert ran.returncode == 2 and said in ran.stderr, ran.stderr[-4000:]
+    assert not (tmp_path / "run").exists() and not (tmp_path / "run.flow.json").exists()

@@ -18,6 +18,9 @@ METRICS = ("total_token_throughput", "p90_ttft_ms", "p90_tpot_ms")
 MODEL_LIMITS = grant.MODEL
 # the limits that are the authorization's to give where the run has one
 FROM_GRANT = ("machine_starts", "card_hours", "model")
+# the words that say a run with no configuration file of the user's, beside --workload
+SAID = ("runner", "concurrency", "goal", "sample", "new_sample", "candidates")
+CANDIDATES = 4
 
 
 def arguments(argv):
@@ -26,6 +29,26 @@ def arguments(argv):
     )
     parser.add_argument("--out", required=True, type=Path, help="the run's directory")
     parser.add_argument("--config", type=Path, help="flow.json")
+    parser.add_argument(
+        "--workload",
+        help="<model>/<gpu setup>/<framework>/<isl>k<osl>k: in place of --config, with --runner and --concurrency; the "
+        "configuration is written beside --out",
+    )
+    parser.add_argument("--runner", type=Path, help="with --workload: runner.json, the machine's set-up")
+    parser.add_argument("--concurrency", type=int, help="with --workload")
+    parser.add_argument("--goal", choices=METRICS, help=f"with --workload (default: {GOAL['metric']})")
+    parser.add_argument(
+        "--candidates",
+        type=int,
+        help=f"with --workload: how many are taken to the card (default: {CANDIDATES})",
+    )
+    kept = parser.add_mutually_exclusive_group()
+    kept.add_argument(
+        "--sample", help="with --workload: a kept sample's id (default: a kept one that fits, else new)"
+    )
+    kept.add_argument(
+        "--new-sample", action="store_true", help="with --workload: sample again even where one fits"
+    )
     parser.add_argument(
         "--grant",
         type=Path,
@@ -70,8 +93,17 @@ def arguments(argv):
         "--break", action="append", default=[], dest="broken", metavar="STAGE:FAULT", help="of a rehearsal"
     )
     args = parser.parse_args(argv)
-    if args.rehearse == bool(args.config):
-        parser.error("give --config, or --rehearse which writes its own")
+    if args.workload:
+        if args.config or args.rehearse or args.after:
+            parser.error("--workload is in place of --config, and goes with no rehearsal or later round")
+        if not (args.runner and args.concurrency):
+            parser.error("--workload takes --runner and --concurrency")
+        if not (args.grant or args.request_grant):
+            parser.error("--workload takes --grant, or --request-grant: the limits are the authorization's")
+    elif given := [name for name in SAID if getattr(args, name)]:
+        parser.error(f"--{given[0].replace('_', '-')} goes with --workload")
+    elif args.rehearse == bool(args.config):
+        parser.error("give --config, --workload, or --rehearse which writes its own")
     if args.broken and not args.rehearse:
         parser.error("--break is for a rehearsal")
     if args.after and args.rehearse:
@@ -90,6 +122,40 @@ def arguments(argv):
             parser.error(f"--break takes one of: {known}")
         args.faults[name] = fault
     return args
+
+
+def write_config(args):
+    """The configuration of a run said on the command line, written beside its directory once: the authorization holds
+    the run to it, so the same words go on with the run and other words are another run."""
+    runner = args.runner.resolve()
+    try:
+        settings = new_sample.settings_of(runner)
+    except new_sample.Stop as stop:
+        raise engine.Refused(stop.why) from stop
+    said = {
+        "runner": str(runner),
+        "samples": str(Path(settings["keep"]) / "samples.json"),
+        "workload": args.workload,
+        "concurrency": args.concurrency,
+        "sample": args.sample or "new",
+        "again": args.new_sample,
+        "base_commit": engine.tree_commit(settings["tree"]),
+        "limits": {"candidates": args.candidates or CANDIDATES, "rounds": 1},
+    }
+    if args.goal:
+        said["goal"] = {"metric": args.goal}
+    out = args.out.resolve()
+    path = out.with_name(out.name + ".flow.json")
+    try:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            state.write_json(path, said)
+        elif state.read_json(path) != said:
+            why = f"{path} says another run than these words: give the same ones, or another --out"
+            raise engine.Refused(why)
+    except (OSError, ValueError) as error:
+        raise engine.Refused(f"the configuration at {path} cannot be read or written: {error}") from error
+    return path
 
 
 def load(path, granted=None):
@@ -137,7 +203,9 @@ def load(path, granted=None):
 def main(argv=None):
     args = arguments(argv)
     try:
-        if args.rehearse:
+        if args.workload:
+            args.config = write_config(args)
+        elif args.rehearse:
             setup = args.setup or args.out.with_name(args.out.name + ".setup")
             args.config = rehearse.set_up(setup, args.tree, args.faults)
         authorization, granted = None, None
