@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from discover import run
+from discover import grant, run
 from discover.provider import MachineError
 
 MODES = ("ok", "no-start", "never-ready", "hangs", "fails", "stop-fails", "not-verified")
@@ -43,12 +43,21 @@ def born(pid):
 
 
 class Provider:
-    def __init__(self, state, mode="ok"):
+    admits = True
+
+    def __init__(
+        self, state, mode="ok", name_prefix=None
+    ):  # it names no machine: the prefix is the grant's to hold
         if mode not in MODES:
             raise ValueError(f"the stand-in machine has no mode {mode!r}")
         self.state, self.mode, self.processes = Path(state), mode, {}
 
     def start(self, job):
+        if job.get("grant"):
+            try:
+                grant.admit(job)
+            except grant.Refused as error:
+                raise MachineError(str(error)) from error
         if self.mode == "no-start":
             raise MachineError("No machine could be started.")
         self.state.mkdir(parents=True, exist_ok=True)

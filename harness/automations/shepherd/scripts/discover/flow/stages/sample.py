@@ -1,5 +1,6 @@
-"""③ The sample: a kept one, or one taken on a machine, held to admission and kept (discover.new_sample.take). A
-machine that failed is asked for once more; a second failure ends the run, and each start counts against the limits."""
+"""③ The sample: a kept one, or one taken on a machine, held to admission and kept (discover.new_sample.take). One
+more machine is asked for only in place of one that was made and never ran the job; a job that ran and did not end well
+ends the run. Each machine that was made counts as a start against the limits."""
 
 from discover import new_sample, provider, registry
 from discover.flow import state
@@ -36,13 +37,14 @@ class Sample(Stage):
                 try:
                     queue_s = context.queue_s(None)
                     target, runner_file = context.target(), context.runner_file
-                    return new_sample.take(target, runner_file, work, context.samples, queue_s=queue_s)
+                    asked = {"queue_s": queue_s, "grant": context.admission()}
+                    return new_sample.take(target, runner_file, work, context.samples, **asked)
                 except new_sample.Stop as stop:
-                    # a request refused, or waited out, is not asked again at once: it would only repeat
-                    if stop.stage == MACHINE and provider.held_s(record) is None:
+                    if stop.stage == MACHINE and go == 1 and provider.never_ran(record):
+                        context.log(f"the machine never ran the job, asking once more: {stop.why}")
+                        continue
+                    if stop.stage == MACHINE and provider.held_s(record) is None:  # none made, or none ran it
                         raise Stop("machine_not_made", "asking for a machine", stop.why) from stop
-                    if stop.stage != MACHINE or go == 2:
-                        step = "taking the sample" if stop.stage != MACHINE else "taking the sample, twice"
-                        raise Stop(stop.stage.removeprefix("new sample: "), step, stop.why) from stop
-                    context.log(f"the machine failed, asking once more: {stop.why}")
+                    reason = stop.stage.removeprefix("new sample: ")
+                    raise Stop(reason, "taking the sample", stop.why) from stop
         raise AssertionError("unreachable")

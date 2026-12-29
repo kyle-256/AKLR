@@ -119,8 +119,8 @@ def run(argv):
 class Provider(fake_machine.Provider):
     """fake_machine's, where the card job's machine can be left not seen to be gone (decide:restore)."""
 
-    def __init__(self, state, setup):
-        super().__init__(state)
+    def __init__(self, state, setup, name_prefix=None):
+        super().__init__(state, name_prefix=name_prefix)
         self.setup = setup
 
     def start(self, job):

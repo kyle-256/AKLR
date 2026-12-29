@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from discover import new_sample  # noqa: E402
+from discover import grant, new_sample  # noqa: E402
 from discover.flow import engine, rehearse, rounds, state  # noqa: E402
 from discover.flow.stages import stages  # noqa: E402
 from discover.trusted_tree import declare  # noqa: E402
@@ -15,7 +15,9 @@ from discover.trusted_tree import declare  # noqa: E402
 FAULT_IDLE = 4  # a rehearsal whose fault did not take effect
 GOAL = {"metric": "total_token_throughput", "repeats": 2, "max_noise": 0.05}
 METRICS = ("total_token_throughput", "p90_ttft_ms", "p90_tpot_ms")
-MODEL_LIMITS = ("requests", "input_tokens", "output_tokens", "weighted_input_tokens")
+MODEL_LIMITS = grant.MODEL
+# the limits that are the authorization's to give where the run has one
+FROM_GRANT = ("machine_starts", "card_hours", "model")
 
 
 def arguments(argv):
@@ -24,6 +26,18 @@ def arguments(argv):
     )
     parser.add_argument("--out", required=True, type=Path, help="the run's directory")
     parser.add_argument("--config", type=Path, help="flow.json")
+    parser.add_argument(
+        "--grant",
+        type=Path,
+        help="the authorization of this run's machines (discover.grant): the limits on machines, card hours and the "
+        "model come from it, and the configuration says none of them",
+    )
+    parser.add_argument(
+        "--request-grant",
+        type=Path,
+        metavar="FILE",
+        help="write what an authorization of this run has to say, its limits left to fill in, and start nothing",
+    )
     parser.add_argument("--resume", action="store_true", help="go on with the run in --out")
     parser.add_argument(
         "--after",
@@ -62,6 +76,10 @@ def arguments(argv):
         parser.error("--break is for a rehearsal")
     if args.after and args.rehearse:
         parser.error("--after goes with the --config that run left in next/")
+    if (args.grant or args.request_grant) and (args.rehearse or args.after or args.add_limits):
+        parser.error("an authorization goes with --config alone: no rehearsal, later round or added limits")
+    if args.grant and args.request_grant:
+        parser.error("an authorization is asked for or used, not both")
     if "sample" in args.redo:  # a sample is taken again only where ① is asked again for one
         args.redo.append("preflight")
     args.faults = {}
@@ -74,8 +92,9 @@ def arguments(argv):
     return args
 
 
-def load(path):
-    """The configuration of a run, with its defaults filled in and its paths resolved; or engine.Refused."""
+def load(path, granted=None):
+    """The configuration of a run, with its defaults filled in and its paths resolved; or engine.Refused. ``granted``:
+    the limits of FROM_GRANT where an authorization gives them, and the configuration then says none of them."""
     path = Path(path).resolve()
     try:
         said = state.read_json(path)
@@ -85,7 +104,11 @@ def load(path):
         said.setdefault("again", False)
         said["goal"] = GOAL | {"points": [said["concurrency"]]} | said.get("goal", {})
         goal, limits = said["goal"], said["limits"]
-        wrong = [n for n in ("workload", "sample") if not isinstance(said[n], str)]
+        wrong = []
+        if granted is not None:
+            wrong += [f"limits.{n} (the authorization gives it)" for n in FROM_GRANT if n in limits]
+            limits = said["limits"] = limits | granted
+        wrong += [n for n in ("workload", "sample") if not isinstance(said[n], str)]
         wrong += [] if type(said["concurrency"]) is int else ["concurrency"]
         wrong += [] if "gpus" not in said or type(said["gpus"]) is int and said["gpus"] >= 1 else ["gpus"]
         wrong += [] if goal["metric"] in METRICS else ["goal.metric"]
@@ -117,11 +140,25 @@ def main(argv=None):
         if args.rehearse:
             setup = args.setup or args.out.with_name(args.out.name + ".setup")
             args.config = rehearse.set_up(setup, args.tree, args.faults)
-        config = load(args.config)
+        authorization, granted = None, None
+        if args.grant:
+            authorization = grant.load(args.grant)
+            granted = {name: authorization[name] for name in FROM_GRANT}
+        elif args.request_grant:
+            granted = {"machine_starts": 0, "card_hours": 0, "model": dict.fromkeys(MODEL_LIMITS, 0)}
+        config = load(args.config, granted)
         try:
             runner = new_sample.settings_of(config["runner"])
         except new_sample.Stop as stop:
             raise engine.Refused(stop.why) from stop
+        if args.request_grant:
+            state.write_json(args.request_grant, grant.request(args.out, args.config, config["runner"]))
+            print(f"what to authorize: {args.request_grant}", flush=True)
+            return engine.COMPLETE
+        if authorization:
+            now = grant.bound(args.out, args.config, config["runner"])
+            if changed := [name for name in grant.BOUND if authorization[name] != now[name]]:
+                raise engine.Refused(f"not what was authorized: {', '.join(changed)}")
         after = None
         if args.after:
             after = rounds.follow(args.after, config, args.out, args.resume, runner)
@@ -156,6 +193,9 @@ def main(argv=None):
             args.faults,
         )
         context.after = after
+        if authorization:
+            context.grant, context.grant_file = authorization, args.grant.resolve()
+            context.config_file = args.config.resolve()
         ended = engine.run(
             stages(),
             context,
@@ -166,7 +206,7 @@ def main(argv=None):
             until=args.until,
             add_limits=args.add_limits,
         )
-    except (engine.Refused, rounds.Refused) as refused:
+    except (engine.Refused, rounds.Refused, grant.Refused) as refused:
         print(f"refused: {refused}", file=sys.stderr)
         return engine.REFUSED
     print(f"report: {context.out / 'report.md'}", flush=True)

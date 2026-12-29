@@ -13,9 +13,10 @@ import json
 import subprocess
 import time
 import traceback
+import uuid
 from pathlib import Path
 
-from discover import endpoint, provider
+from discover import endpoint, grant, provider
 from discover.flow import report, rounds, state
 from discover.flow.interface import DESTINATIONS, FAILED, JUDGED, PASSED, Outcome, Stop
 
@@ -38,6 +39,8 @@ class Context:
         self.runner_file, self.samples = str(runner_file), str(samples)
         self.fixed, self.fault = fixed, fault or {}  # fault: what a rehearsal is to break
         self.redo = set()  # the stages (and stage:item) this start was asked to run again
+        # of a run on an authorization (discover.grant): it, its file and the file of the run's configuration
+        self.grant, self.grant_file, self.config_file = None, None, None
         self.after = None  # what a later round takes over from the earlier ones (rounds.follow)
         self.out = records.out
         self.places = {}  # stage name: (index, stage)
@@ -46,6 +49,18 @@ class Context:
     @property
     def rehearsal(self):
         return self.runner["rehearsal"]
+
+    def admission(self):
+        """What a job for a machine carries of the run's authorization, or None where the run has none."""
+        if not self.grant_file:
+            return None
+        return {
+            "path": str(self.grant_file),
+            "run_id": self.records.run()["id"],
+            "config": str(self.config_file),
+            "runner": self.runner_file,
+            "run": str(self.out),
+        }
 
     def target(self):
         """The request a new sample is taken for, as discover.new_sample reads it. A sample that is to be taken again
@@ -90,8 +105,10 @@ class Context:
         return limits
 
     def queue_s(self, configured):
-        """How long the run waits for a machine to run its job: what the last record that says so gave, else
-        ``configured``."""
+        """How long the run waits for a machine to run its job: what its authorization gives, else what the last record
+        that says so gave, else ``configured``."""
+        if self.grant:
+            return self.grant["queue_s"]
         run = self.records.run() if self.records.run_file.is_file() else {}
         return next((g["queue_s"] for g in reversed(run.get("grants", [])) if "queue_s" in g), configured)
 
@@ -125,9 +142,9 @@ class Context:
     def machine(self, gpus, seconds, record):
         """One start of a machine of ``gpus`` cards for at most ``seconds``, counted against the run's limits. The most
         it may take is counted before it starts, so a run that dies keeps it, and what it held after. ``record`` is the
-        file provider.run_on writes of this machine: where it shows that no machine was had (a request the provider
-        refused, one never sent, or one given back still waiting), nothing stays counted. ``seconds`` is the most it may
-        run the job; waiting for it is not counted."""
+        file provider.run_on writes of this machine: where it shows that none was made (a request the provider refused,
+        or one never sent), nothing stays counted; one that was made and never ran the job is a start and no card hours.
+        ``seconds`` is the most it may run the job; waiting for it is not counted."""
         run = self.records.run()
         limits, used = self.limits(), run["used"]
         most = gpus * seconds / 3600
@@ -146,6 +163,8 @@ class Context:
             run = self.records.run()
             if (held := provider.held_s(record)) is not None:
                 run["used"]["card_hours"] += gpus * min(held, seconds) / 3600 - most
+            elif provider.never_ran(record):
+                run["used"]["card_hours"] -= most
             else:
                 run["used"]["machine_starts"] -= 1
                 run["used"]["card_hours"] -= most
@@ -462,6 +481,7 @@ def _start(context, stages, fixed, resume, allow_new_programs, redo, programs, a
         before = context.after["used"] if context.after else {}
         run = {
             "schema": state.RUN_SCHEMA,
+            "id": uuid.uuid4().hex,  # of this run alone: a directory emptied and used again is another run
             "fixed": fixed,
             "used": {name: before.get(name, 0) for name in ("machine_starts", "card_hours")},
             "log": [],
@@ -471,6 +491,8 @@ def _start(context, stages, fixed, resume, allow_new_programs, redo, programs, a
             run["after"] = {name: context.after[name] for name in ("previous", "raised", "kind")}
     said = {"at": state.now(), "what": "resume" if resume else "start", "programs": programs}
     if add_limits:
+        if context.grant:
+            raise Refused("this run is held to its authorization: nothing is added to it")
         if not resume:
             raise Refused("limits are added to a run there is: give --resume with the record")
         granted = _grant(add_limits, run, context.config["limits"]["model"]) | {"at": said["at"]}
@@ -494,6 +516,11 @@ def run(stages, context, fixed, resume=False, allow_new_programs=False, redo=(),
         raise Refused(f"there is no stage {', '.join(sorted(unknown))}")
     programs = state.programs_digest()
     _start(context, stages, fixed, resume, allow_new_programs, redo, programs, add_limits)
+    if context.grant:
+        try:
+            grant.take(context.grant_file, context.records.run()["id"])
+        except grant.Refused as error:
+            raise Refused(str(error)) from error
     candidates, earlier, ended = [], [], COMPLETE
     for index, stage in enumerate(stages):
         if stage.per_item:

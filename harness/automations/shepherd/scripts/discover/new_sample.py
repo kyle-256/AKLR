@@ -425,7 +425,7 @@ def look_stop(failed, record, why):
     return Stop("machine", f"{said} {machine}", why)
 
 
-def sample_on_a_machine(settings, plan, work, deadline, values, look, queue_s):
+def sample_on_a_machine(settings, plan, work, deadline, values, look, queue_s, grant=None):
     """Step 4 and 5; ``look``: look for the weights on the machine before sampling; ``queue_s``: how long to wait for a
     machine. Returns the sentence on what became of the machine, and the seconds that were waited for it."""
     try:
@@ -454,6 +454,8 @@ def sample_on_a_machine(settings, plan, work, deadline, values, look, queue_s):
         "plan": str(work / "plan.json"),
         "run_s": math.ceil(max(1.0, min(deadline - time.time(), plan["limits_s"]["capture"]))),
     }
+    if grant:
+        job["grant"] = grant
     record, path = {"provider": settings["provider"], "stand_in": plan["stand_in"]}, work / "machine.json"
     try:
         provider.run_on(machines, job, record, path, queue_s, settings.get("poll_s", 5.0))
@@ -576,15 +578,16 @@ def prepare(target, config, out, listed):
     }
 
 
-def take(target, config, out, listed, queue_s=None):
-    """``(entry of samples.json, how the sample was had)`` for the request ``target``, or Stop."""
+def take(target, config, out, listed, queue_s=None, grant=None):
+    """``(entry of samples.json, how the sample was had)`` for the request ``target``, or Stop. ``grant``: what the job
+    for the machine carries of the run's authorization (discover.grant.admit)."""
     prepared = prepare(target, config, out, listed)
     if prepared["found"]:
         return prepared["found"]
     settings, work, plan, values = (prepared[name] for name in ("settings", "work", "plan", "values"))
     own, deadline, look, passed_over = (prepared[name] for name in ("own", "deadline", "look", "passed_over"))
     queue_s = queue_s or plan["limits_s"]["start"]
-    machine, waited = sample_on_a_machine(settings, plan, work, deadline, values, look, queue_s)
+    machine, waited = sample_on_a_machine(settings, plan, work, deadline, values, look, queue_s, grant)
     deadline += waited  # limits_s.total holds what the steps take, not how long a machine was queued for
 
     for name, data in own.items():

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -989,13 +990,112 @@ def test_a_request_the_provider_refuses_is_no_start_and_is_not_asked_again(tmp_p
     assert [json.loads(path.read_text())["state"] for path in records] == ["not made"]
 
 
-def test_a_second_request_that_is_refused_leaves_the_first_machine_s_failure(tmp_path):
+def test_a_job_that_ran_on_its_machine_and_failed_is_not_asked_again(tmp_path):
     refusing(tmp_path, "flow-card-2", fails="flow-card-1")
     flow("--rehearse", "--out", tmp_path / "run", "--setup", tmp_path / "setup")
     assert report(tmp_path)["used"]["machine_starts"] == 2  # the sample's and the card job's that failed
     said = [held["history"][-1] for held in report(tmp_path)["candidates"].values()]
     said = [one for one in said if one.get("reason") == "machine"]
-    assert said and all("no other was made" in one["error"] for one in said), said
+    assert said and all("the machine failed:" in one["error"] for one in said), said
+    assert [path.name for path in (tmp_path / "run").glob("*-card/attempt-1/machine-*.json")] == [
+        "machine-1.json"
+    ]
+
+
+# a provider of which the first machine of each of the jobs named never runs it
+STUCK = """
+from discover.standins import flow
+
+
+class Provider(flow.Provider):
+    def start(self, job):
+        handle = super().start(job)
+        return handle | ({"stuck": True} if job["name"] in ("flow-card-1",) else {})
+
+    def status(self, handle):
+        return {"state": "starting"} if handle.get("stuck") else super().status(handle)
+
+
+def provider(settings):
+    return Provider(**settings)
+"""
+
+
+def test_one_more_machine_is_had_in_place_of_one_that_never_ran_the_job(tmp_path):
+    from discover.flow import rehearse as rehearsal
+
+    rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
+    (tmp_path / "stuck.py").write_text(STUCK)
+    runner = tmp_path / "setup/runner.json"
+    named = json.loads(runner.read_text()) | {"provider": str(tmp_path / "stuck.py"), "poll_s": 0.2}
+    named["limits_s"] = named.get("limits_s", {}) | {"start": 2}
+    runner.write_text(json.dumps(named))
+    rehearse(tmp_path)
+    assert stages(tmp_path)["card"]["status"] == "passed"
+    assert report(tmp_path)["used"]["machine_starts"] == 3
+    assert candidate(tmp_path, KEPT) == ("kept", "")
+
+
+def authorized(tmp_path, **limits):
+    """A rehearsal's set-up run by --config on an authorization of its own: the command's words and the authorization."""
+    from discover import grant
+    from discover.flow import rehearse as rehearsal
+
+    config = rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
+    said = json.loads(config.read_text())
+    model = {name: said["limits"]["model"][name] for name in grant.MODEL}
+    said["limits"] = {"candidates": said["limits"]["candidates"], "rounds": 1}
+    config.write_text(json.dumps(said))
+    runner = Path(said["runner"])
+    machine = json.loads(runner.read_text())
+    machine["provider_settings"]["name_prefix"] = "ours"
+    runner.write_text(json.dumps(machine))
+    words = ["--config", config, "--out", tmp_path / "run"]
+    ran = flow(*words, "--request-grant", tmp_path / "asked.json")
+    assert ran.returncode == 0 and not (tmp_path / "run").exists(), ran.stderr[-4000:]
+    asked = json.loads((tmp_path / "asked.json").read_text())
+    until = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    signed = {"machine_starts": 2, "card_hours": 1, "gpus": 1, "job_s": 600, "queue_s": 60}
+    signed |= {"model": model, "not_after": until} | limits
+    grant.sign(asked | signed, tmp_path / "grant.json", "a person")
+    return words, tmp_path / "grant.json"
+
+
+def test_a_run_on_an_authorization_is_counted_in_it_and_it_holds_for_that_run_alone(tmp_path):
+    from discover import grant
+
+    words, path = authorized(tmp_path)
+    ran = flow(*words, "--grant", path)
+    assert ran.returncode == 0, ran.stdout[-4000:] + ran.stderr[-4000:]
+    with grant.accounted(path) as account:
+        assert [one["end"] for one in account["asked"]] == ["succeeded", "succeeded"]  # the sample, the card
+        starts, hours = grant.used(account)
+    used = report(tmp_path)["used"]
+    assert (starts, round(hours, 6)) == (used["machine_starts"], round(used["card_hours"], 6)) and starts == 2
+    assert account["run_id"] == json.loads((tmp_path / "run/flow.json").read_text())["id"]
+
+    shutil.rmtree(tmp_path / "run")  # the same directory, emptied: another run, which it does not hold for
+    ran = flow(*words, "--grant", path)
+    assert ran.returncode == 2 and "taken by another run" in ran.stderr, ran.stderr[-4000:]
+    with grant.accounted(path) as account:
+        assert len(account["asked"]) == 2
+
+
+def test_an_authorization_s_limit_stops_the_run_and_nothing_is_added_to_it(tmp_path):
+    words, path = authorized(tmp_path, machine_starts=1)
+    ran = flow(*words, "--grant", path)
+    assert ran.returncode == 1, ran.stdout[-4000:] + ran.stderr[-4000:]
+    row = stages(tmp_path)["card"]
+    assert (row["status"], row["reason"]) == ("failed", "limit_machine_starts")
+    record = tmp_path / "more.json"
+    record.write_text(json.dumps({"add": {"machine_starts": 1}, "by": "a person", "why": "one more"}))
+    ran = flow(*words, "--grant", path, "--resume", "--add-limits", record)
+    assert ran.returncode == 2 and "added limits" in ran.stderr, ran.stderr[-4000:]
+
+    config = Path(words[1])
+    config.write_text(config.read_text() + " ")
+    ran = flow(*words, "--grant", path, "--resume")
+    assert ran.returncode == 2 and "not what was authorized: config" in ran.stderr, ran.stderr[-4000:]
 
 
 def test_a_record_says_how_long_a_machine_was_held(tmp_path):
@@ -1052,8 +1152,9 @@ def test_a_machine_that_is_waited_out_is_no_start_and_a_record_may_give_longer_t
     assert (row["status"], row["reason"]) == ("failed", "machine_not_made")
     assert "did not come up in time" in row["error"]
     used = report(tmp_path)["used"]
-    assert used["machine_starts"] == 1  # the sample's alone
-    assert len(list((tmp_path / "run").glob("*-card/attempt-1/**/machine*.json"))) == 1  # and not asked twice
+    # one more was asked for in place of the first, which never ran the job: each is a start, neither took a card hour
+    assert used["machine_starts"] == 3  # with the sample's
+    assert len(list((tmp_path / "run").glob("*-card/attempt-1/machine-*.json"))) == 2
 
     record = tmp_path / "longer.json"
     record.write_text(json.dumps({"add": {}, "queue_s": 120, "by": "a person", "why": "the queue is long"}))
@@ -1061,6 +1162,6 @@ def test_a_machine_that_is_waited_out_is_no_start_and_a_record_may_give_longer_t
     said = report(tmp_path)
     last = said["interventions"][-1]
     assert (last["queue_s"], last["limits_added"], last["why"]) == (120, {}, "the queue is long")
-    assert said["used"]["machine_starts"] == 2
+    assert said["used"]["machine_starts"] == 4
     assert said["used"]["card_hours"] >= used["card_hours"]
     assert "queue_s 120" in (tmp_path / "run/report.md").read_text()

@@ -358,7 +358,6 @@ class Card(ItemStage):
         if not gpus:
             raise Stop("no_card_count", "asking for a machine", "① recorded no number of cards of the sample")
         limits = SECONDS | context.runner["limits_s"]
-        first = None
         for go in (1, 2):
             if machine.exists():
                 machine.rename(out / f"machine-failed-{go - 1}")
@@ -376,6 +375,8 @@ class Card(ItemStage):
                 "gpus": gpus,
                 "run_s": math.ceil(limits["card"]),
             }
+            if admission := context.admission():
+                job["grant"] = admission
             record = {"provider": context.runner["provider"], "stand_in": context.rehearsal}
             settings = context.runner.get("provider_settings", {})
             asked = out / f"machine-{go}.json"
@@ -387,13 +388,13 @@ class Card(ItemStage):
                     return record, ""
                 except provider.MachineError as error:
                     context.log(f"the card machine failed: {error} {record.get('why', '')}".rstrip())
-                    # a request refused, or waited out: asking again at once would only repeat it
-                    if provider.held_s(asked) is None:
-                        if first is None:
-                            raise Stop("machine_not_made", "asking for a machine", str(error)) from error
-                        return None, f"the machine failed ({first}), and no other was made: {error}"
-                    first = str(error)
-        return None, "the machine failed twice"
+                    if go == 1 and provider.never_ran(asked):
+                        context.log("the machine never ran the job: one more is asked for")
+                        continue
+                    if provider.held_s(asked) is None:  # none was made, or none ran the job
+                        raise Stop("machine_not_made", "asking for a machine", str(error)) from error
+                    return None, f"the machine failed: {error}"  # it ran the job: this run asks for no other
+        raise AssertionError("unreachable")
 
     def _judge(self, context, machine, item, record):
         said = read(machine / f"card/{item}.json")

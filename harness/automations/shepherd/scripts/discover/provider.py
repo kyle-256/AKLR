@@ -4,6 +4,8 @@ This repository holds the interface and a stand-in (fake_machine.py). A provider
 runner's owner names in the runner's configuration, never anything a request names. Its ``provider(settings)`` returns an
 object with:
 
+    admits                  True where start() holds a job that carries job["grant"] to its authorization: it calls
+                            discover.grant.admit right before it asks for the machine. Such a job is given to no other.
     start(job) -> handle    run job["command"] on a machine of its own, writing below job["out"]. The provider ends that
                             machine by itself once it has run the job for job["run_s"] whole seconds, whether or not
                             anyone asks; time spent waiting for a machine is not of those. It returns as soon as a machine
@@ -103,6 +105,40 @@ def held_s(path):
     return gone - since if gone else math.inf
 
 
+def never_ran(path):
+    """Whether run_on's record at ``path`` shows a machine that was made, never ran the job and is seen to be gone: the
+    one case in which another is asked for by itself."""
+    try:
+        record = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return False
+    made = record.get("handle") is not None and record.get("state") != "not made"
+    return made and record.get("running_since") is None and bool(record.get("gone_verified"))
+
+
+def settled(job, path):
+    """Closes what was admitted for ``job``, by the record at ``path``. A machine that ran and is not seen to have ended
+    well has failed; one of which it cannot be told whether it ran stays open, which admits nothing more."""
+    said = job.get("grant") or {}
+    if not said.get("entry"):
+        return
+    from discover import grant
+
+    record = json.loads(Path(path).read_text())
+    if record.get("state") == "not made":
+        end, held = "not_made", None
+    elif record.get("running_since") is not None:
+        end, held = "succeeded" if record.get("state") == "succeeded" else "failed", held_s(path)
+    elif never_ran(path):
+        end, held = "never_ran", None
+    else:
+        return
+    try:
+        grant.settle(said["path"], said["entry"], end, None if held == math.inf else held)
+    except grant.Refused as error:  # it stays open, which admits nothing more
+        keep(path, record | {"not_settled": str(error)[:300]})
+
+
 def release(provider, record, path, between=BETWEEN):
     """Stop the machine of ``record`` and look for it. Nothing that goes wrong here is raised: it is written down, and
     record["gone_verified"] stays None where the machine was not seen to be gone."""
@@ -155,6 +191,10 @@ def run_on(provider, job, record, path, queue_s, poll=1.0, between=BETWEEN):
     try:
         record |= {"run_s": job["run_s"], "handle": None, "state": "asked", "gone_verified": None}
         keep(path, record)
+        if job.get("grant") and not getattr(provider, "admits", False):
+            record["state"] = "not made"
+            keep(path, record)
+            raise MachineError("The runner's provider of machines does not hold a job to an authorization.")
         began = time.time()
         try:
             record["handle"] = provider.start(job)
@@ -163,6 +203,7 @@ def run_on(provider, job, record, path, queue_s, poll=1.0, between=BETWEEN):
         ):  # by the interface start() raises only where no machine was made; an interrupt says nothing
             record["state"] = "not made"
             keep(path, record)
+            settled(job, path)
             raise
         record |= {"state": "started", "started": began}
         keep(path, record)
@@ -191,5 +232,7 @@ def run_on(provider, job, record, path, queue_s, poll=1.0, between=BETWEEN):
             time.sleep(poll)
     finally:
         release(provider, record, path, between)
+        if record.get("handle") is not None:
+            settled(job, path)
         for number, handler in before.items():
             signal.signal(number, handler)
