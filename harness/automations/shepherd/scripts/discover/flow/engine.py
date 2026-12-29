@@ -67,6 +67,8 @@ class Context:
         (--redo sample) is not looked for among the kept ones."""
         said = {name: self.config[name] for name in ("workload", "concurrency")}
         said["again"] = self.config["again"] or "sample" in self.redo
+        if "aiter_stack" in self.config:
+            said["aiter_stack"] = self.config["aiter_stack"]
         return said | {"sample": "new", "request": "flow"}
 
     def record(self, name):

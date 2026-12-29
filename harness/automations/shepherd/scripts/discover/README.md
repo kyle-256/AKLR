@@ -388,6 +388,8 @@ python3 -m discover.grant sign --request runs/example-1.asked.json --out runs/ex
 python3 -m discover.flow $run --grant runs/example-1.grant.json
 ```
 
+- `--aiter-stack image` or `stack` says that this AITER is meant; it has to be the recipe's. ① stops and asks for it
+  where AKLR cannot plug into every path of the image's AITER.
 - Also: `--goal` (`total_token_throughput`, `p90_ttft_ms` or `p90_tpot_ms`), `--repeats` (how often each side of the
   comparison is measured: 2, the least), `--candidates` (4), and `--sample <id>` or `--new-sample` where a kept sample
   that fits is not to be used.

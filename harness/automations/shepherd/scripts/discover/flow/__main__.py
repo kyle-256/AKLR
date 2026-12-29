@@ -19,7 +19,7 @@ MODEL_LIMITS = grant.MODEL
 # the limits that are the authorization's to give where the run has one
 FROM_GRANT = ("machine_starts", "card_hours", "model")
 # the words that say a run with no configuration file of the user's, beside --workload
-SAID = ("runner", "concurrency", "goal", "repeats", "sample", "new_sample", "candidates")
+SAID = ("runner", "concurrency", "goal", "repeats", "aiter_stack", "sample", "new_sample", "candidates")
 CANDIDATES = 4
 
 
@@ -37,6 +37,12 @@ def arguments(argv):
     parser.add_argument("--runner", type=Path, help="with --workload: runner.json, the machine's set-up")
     parser.add_argument("--concurrency", type=int, help="with --workload")
     parser.add_argument("--goal", choices=METRICS, help=f"with --workload (default: {GOAL['metric']})")
+    parser.add_argument(
+        "--aiter-stack",
+        choices=("image", "stack"),
+        help="with --workload: say that this AITER is meant. It has to be the recipe's; ① asks for the word where AKLR "
+        "cannot plug into every path of the image's",
+    )
     parser.add_argument(
         "--repeats",
         type=int,
@@ -150,6 +156,8 @@ def write_config(args):
     }
     if args.goal:
         said["goal"]["metric"] = args.goal
+    if args.aiter_stack:
+        said["aiter_stack"] = args.aiter_stack
     out = args.out.resolve()
     path = out.with_name(out.name + ".flow.json")
     try:
@@ -181,6 +189,7 @@ def load(path, granted=None):
             wrong += [f"limits.{n} (the authorization gives it)" for n in FROM_GRANT if n in limits]
             limits = said["limits"] = limits | granted
         wrong += [n for n in ("workload", "sample") if not isinstance(said[n], str)]
+        wrong += [] if said.get("aiter_stack") in (None, "image", "stack") else ["aiter_stack"]
         wrong += [] if type(said["concurrency"]) is int else ["concurrency"]
         wrong += [] if "gpus" not in said or type(said["gpus"]) is int and said["gpus"] >= 1 else ["gpus"]
         wrong += [] if goal["metric"] in METRICS else ["goal.metric"]

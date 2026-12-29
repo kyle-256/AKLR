@@ -1209,6 +1209,7 @@ def test_a_run_is_said_on_the_command_line_and_held_to_its_authorization(tmp_pat
         (["--concurrency", "48"], "goes with --workload"),
         (["--new-sample", "--config", "f"], "goes with --workload"),
         (["--repeats", "0", "--config", "f"], "goes with --workload"),
+        (["--aiter-stack", "image", "--config", "f"], "goes with --workload"),
         (["--workload", "w", "--config", "f"], "in place of --config"),
         (["--workload", "w", "--rehearse"], "in place of --config"),
         (["--workload", "w", "--concurrency", "1"], "takes --runner and --concurrency"),
@@ -1270,3 +1271,12 @@ def test_the_comparison_is_repeated_as_often_as_was_said_and_once_is_too_few(tmp
     config.write_text(json.dumps(said | {"goal": {"repeats": 1}}))
     ran = flow("--config", config, "--out", tmp_path / "other")
     assert ran.returncode == 2 and "goal.repeats" in ran.stderr, ran.stderr[-4000:]
+
+
+def test_the_aiter_that_is_said_to_be_meant_reaches_the_request_of_the_sample(tmp_path):
+    from discover.flow import engine
+
+    config = {"workload": "w", "concurrency": 4, "again": False}
+    for said, stated in (({}, None), ({"aiter_stack": "image"}, "image")):
+        context = SimpleNamespace(config=config | said, redo=[])
+        assert engine.Context.target(context).get("aiter_stack") == stated
