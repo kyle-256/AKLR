@@ -136,8 +136,8 @@ def stopped(machine):
 
 def faulted_in(stage):
     """The kernels that ended a measurement in an earlier attempt of ⑧, whose records are below ``stage``, as
-    measure.kernel_at names them, in order. One ends it where its row says it crashed, or where the rows stop before the
-    plan does: the next entry of the plan is the one the program ended at."""
+    measure.kernel_at names them, in order. One ends it where its row says it crashed, or that it was begun and no more.
+    Records made before a row was written for every entry stop short of the plan: the next entry is where they ended."""
     from discover.supplement import measure
 
     found = set()
@@ -148,7 +148,7 @@ def faulted_in(stage):
             if results.is_symlink() or results.stat().st_size > RESULTS_BYTES:
                 continue
             rows, entries = json.loads(results.read_text()), json.loads(plan.read_text())["entries"]
-            ended = [row for row in rows if "crash" in row]
+            ended = [row for row in rows if "crash" in row or "begun" in row]
             ended += entries[len(rows) : len(rows) + 1]
             found |= {measure.kernel_at(one) for one in ended}
         except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):

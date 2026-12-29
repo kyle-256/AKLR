@@ -197,12 +197,16 @@ def test_what_ended_an_earlier_measurement_is_read_from_the_earlier_attempts(tmp
     ):
         put(tmp_path / f"attempt-{attempt}/machine/measured/q/results.json", rows)
         put(tmp_path / f"attempt-{attempt}/job/inputs/q/measure_plan/plan.json", {"entries": planned})
+    # every entry has its row, and the program ended before the one it had begun was done
+    put(tmp_path / "attempt-5/machine/measured/q/results.json", [row("e"), row("f", begun=True)])
+    put(tmp_path / "attempt-5/job/inputs/q/measure_plan/plan.json", {"entries": [row("e"), row("f")]})
     put(tmp_path / "attempt-3/machine/measured/q/results.json", "not json")
     (tmp_path / "attempt-4/machine/measured/q").mkdir(parents=True)
     (tmp_path / "attempt-4/machine/measured/q/results.json").symlink_to(tmp_path / "nothing")
     assert faulted_in(tmp_path) == [
         ["k/impls/x/from_c/a.json", "size_c"],
         ["k/impls/x/from_d/a.json", "size_d"],
+        ["k/impls/x/from_f/a.json", "size_f"],
     ]
     assert faulted_in(tmp_path / "nothing") == []
 

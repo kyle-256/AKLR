@@ -68,6 +68,7 @@ FAILED = ("error", "speed", "baseline", "did_not_run", "outrun", "not_measured")
 VALIDATE_SECONDS = 1800
 PROBE_SECONDS = 300
 NOT_REACHED = "the program did not come to this entry"
+ENDED_HERE = "the program ended while it measured this entry"
 # what a validation writes into a row of a schema file
 MEASURED = ("accuracy", "speedup", "microseconds")
 RULES = [
@@ -674,13 +675,16 @@ def run(plan_dir, out, steps, least):
     crashed, unusable = {}, ""  # {the kernel taken: the schema files of it that crashed}
     while waiting:
         index, entry, said = waiting.pop(0)
+        # names the entry where the whole program ends here and nothing more is written
+        results[index] = unmeasured(entry, said, ENDED_HERE) | {"begun": True}
+        put(out, results)
         results[index], written = judge(entry, index, steps, least, said)
         if written is not None:
             judged.append((entry, results[index], written))
         if "crash" in results[index]:
             crashed.setdefault(entry["from"], []).append(entry["schema"])
             # the other sizes of a kernel that crashed are still tried, after every kernel that has not
-            waiting.sort(key=lambda one: one[1]["from"] in crashed)
+            waiting.sort(key=lambda one: (kernel_at(one[1]) in late, one[1]["from"] in crashed))
             if unusable := steps.card_fault():
                 why = f"after {entry['schema']} crashed, the card did not pass a small check, {unusable}"
                 for other, left, checked in waiting:

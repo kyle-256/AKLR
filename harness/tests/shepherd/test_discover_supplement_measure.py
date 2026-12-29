@@ -789,6 +789,16 @@ def test_a_kernel_that_crashes_costs_its_own_entry_and_its_other_sizes_go_last(t
     assert "## Kernels that crashed their process on the card" in said and "taken/a.json" in said
 
 
+def test_after_a_crash_what_ended_a_measurement_before_is_still_the_last(tmp_path):
+    of_kernels(tmp_path, "a", "a", "b", "c")
+    entries = json.loads((tmp_path / "plan/plan.json").read_text())["entries"]
+    (tmp_path / "plan" / measure.FAULTED).write_text(json.dumps([measure.kernel_at(entries[2])]))
+    steps = Faulting(tmp_path, {SCHEMA})
+    measure.run(tmp_path / "plan", tmp_path / "out", steps, 1.0)
+    # the other size of the kernel that has just crashed goes after what never did, and before what did before
+    assert list(dict.fromkeys(steps.measured)) == [SCHEMA, FOURTH, OTHER, THIRD]
+
+
 def test_a_kernel_that_only_raises_is_no_crash(tmp_path):
     of_kernels(tmp_path, "a", "a")
     steps = Faulting(tmp_path, {SCHEMA}, crash=None)
@@ -848,8 +858,10 @@ def test_a_program_that_is_cut_off_has_a_row_for_what_it_did_not_come_to(tmp_pat
         measure.run(tmp_path / "plan", tmp_path / "out", Cut(tmp_path), 1.0)
     first, second, third = rows_of(tmp_path)
     assert first["suggested"] and (tmp_path / "out/accepted" / SCHEMA).is_file()
-    for one in (second, third):
-        assert one["failed"] == "not_measured" and "did not come to this entry" in one["why"]
+    assert "begun" not in first and "begun" not in third
+    # the one it ended at is named, so the next attempt leaves it to the last
+    assert second["failed"] == "not_measured" and measure.ENDED_HERE in second["why"] and second["begun"]
+    assert third["failed"] == "not_measured" and "did not come to this entry" in third["why"]
 
 
 def validating(tmp_path, program):
