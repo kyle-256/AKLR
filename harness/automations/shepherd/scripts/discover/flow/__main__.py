@@ -19,7 +19,7 @@ MODEL_LIMITS = grant.MODEL
 # the limits that are the authorization's to give where the run has one
 FROM_GRANT = ("machine_starts", "card_hours", "model")
 # the words that say a run with no configuration file of the user's, beside --workload
-SAID = ("runner", "concurrency", "goal", "sample", "new_sample", "candidates")
+SAID = ("runner", "concurrency", "goal", "repeats", "sample", "new_sample", "candidates")
 CANDIDATES = 4
 
 
@@ -37,6 +37,11 @@ def arguments(argv):
     parser.add_argument("--runner", type=Path, help="with --workload: runner.json, the machine's set-up")
     parser.add_argument("--concurrency", type=int, help="with --workload")
     parser.add_argument("--goal", choices=METRICS, help=f"with --workload (default: {GOAL['metric']})")
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        help=f"with --workload: how often each side of the comparison is measured (default: {GOAL['repeats']}, the least)",
+    )
     parser.add_argument(
         "--candidates",
         type=int,
@@ -100,7 +105,7 @@ def arguments(argv):
             parser.error("--workload takes --runner and --concurrency")
         if not (args.grant or args.request_grant):
             parser.error("--workload takes --grant, or --request-grant: the limits are the authorization's")
-    elif given := [name for name in SAID if getattr(args, name)]:
+    elif given := [n for n in SAID if getattr(args, n) is not None and getattr(args, n) is not False]:
         parser.error(f"--{given[0].replace('_', '-')} goes with --workload")
     elif args.rehearse == bool(args.config):
         parser.error("give --config, --workload, or --rehearse which writes its own")
@@ -140,10 +145,11 @@ def write_config(args):
         "sample": args.sample or "new",
         "again": args.new_sample,
         "base_commit": engine.tree_commit(settings["tree"]),
-        "limits": {"candidates": args.candidates or CANDIDATES, "rounds": 1},
+        "goal": {"repeats": GOAL["repeats"] if args.repeats is None else args.repeats},
+        "limits": {"candidates": CANDIDATES if args.candidates is None else args.candidates, "rounds": 1},
     }
     if args.goal:
-        said["goal"] = {"metric": args.goal}
+        said["goal"]["metric"] = args.goal
     out = args.out.resolve()
     path = out.with_name(out.name + ".flow.json")
     try:

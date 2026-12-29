@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from discover import repository
+from discover.capture import REPEATS
 from discover.flow import state
 from discover.flow.interface import Done, Stage, Stop
 from discover.flow.stages.preflight import held_image
@@ -42,8 +43,10 @@ class Baseline(Stage):
         except (ValueError, KeyError, TypeError) as error:
             said = f"{type(error).__name__}: {error}"
             raise Stop("baseline_incomplete", "reading the measurements", f"{said}. {AGAIN}") from error
-        if len(whole) < goal["repeats"] or any(value is None for value in noise.values()):
-            said = f"{len(whole)} whole repetitions, {goal['repeats']} are needed"
+        # the sample is measured REPEATS times; a goal that asks for more asks it of the comparison on the card
+        needed = min(goal["repeats"], REPEATS)
+        if len(whole) < needed or any(value is None for value in noise.values()):
+            said = f"{len(whole)} whole repetitions, {needed} are needed"
             raise Stop("baseline_incomplete", "counting the repetitions", f"{said}. {AGAIN}")
         if loud := {point: value for point, value in noise.items() if value > goal["max_noise"]}:
             said = f"the two differ by {loud} of their mean, above {goal['max_noise']}"

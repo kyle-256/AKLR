@@ -32,10 +32,11 @@ def point(conc, scale):
     return {"conc": conc, "raw": raw, "error": None}
 
 
-def repetitions(conc, scales):
-    """A B B A: each version's two repetitions, at ``scales`` times the stand-in speed."""
-    order = [("A", 0), ("B", 0), ("B", 1), ("A", 1)] if "B" in scales else [("A", 0), ("A", 1)]
-    return [{"version": v, "error": None, "points": [point(conc, scales[v][i])]} for v, i in order]
+def repetitions(conc, scales, repeats=2):
+    """A B B A: each version's ``repeats`` repetitions, at ``scales`` times the stand-in speed."""
+    pairs = [("A", "B") if i % 2 == 0 else ("B", "A") for i in range(repeats)]
+    order = [(v, i) for i, pair in enumerate(pairs) for v in pair if v in scales]
+    return [{"version": v, "error": None, "points": [point(conc, scales[v][i % 2])]} for v, i in order]
 
 
 def write(path, said):
@@ -66,9 +67,10 @@ def admit(argv):
     return admission.main(argv + (["--fail", marker.read_text().strip()] if marker.is_file() else []))
 
 
-def compared(conc, patches, scale):
+def compared(conc, patches, scale, repeats):
     said = {"outcome": "measured", "error": None, "stand_in": True, "candidate": {"patches": patches}}
-    return said | {"repetitions": repetitions(conc, {"A": (1.0, 1.004), "B": (scale, scale * 1.004)})}
+    scales = {"A": (1.0, 1.004), "B": (scale, scale * 1.004)}
+    return said | {"repetitions": repetitions(conc, scales, repeats)}
 
 
 def card(fault, argv):
@@ -85,7 +87,7 @@ def card(fault, argv):
     checks = {"stand_in": "no server is started"}
     passed = fault.get("card") != "isolation"
     write(out / "isolation_check.json", {"passed": passed, "checks": checks, "stand_in": True})
-    conc, gained = job["concurrency"], []
+    conc, repeats, gained = job["concurrency"], job["goal"]["repeats"], []
     for index, (item, files) in enumerate(sorted(job["candidates"].items())):
         digest = hashlib.sha256((sent / files["patch"]).read_bytes()).hexdigest()
         broken = fault.get("card") if index == 0 else None
@@ -97,11 +99,11 @@ def card(fault, argv):
         write(out / f"card/{item}.json", record)
         number = int(re.sub(r"\D", "", item.rsplit("-", 1)[-1]) or 0)
         scale = 1.08 if number % 2 and fault.get("compare") != "noise" else 1.001
-        write(out / f"compare/{item}.json", compared(conc, [digest], scale))
+        write(out / f"compare/{item}.json", compared(conc, [digest], scale, repeats))
         if scale > 1.01:
             gained.append(digest)
     if len(gained) > 1:
-        write(out / "combined.json", compared(conc, gained, 1.1))
+        write(out / "combined.json", compared(conc, gained, 1.1, repeats))
     return 0
 
 

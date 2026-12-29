@@ -388,8 +388,9 @@ python3 -m discover.grant sign --request runs/example-1.asked.json --out runs/ex
 python3 -m discover.flow $run --grant runs/example-1.grant.json
 ```
 
-- Also: `--goal` (`total_token_throughput`, `p90_ttft_ms` or `p90_tpot_ms`), `--candidates` (4), and `--sample <id>` or
-  `--new-sample` where a kept sample that fits is not to be used.
+- Also: `--goal` (`total_token_throughput`, `p90_ttft_ms` or `p90_tpot_ms`), `--repeats` (how often each side of the
+  comparison is measured: 2, the least), `--candidates` (4), and `--sample <id>` or `--new-sample` where a kept sample
+  that fits is not to be used.
 - The limits: `machine_starts`, `card_hours`, the `gpus` and `job_s` of one job, `queue_s`, `model` (requests, input,
   output and weighted input tokens) and `not_after`.
 - An authorization holds for one run, and for the directory, configuration, runner, programs, provider of machines (with

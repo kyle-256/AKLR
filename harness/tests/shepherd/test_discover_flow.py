@@ -1186,7 +1186,7 @@ def test_a_run_is_said_on_the_command_line_and_held_to_its_authorization(tmp_pat
     ran = flow(*words, "--request-grant", tmp_path / "asked.json")
     assert ran.returncode == 0 and not (tmp_path / "run").exists(), ran.stderr[-4000:]
     written = json.loads((tmp_path / "run.flow.json").read_text())
-    assert written["sample"] == "new" and written["again"] is False and "goal" not in written
+    assert written["sample"] == "new" and written["again"] is False and written["goal"] == {"repeats": 2}
     assert set(written["limits"]) == {"candidates", "rounds"} and written["base_commit"]
 
     until = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
@@ -1208,6 +1208,7 @@ def test_a_run_is_said_on_the_command_line_and_held_to_its_authorization(tmp_pat
     [
         (["--concurrency", "48"], "goes with --workload"),
         (["--new-sample", "--config", "f"], "goes with --workload"),
+        (["--repeats", "0", "--config", "f"], "goes with --workload"),
         (["--workload", "w", "--config", "f"], "in place of --config"),
         (["--workload", "w", "--rehearse"], "in place of --config"),
         (["--workload", "w", "--concurrency", "1"], "takes --runner and --concurrency"),
@@ -1252,3 +1253,20 @@ def test_the_machine_is_held_to_what_the_provider_says_of_its_set_up(monkeypatch
     assert asked == ["image@sha256:0"] and "no TraceLens; no cache" in refused.value.error
     monkeypatch.setattr(provider, "load", lambda name, settings: object())  # one that cannot say is not asked
     hold_the_machine_to(runner, "image@sha256:0")
+
+
+def test_the_comparison_is_repeated_as_often_as_was_said_and_once_is_too_few(tmp_path):
+    from discover.flow import rehearse as rehearsal
+
+    config = rehearsal.set_up(tmp_path / "setup", Path(__file__).resolve().parents[3], {})
+    said = json.loads(config.read_text()) | {"goal": {"repeats": 4}}
+    config.write_text(json.dumps(said))
+    ran = flow("--config", config, "--out", tmp_path / "run")
+    assert ran.returncode == 0, ran.stdout[-4000:] + ran.stderr[-4000:]
+    assert candidate(tmp_path, KEPT) == ("kept", "")
+    returned = next((tmp_path / "run/08-card").glob(f"attempt-1/machine/compare/{KEPT}.json"))
+    assert [one["version"] for one in json.loads(returned.read_text())["repetitions"]] == list("ABBAABBA")
+
+    config.write_text(json.dumps(said | {"goal": {"repeats": 1}}))
+    ran = flow("--config", config, "--out", tmp_path / "other")
+    assert ran.returncode == 2 and "goal.repeats" in ran.stderr, ran.stderr[-4000:]
