@@ -401,7 +401,7 @@ def chain_of(
         "server": server_of(env, words),
         "aiter": SAMPLE_AITER,
     } | (more or {})
-    said = {"exit": tests, "doubles_unheld": list(unheld)}
+    said = {"exit": tests, "doubles_unheld": list(unheld), "wired": True}
     row = {"id": "decode-q1", "level": "wired_native", "tests": said}
     write(
         chain,

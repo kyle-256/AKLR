@@ -168,7 +168,7 @@ def after_check(row, result):
         said = "its tests stand in for AKLR in a way nothing held to the op's contract"
         return facts, Place(UNCLEAR, "doubles_unheld", said)
     if tests.get("wired") is not True:
-        said = "no case of the patch's tests passed with the op's double taking a call of its contract"
+        said = "no record that a case of the patch's tests passed with the op's double taking a call of its contract"
         return facts, Place(UNCLEAR, "tests_failed", said)
     if numbers == "differ":
         return facts, Place(UNCLEAR, "wrong_numbers", why)

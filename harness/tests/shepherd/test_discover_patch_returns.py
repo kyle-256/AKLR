@@ -172,7 +172,10 @@ def test_tests_that_fail_go_back_with_what_they_printed(run):
 
 
 def test_tests_that_pass_without_reaching_the_op_go_back_and_stay_refused(run):
-    nothing, another = ran(took=()), ran(took=("d",))  # no double, then a double of another op than the takeover's
+    nothing, another = (
+        ran(took=()),
+        ran(took=("d",)),
+    )  # no double, then a double of another op than the takeover's
     writers, row, _, _ = run(
         {PLUGIN: CHANGED, TEST: CLEAN},
         {PLUGIN: "X = 3\n"},
@@ -260,7 +263,7 @@ def test_the_card_planner_takes_no_change_whose_tests_did_not_reach_the_op():
     spec = importlib.util.spec_from_file_location("card_plan", plan)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    refused = ["none of its tests shows the op's double taking a call of its contract"]
+    refused = ["no record that one of its tests passed with the op's double taking a call of its contract"]
     for tests in ({"exit": 0}, {"exit": 0, "wired": False}, {"exit": 0, "wired": "yes"}):
         assert module.question_faults({"tests": tests}, {}, {}) == refused
     assert module.question_faults({"tests": {"exit": 0, "wired": True}}, {}, {}) == []
