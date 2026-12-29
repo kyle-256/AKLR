@@ -21,7 +21,7 @@ class Review(ItemStage):
     name, label = "review", "⑦+"
 
     def run(self, context, out, items):
-        outcomes, asked = {}, {}
+        outcomes, asked, known = {}, {}, {}
         for item in items:
             if "patch" not in context.items("patch")[item]["outputs"]:
                 # schema files alone: data, which the card planner holds to what measure.py wrote and ⑦ to being
@@ -41,6 +41,8 @@ class Review(ItemStage):
                 outcomes[item] = refused("screened", "; ".join(faults)[:1000])
                 continue
             asked[item] = (reviewer.digest_of(patch), reviewer.shown(changes))
+            if where := context.facts("verify", item).get("value_read"):
+                known[item] = routing.reads_a_value(where)
         for item, (digest, text) in asked.items():
             provider.put(out / f"{item}.diff", text)
         if not asked:
@@ -49,7 +51,8 @@ class Review(ItemStage):
             if context.rehearsal:
                 answers, name = rehearse.review_answers(context, asked), "stand-in"
             else:
-                answers, name = reviewer.ask(asked, out, context.model_budget(out)), f"agent:{agents.MODEL}"
+                answers = reviewer.ask(asked, out, context.model_budget(out), known=known)
+                name = f"agent:{agents.MODEL}"
         except reviewer.Spent as error:
             raise Stop("limit_model_use", STEP, str(error)) from error
         except (RuntimeError, OSError, ValueError) as error:  # no answer was asked for: a resumed run asks
@@ -65,6 +68,8 @@ class Review(ItemStage):
             # for the person who reads the record: the agent judges where code may run and is not shown this
             if differs := context.facts("triage", item).get("numeric_difference"):
                 record["left_for_a_person"] = routing.left_open(differs)
+            if item in known:
+                record["reads_a_value"] = known[item]
             state.write_json(out / f"{item}.json", record)
             outcomes[item] = Outcome(PASSED, outputs={"record": f"{item}.json"})
         return outcomes

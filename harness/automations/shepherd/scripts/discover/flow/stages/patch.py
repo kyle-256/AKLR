@@ -279,6 +279,14 @@ def alone(target, chain, hid, row):
             shutil.copyfile(source, copy)
 
 
+def sent_back(back):
+    """One return of a change to its writer by the screen before the review, in words."""
+    found = ", ".join(
+        f"{hit['file']}:{'/'.join(map(str, hit['lines']))} {hit['rule']}" for hit in back["hits"]
+    )
+    return f"{found} (no other change came of it: {back['left']})" if back.get("left") else found
+
+
 def written(context, out, item, hid, chain):
     """One candidate's outcome from the chain of its change, with its files written in ``out``."""
     rows = {row["id"]: row for row in state.read_json(chain / "summary.json")["rows"]}
@@ -287,6 +295,8 @@ def written(context, out, item, hid, chain):
         return Outcome(FAILED, "no_row", "reading the chain", f"the chain has no row of {hid}")
     outcome, why = row.get("outcome"), str(row.get("why"))[:2000]
     facts = {"handoff": hid, "level": row["level"]}
+    if returns := row.get("screen_returns"):
+        facts["screen_returns"] = [sent_back(back) for back in returns]
     if (outcome in NO_PATCH or row.get("verdict") == "undecided") and refused(chain):
         said = f"the run's limit on the model turned requests away: {why}"
         return Outcome(FAILED, "limit_model_use", "writing the change", said)

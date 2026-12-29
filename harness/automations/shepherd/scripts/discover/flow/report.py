@@ -52,6 +52,10 @@ def collect(records, stages, ended, reached):
                 held["to_write"] = to_write
             if differs := entry.get("facts", {}).get("numeric_difference"):
                 held["numeric_difference"] = differs
+            if where := entry.get("facts", {}).get("value_read"):
+                held["value_read"] = where
+            if returns := entry.get("facts", {}).get("screen_returns"):
+                held["screen_returns"] = returns
             # both versions of a measured schema file are kept: the one frozen before the card, and the machine's
             for of_stage, output, key in SCHEMA_FILES:
                 if stage.name == of_stage and output in entry.get("outputs", {}):
@@ -171,6 +175,13 @@ def markdown(said):
         for item, held in sorted(said["candidates"].items()):
             if differs := held.get("numeric_difference"):
                 lines += ["", f"{item}: {routing.left_open(differs)}"]
+            if where := held.get("value_read"):
+                lines += ["", f"{item}: {routing.reads_a_value(where)}"]
+            if returns := held.get("screen_returns"):
+                sent = (
+                    f"the screen before the review sent the change back to its writer {len(returns)} time(s)"
+                )
+                lines += ["", f"{item}: {sent}: {'; then '.join(returns)}."]
             if to_write := held.get("to_write"):
                 points = "; ".join(f"{one['contract']} {list(one['axes'].values())}" for one in to_write)
                 lines += ["", f"{item}, points that still need a kernel: {points}."]

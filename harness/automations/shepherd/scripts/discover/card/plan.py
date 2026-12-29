@@ -71,7 +71,14 @@ MOST_SIZES, LARGEST = 8, 65536
 RECORD = ("patch_sha256", "reviewer", "conclusion", "why")  # a record for a trial alone may name no cause
 CARRIED = "check_environment"
 BY_PERSON, ISOLATED_OK = "verify_on_card", "isolated_run_ok"
-ENVIRONMENT = ("missing_module", "aiter_version", "too_large_here", "no_reference", "config_unpublished")
+ENVIRONMENT = (
+    "missing_module",
+    "aiter_version",
+    "too_large_here",
+    "no_reference",
+    "config_unpublished",
+    "reads_values",
+)
 # what a trial (--trial) also takes: the patch is safe to serve on a machine, hands back what it does not take and
 # passes its tests. It says nothing of the numbers, and a plan that can accept anything never takes it.
 TRIAL_ONLY = "safe_to_trial"

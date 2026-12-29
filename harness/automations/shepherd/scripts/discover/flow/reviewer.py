@@ -27,6 +27,7 @@ ENVIRONMENT_CAUSES = (
     "too_large_here",
     "no_reference",
     "config_unpublished",
+    "reads_values",
 )
 # what a change may newly import, call or reach; anything else of these kinds is refused without asking
 IMPORTS = frozenset(
@@ -180,6 +181,52 @@ def screen(changes):
     return faults
 
 
+def rules():
+    """What screen() refuses without asking, in words, made from the lists it reads: for whoever writes a change."""
+    return (
+        "every file of the change is Python or JSON and parses. A Python file newly imports no module other than "
+        f"{', '.join(sorted(IMPORTS))} (below tests/ also {', '.join(sorted(TEST_IMPORTS - IMPORTS))}); newly uses "
+        f"none of the names {', '.join(sorted(CALLS))}; newly reaches none of the attributes "
+        f"{', '.join(sorted(ATTRIBUTES))}; and has no new string that holds '://' or begins with '/'."
+    )
+
+
+def hits(changes):
+    """What screen() refuses, each with the lines of the changed file it is found on: [{"file", "lines", "rule"}].
+    No line where the rule is of the whole file."""
+    return [
+        {"file": name, "lines": _found_on(change[1], rule), "rule": rule}
+        for name, change in sorted(changes.items())
+        for rule in (fault[len(name) + 2 :] for fault in screen({name: change}))
+    ]
+
+
+def _found_on(source, rule):
+    """The lines of ``source`` that ``rule``, as screen() words it, holds of. Each node is put alone to what screen()
+    puts the whole file to."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    lines = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            alone = ast.unparse(node)
+        elif isinstance(node, ast.Name):
+            alone = node.id
+        elif isinstance(node, ast.Attribute):
+            alone = f"_.{node.attr}"
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            alone = repr(node.value)
+            if any(rule.startswith(f"writes {word},") and word in node.value for word in ADDRESSED):
+                lines.add(node.lineno)
+        else:
+            continue
+        if any(rule == f"{kind} {what}" for kind, what in _reached(alone)):
+            lines.add(node.end_lineno)
+    return sorted(lines)
+
+
 def _blank(node):
     """A message literal as <text>. Only the literal itself and the fixed parts of an f-string or a % format: whatever
     else stands in a message is run, and stays as it is."""
@@ -277,14 +324,21 @@ def read_answer(data, digest):
         return False, "the answer cannot be read"
 
 
+def task(digest, known=None):
+    """What the agent is asked about the patch of this digest."""
+    asked = TASK.replace("DIGEST", digest)
+    return f"{asked}\nThe program that checked the change found of it: {known}\n" if known else asked
+
+
 class Spent(Exception):
     """An agent was cut off at the run's limit: what was left of it is no answer."""
 
 
-def ask(changes, out, budget_file, minutes=20, parallel=5):
+def ask(changes, out, budget_file, minutes=20, parallel=5, known=None):
     """``{item: the bytes of the agent's review.json, or None}`` for ``{item: (digest, difference)}``, each asked of a
-    fresh agent confined as the other agents of this program are, within ``budget_file``. Raises where an agent cannot
-    be started, and Spent where the limit was reached."""
+    fresh agent confined as the other agents of this program are, within ``budget_file``. ``known``: {item: what else
+    the program knows of its change}. Raises where an agent cannot be started, and Spent where the limit was
+    reached."""
     if not (client := shutil.which("claude")):
         raise RuntimeError("the agents' client is not on this machine")
     os.environ.setdefault("DISCOVER_STAGE_PARENT", "/var/tmp")
@@ -300,7 +354,7 @@ def ask(changes, out, budget_file, minutes=20, parallel=5):
         server = endpoint.start_endpoint(socket, url, key, agents.MODEL, budget, subscription)
         records = agents.run_agents(
             stage,
-            {item: TASK.replace("DIGEST", digest) for item, (digest, _) in changes.items()},
+            {item: task(digest, (known or {}).get(item)) for item, (digest, _) in changes.items()},
             socket,
             out / "logs",
             "review.json",

@@ -516,6 +516,29 @@ def place(filename, line):
     return f"{os.path.relpath(os.path.realpath(filename), TREE)}:{line}"
 
 
+def value_read(error):
+    """Whether ``error`` is torch refusing to give the value of a tensor that has none."""
+    from torch._subclasses.fake_tensor import DataDependentOutputException
+
+    return type(error) is DataDependentOutputException
+
+
+def reader_of(error):
+    """Whose code asked: the innermost frame of ``error`` that is neither torch's nor this check's own. Below the tree
+    it is told from the tree's root, so that it can be held to the files a patch changes."""
+    import torch
+
+    torch_dir = os.path.dirname(os.path.realpath(torch.__file__)) + os.sep
+    # the check's programs stand beside this one; the tree under check may stand below their directory
+    own = os.path.dirname(os.path.realpath(__file__))
+    for frame in reversed(traceback.extract_tb(error.__traceback__)):
+        name = os.path.realpath(frame.filename)
+        if not name.startswith(torch_dir) and os.path.dirname(name) != own:
+            below = name.startswith(TREE + os.sep)
+            return place(name, frame.lineno) if below else f"{name}:{frame.lineno}"
+    return None
+
+
 def unpublished(error):
     """Whether ``error`` is the engine refusing to read a part of its runtime config that was not published."""
     frames = traceback.extract_tb(error.__traceback__)
@@ -1041,6 +1064,8 @@ def main():
             "at": at,
             "broken": broken,
             "unpublished": unpublished(error),
+            "value_read": value_read(error),
+            "reader": reader_of(error),
         }
     say(facts)
 
