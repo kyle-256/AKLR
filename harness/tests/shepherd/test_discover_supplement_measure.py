@@ -219,6 +219,10 @@ class Steps:
         self.asked.append("card")
         return ""
 
+    def process_fault(self):
+        self.asked.append("process")
+        return ""
+
 
 def facts(tmp_path, schema, *statuses, sizes=(8, 16), also=(), refuses=()):
     """The card-less check's lines: one status for each size, and the same for each entry of ``also``. The kernels of
@@ -742,11 +746,12 @@ FOURTH = "aklr/plugins/x/impls/triton/y/4444555566667777.json"
 
 
 class Faulting(Steps):
-    """A card on which the kernels of ``faults`` crash their process, and which then says ``broken`` of itself."""
+    """A card on which the kernels of ``faults`` crash their process, and which then says ``broken`` of itself in a new
+    process and ``spent`` in the measuring one."""
 
-    def __init__(self, tmp_path, faults, broken="", crash=CRASH, **said):
+    def __init__(self, tmp_path, faults, broken="", crash=CRASH, spent="", **said):
         super().__init__(tmp_path, **said)
-        self.faults, self.broken, self.crash = faults, broken, crash
+        self.faults, self.broken, self.crash, self.spent = faults, broken, crash, spent
 
     def errors(self, entry, axes):
         if entry["schema"] in self.faults:
@@ -757,6 +762,10 @@ class Faulting(Steps):
     def card_fault(self):
         super().card_fault()
         return self.broken
+
+    def process_fault(self):
+        super().process_fault()
+        return self.spent
 
 
 def of_kernels(tmp_path, *sources):
@@ -825,7 +834,7 @@ def test_a_crash_in_validation_did_not_run_whatever_the_errors_said(tmp_path):
 
 def test_a_card_that_fails_the_check_after_a_crash_measures_no_more(tmp_path):
     of_kernels(tmp_path, "a", "b", "c")
-    steps = Faulting(tmp_path, {SCHEMA}, broken="in this process: RuntimeError: device lost")
+    steps = Faulting(tmp_path, {SCHEMA}, broken="in a new process, which ended with exit 1: device lost")
     with pytest.raises(SystemExit, match="did not pass a small check after a crash"):
         measure.run(tmp_path / "plan", tmp_path / "out", steps, 1.0)
     assert steps.measured == [SCHEMA] and not (tmp_path / "out/accepted").exists()
@@ -929,12 +938,46 @@ def test_the_card_is_checked_here_and_in_a_new_process(tmp_path, monkeypatch):
 
     monkeypatch.setattr(measure.crashes, "run", new_process)
     assert card.card_fault() == "in a new process, which was killed by SIGABRT (exit 134): no device"
+    assert card.process_fault() == ""
 
     def broken(device):
         raise RuntimeError("device lost")
 
     monkeypatch.setattr(measure.crashes, "multiplies", broken)
-    assert card.card_fault() == "in this process: RuntimeError: device lost"
+    assert card.process_fault() == "RuntimeError: device lost"
+    # what this process can no longer do is not said against the card: that is the new process's to say
+    monkeypatch.setattr(measure.crashes, "run", lambda command, log, seconds, **options: 0)
+    assert card.card_fault() == ""
+
+
+# as the measuring process said it on a real card whose next process measured the same errors as before
+SPENT = "RuntimeError: the product of two matrices on cuda:0 differs from the host's"
+
+
+def test_a_process_that_can_no_longer_use_a_sound_card_does_not_say_the_card_broke(tmp_path):
+    of_kernels(tmp_path, "a", "b", "c")
+    steps = Faulting(tmp_path, {SCHEMA}, spent=SPENT)
+    measure.run(tmp_path / "plan", tmp_path / "out", steps, 1.0)  # no SystemExit: the card is sound
+    first, *rest = rows_of(tmp_path)
+    assert (first["failed"], first["card_sound"]) == ("did_not_run", True)
+    for one in rest:
+        assert one["failed"] == "not_measured" and "card_broke_later" not in one
+        assert "measuring process cannot be used" in one["why"] and SPENT in one["why"]
+    assert steps.measured == [SCHEMA]
+
+
+def test_a_process_that_ends_at_the_check_of_itself_has_said_why_the_rest_were_not_measured(tmp_path):
+    of_kernels(tmp_path, "a", "b")
+
+    class Ends(Faulting):
+        def process_fault(self):
+            raise SystemExit("aborted")  # as far as the records on disk can tell the two apart
+
+    with pytest.raises(SystemExit, match="aborted"):
+        measure.run(tmp_path / "plan", tmp_path / "out", Ends(tmp_path, {SCHEMA}), 1.0)
+    first, second = rows_of(tmp_path)
+    assert first["card_sound"] is True
+    assert second["failed"] == "not_measured" and "at the check of itself" in second["why"]
 
 
 def test_the_small_check_of_a_card_runs_as_a_program(tmp_path):

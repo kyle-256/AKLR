@@ -31,8 +31,10 @@ the service gains takes a comparison of the service with and without them, which
 
 NEW_DIR/results.json holds one row for every entry of the plan from the start: an entry nothing measured says
 "not_measured" and why. A candidate's kernel runs in processes of its own, so one that faults the card or hangs costs its
-own entry. After such a crash the card has to pass a small check before the next entry, the other sizes taken from the
-same kernel go to the back of the line, and every row of that kernel says that it crashed (``source_crashed``).
+own entry. After such a crash the card has to pass a small check in a new process before the next entry, the other
+sizes taken from the same kernel go to the back of the line, and every row of that kernel says that it crashed
+(``source_crashed``). The same check is then made in the program's own process: where only that one fails, the card is
+sound and this process is not, so the entries left are not measured here and their rows say why.
 """
 
 import argparse
@@ -69,6 +71,10 @@ VALIDATE_SECONDS = 1800
 PROBE_SECONDS = 300
 NOT_REACHED = "the program did not come to this entry"
 ENDED_HERE = "the program ended while it measured this entry"
+# of an entry still waiting where this one's process ends at the check of itself
+ENDED_AT_CHECK = (
+    "the measuring process ended at the check of itself after a crash; the card passed one in a new process"
+)
 # what a validation writes into a row of a schema file
 MEASURED = ("accuracy", "speedup", "microseconds")
 RULES = [
@@ -372,12 +378,17 @@ class Card:
         workloads = json.loads(written.read_text())["workloads"]
         return {"exit_code": code, "workloads": workloads}, written
 
-    def card_fault(self):
-        """What a small product on the card says against it, in this process and in a new one; "" where it is right."""
+    def process_fault(self):
+        """What a small product on the card, computed in this process, says against going on in it; "" where it is
+        right. A crash of a candidate's process can leave this one's use of a sound card wrong."""
         try:
             crashes.multiplies(f"cuda:{self.device}")
         except Exception as error:
-            return f"in this process: {type(error).__name__}: {str(error)[:300]}"
+            return f"{type(error).__name__}: {str(error)[:300]}"
+        return ""
+
+    def card_fault(self):
+        """What the same product in a new process says against the card; "" where it is right."""
         self.checks += 1
         log = self.out / f"card-check-{self.checks}.log"
         command = [sys.executable, "-B", crashes.__file__, f"cuda:{self.device}"]
@@ -673,6 +684,12 @@ def run(plan_dir, out, steps, least):
     late = faulted_before(plan_dir)
     waiting.sort(key=lambda one: kernel_at(one[1]) in late)
     crashed, unusable = {}, ""  # {the kernel taken: the schema files of it that crashed}
+
+    def leave(why):
+        for other, left, checked in waiting:
+            results[other] = unmeasured(left, checked, why)
+        put(out, results)
+
     while waiting:
         index, entry, said = waiting.pop(0)
         # names the entry where the whole program ends here and nothing more is written
@@ -681,7 +698,7 @@ def run(plan_dir, out, steps, least):
         results[index], written = judge(entry, index, steps, least, said)
         if written is not None:
             judged.append((entry, results[index], written))
-        if "crash" in results[index]:
+        if crash := "crash" in results[index]:
             crashed.setdefault(entry["from"], []).append(entry["schema"])
             # the other sizes of a kernel that crashed are still tried, after every kernel that has not
             waiting.sort(key=lambda one: (kernel_at(one[1]) in late, one[1]["from"] in crashed))
@@ -690,8 +707,7 @@ def run(plan_dir, out, steps, least):
             results[index]["card_sound"] = not unusable
             if unusable:
                 why = f"the card is broken: after {entry['schema']} crashed, it did not pass a small check, {unusable}"
-                for other, left, checked in waiting:
-                    results[other] = unmeasured(left, checked, why)
+                leave(why)
                 waiting = []
                 for one in results:  # what was measured keeps its numbers and says when they were taken
                     if one.get("failed") != "not_measured":
@@ -702,6 +718,15 @@ def run(plan_dir, out, steps, least):
         choose(plan_dir, out, judged)
         # written after every entry: a job that is cut off keeps what it judged
         put(out, results)
+        if crash and waiting:
+            # said before this process looks at itself: the check may end it
+            leave(ENDED_AT_CHECK)
+            if spent := steps.process_fault():
+                why = f"the measuring process cannot be used after {entry['schema']} crashed, {spent}"
+                leave(f"{why}; the card passed a check in a new process")
+                waiting = []
+            else:
+                leave(NOT_REACHED)
     if unusable:
         raise SystemExit(f"the card did not pass a small check after a crash, {unusable}")
     if not any(verdict["measure"] for verdict in verdicts):

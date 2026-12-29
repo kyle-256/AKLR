@@ -900,6 +900,14 @@ def test_a_card_a_measurement_found_broken_is_given_nothing_more(tmp_path, monke
         made.candidate("c1", {"measure_plan": str(tmp_path / "sealed")}, tmp_path, {})
     found = {name: json.loads((made.out / f"card/{name}.json").read_text()) for name in ("c0", "c1")}
     assert [found[name]["card_broke"]["suspect"] for name in ("c0", "c1")] == [False, True]
+    # a crash after which the card was seen sound stops nothing: the candidate is recorded and the next one is taken up
+    rows[0] = {"schema": "a", "card_sound": True, "failed": "did_not_run"}
+    rows[1] |= {"failed": "not_measured"}
+    monkeypatch.setattr(made, "measure_entries", lambda *_: ({}, rows))
+    monkeypatch.setattr(machine, "why_not_accepted", lambda _: {"why": "none"})
+    assert made.candidate("c2", {"measure_plan": str(tmp_path / "sealed")}, tmp_path, {}) is None
+    assert "card_broke" not in json.loads((made.out / "card/c2.json").read_text())
+    made.hold_to_the_card({})
     shutil.rmtree(made.base)
 
 
