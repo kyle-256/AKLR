@@ -150,8 +150,9 @@ def judged(question, dumps, run, plan_dir, device):
     contract = registry.get(question["contract"])
     entry = {"compared": 0, "others": 0, "why_not": {}, "past_bound": [], "unbounded": []}
     entry |= {"rulers": [], "glue": None, "glue_calls": 0, "stray": [], "calls": []}
-    pools, held, own, ready, shown = {}, {}, None, False, None
+    pools, own, ready, shown = {}, None, False, None
     for file, dump in dumps:
+        held = {}  # of this call alone: what every call passed, kept, would fill the memory
         try:
             if contract.ranks is not None:
                 raise ValueError("a collective op is not compared here")
@@ -253,13 +254,17 @@ def main(argv=None):
 
     plan = json.loads((plan_dir / "plan.json").read_text())
     group = plan["groups"][json.loads((run / "facts.json").read_text())["group"]]
-    dumps = [(file, torch.load(file, weights_only=True)) for file in sorted((run / "dumps").glob("*.pt"))]
+    # the saved calls of a server are tens of GiB: each is in memory only while it is compared
+    files = {}
+    for file in sorted((run / "dumps").glob("*.pt")):
+        dump = torch.load(file, weights_only=True, mmap=True)  # its tensors are not read for this
+        files.setdefault((dump["target"], dump["contract"]), []).append(file)
     found = {}
     for name in group["questions"]:
         question = plan["questions"][name]
-        asked = (question["target"], question["contract"])
-        if mine := [(file, dump) for file, dump in dumps if (dump["target"], dump["contract"]) == asked]:
-            found[name] = judged(question, mine, run, plan_dir, args.device)
+        if mine := files.get((question["target"], question["contract"])):
+            dumps = ((file, torch.load(file, weights_only=True)) for file in mine)
+            found[name] = judged(question, dumps, run, plan_dir, args.device)
             print(name, f"{found[name]['compared']} compared", found[name]["why_not"] or "")
     (run / "shadow.json").write_text(json.dumps(found, indent=1) + "\n")
     return 0

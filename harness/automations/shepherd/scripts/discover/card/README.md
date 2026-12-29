@@ -189,6 +189,11 @@ tensor and the share of differing elements of any other may be no more than the 
 A route that drops or adds a step after the op shows there and nowhere else. An argument that only the run with AKLR
 wrote, and that the contract does not have the kernel write, is `failed` whatever its size. A call whose tensor
 arguments are too large to keep a copy of (4 GiB) is not compared, and the question is `undecided` with that reason.
+
+What one server saves stops at 60 GiB, of which 12 GiB are held for shapes that have no call saved yet; the ranks that
+save share it. A call past the limit of a shape that has one saved is left out, and the verdict says how many were. A
+shape none of whose calls could be saved leaves the question `undecided`. `shadow.py` loads one saved call at a time.
+
 Then the numbers, against the contract's reference:
 
 - **The engine's side** is what the sampled function returned without AKLR, where the function returns the op's outputs.

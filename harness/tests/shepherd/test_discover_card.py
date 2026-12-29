@@ -933,6 +933,80 @@ def test_a_call_too_large_to_keep_is_not_saved_and_the_question_stays_open(tmp_p
     assert outcome == "undecided" and "shadow.py did not run" in why and "too large to keep" in why, why
 
 
+def test_what_a_server_saves_stops_at_a_limit_and_every_shape_keeps_one_call(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+    import torch
+
+    # a call keeps two tensors of 400,000 bytes: what the kernel filled and AKLR returned are one, the engine's another
+    monkeypatch.setattr(card_probe, "KEPT_BYTES", 3_500_000)
+    monkeypatch.setattr(card_probe, "FIRST_BYTES", 1_200_000)
+
+    def saved(recorder, shape):
+        line = {"target": "site", "window": "s1.0", "n": 0, "rank": 0}
+        given = {"contract": "gemm@1.0", "kernel": "k", "match": [shape, torch.float32], "args": {}}
+        given["filled"] = [torch.zeros(100_000)]
+        recorder.save(line, given, [torch.zeros(100_000)], [torch.ones(100_000)], [])
+        return line
+
+    def recorder(ranks):
+        shadow = {"dir": str(tmp_path / f"dumps{len(ranks)}"), "ranks": ranks}
+        return card_probe.Recorder({"out": str(tmp_path), "shadow": shadow})
+
+    one = recorder([0])
+    lines = [saved(one, shape) for shape in ("a", "a", "a", "b", "c", "d")]
+    assert ["saved" in line for line in lines] == [True, True, False, True, True, False], lines
+    assert lines[2]["capped"] and "unsaved" not in lines[2], lines[2]  # its shape has calls saved
+    assert "no call of its shape" in lines[5]["unsaved"] and "capped" not in lines[5], lines[5]
+    files = sorted((tmp_path / "dumps1").glob("*.pt"))
+    assert len(files) == 4 and sum(f.stat().st_size for f in files) == one.kept <= 3_500_000
+    dump = torch.load(files[0], weights_only=True)
+    assert dump["filled"][0].data_ptr() == dump["aklr"][0].data_ptr() != dump["native"][0].data_ptr()
+    assert files[0].stat().st_size < 900_000 and torch.equal(dump["native"][0], torch.ones(100_000))
+
+    # two ranks that save: each has half
+    two = recorder([0, 1])
+    lines = [saved(two, "a"), saved(two, "a")]
+    assert ["saved" in line for line in lines] == [True, False], lines
+
+
+def test_calls_left_out_for_the_disk_are_counted_in_the_verdict(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD.parents[1]))
+    from discover.card import judge
+
+    entry = {"stray": [], "compared": 2, "why_not": {}, "others": 0, "past_bound": [], "unbounded": []}
+    entry |= {
+        "glue_calls": 2,
+        "glue": 0.0,
+        "rulers": ["engine"],
+        "total": {"aklr": {}, "native": {}},
+        "requests": {},
+    }
+    (tmp_path / "shadow.json").write_text(json.dumps({"q": entry}))
+    lines = [{"saved": "1.pt"}, {"saved": "2.pt"}, {"capped": True}, {"capped": True}]
+
+    class Served:
+        path, calls = tmp_path, {"site": lines}
+
+        def fault(self):
+            return None
+
+        def raised(self, target):
+            return None
+
+        def texts(self, number):
+            return []
+
+    def verdict():
+        return judge.shadowed({"glue": 0.1}, Served(), Served(), "q", {"target": "site"})
+
+    outcome, why = verdict()
+    assert outcome == "wired_served" and "2 more calls of shapes compared here were left out" in why, why
+    lines.append({"unsaved": "no call of its shape could be kept: a server's saved calls stop at 60 GiB"})
+    outcome, why = verdict()
+    assert outcome == "undecided" and "no call of its shape" in why, why
+
+
 def schema_file(change="pass", rows=(4, 5, 6, 7, 8)):
     """(its path in the tree, its text): a gemm schema file with measurements, its kernel Python that does ``change``."""
     if str(REPO) not in sys.path:

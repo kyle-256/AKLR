@@ -214,7 +214,9 @@ def shadowed(plan, run, native, name, question):
     if entry["why_not"] or unsaved:
         return UNDECIDED, f"some served calls could not be compared: {entry['why_not'] or unsaved}"
     against = ", against the contract's Baseline (the function does more than the op)" if by_baseline else ""
-    return SERVED, f"{entry['compared']} calls compared{against}: no error above the engine's"
+    capped = sum(bool(line.get("capped")) for line in lines)
+    left_out = f"; {capped} more calls of shapes compared here were left out, for the disk" if capped else ""
+    return SERVED, f"{entry['compared']} calls compared{against}: no error above the engine's{left_out}"
 
 
 def arms_of(plan, number):

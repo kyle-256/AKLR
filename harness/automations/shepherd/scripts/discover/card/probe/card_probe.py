@@ -46,6 +46,9 @@ HOOKS = "sglang.srt.plugins.hook_registry"
 DISPATCHER = "aklr.core.runtime.dispatch._dispatcher"
 ASKS = ("dispatch", "fallback_reason", "serving")
 PUT_BACK_BYTES = 4 << 30  # of the tensor arguments of one compared call: a copy of them is kept while it runs
+# what one server's saved calls may take on the machine's disk until shadow.py has read them, and the part of it that
+# is held back for shapes of which no call is saved yet
+KEPT_BYTES, FIRST_BYTES = 60 << 30, 12 << 30
 
 
 def as_bytes(tensor):
@@ -106,6 +109,26 @@ def held(value):
     if isinstance(value, (list, tuple)):
         return [tensor for item in value for tensor in held(item)]
     return []
+
+
+def once(*lists):
+    """Make the equal tensors of ``lists`` one tensor, which torch.save writes once; the bytes of those left."""
+    import torch
+
+    kept = []
+    for values in lists:
+        for index, one in enumerate(values):
+            if one is None:
+                continue
+            for other in kept:
+                if (other.shape, other.dtype) == (one.shape, one.dtype) and torch.equal(
+                    as_bytes(other), as_bytes(one)
+                ):
+                    values[index] = other
+                    break
+            else:
+                kept.append(one)
+    return sum(tensor.numel() * tensor.element_size() for tensor in kept)
 
 
 def copied(tensor):
@@ -305,6 +328,8 @@ class Recorder:
         self.taken = {}  # {(request, target, shapes): calls compared}
         self.further = 0  # compared calls that were not the first of their request and shapes
         self.saved = 0
+        self.kept = 0  # bytes of the saved calls
+        self.kept_of = set()  # {(contract, kernel, match)} of them
         self.comm = {
             "served": {},
             "handed_back": {},
@@ -495,17 +520,35 @@ class Recorder:
                     handed = memory_of(function, result)
                     writes = set(captured[0].pop("writes"))
                     (left, own), stray = arguments.left_behind(first, returned, handed, writes)
-                    line["saved"] = self.save(line, captured[0], theirs + left, held(result) + own, stray)
+                    self.save(line, captured[0], theirs + left, held(result) + own, stray)
         except Exception as error:  # noqa: BLE001
             line["unsaved"] = f"{type(error).__name__}: {error}"[:300]
         self.write(line)
         return result
 
     def save(self, line, given, theirs, native, stray):
-        """One compared call as a file; a large tensor, as the weights every call passes, once by its content."""
+        """One compared call as a file, named in line["saved"]; a large tensor, as the weights every call passes, once
+        by its content. Past the limit of what a server keeps, a call of a shape that has one saved is left out
+        (line["capped"]); the first of a shape has the part held back for it, and says why where that is full too."""
         import torch
 
         directory = self.config["shadow"]["dir"]
+        shape = (given["contract"], given["kernel"], tuple(given["match"]))
+        first = shape not in self.kept_of
+        # every rank that saves has its share
+        limit = (KEPT_BYTES if first else KEPT_BYTES - FIRST_BYTES) // len(self.config["shadow"]["ranks"])
+        size = once(given["filled"], theirs, native)
+        size += sum(
+            v.numel() * v.element_size() for v in given["args"].values() if isinstance(v, torch.Tensor)
+        )
+        if self.kept + size > limit:
+            if first:
+                line["unsaved"] = (
+                    f"no call of its shape could be kept: a server's saved calls stop at {KEPT_BYTES >> 30} GiB"
+                )
+            else:
+                line["capped"] = True
+            return
         os.makedirs(os.path.join(directory, "blobs"), exist_ok=True)
         for name, value in given["args"].items():
             if isinstance(value, torch.Tensor) and value.numel() * value.element_size() > 1 << 20:
@@ -514,13 +557,16 @@ class Recorder:
                 if not os.path.exists(path):
                     torch.save(value, f"{path}.{os.getpid()}")
                     os.replace(f"{path}.{os.getpid()}", path)
+                    self.kept += os.path.getsize(path)
                 given["args"][name] = {"blob": key}
         self.saved += 1
         name = f"{os.getpid()}-{self.saved}.pt"
         who = {key: line[key] for key in ("target", "window", "n", "rank")}
         outcome = {"aklr": theirs, "native": native, "stray": stray}
         torch.save(given | who | outcome, os.path.join(directory, name))
-        return name
+        self.kept += os.path.getsize(os.path.join(directory, name))
+        self.kept_of.add(shape)
+        line["saved"] = name
 
     def watching(self, method, real):
         @functools.wraps(real)
