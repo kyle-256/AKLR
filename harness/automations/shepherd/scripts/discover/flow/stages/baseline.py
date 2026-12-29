@@ -1,6 +1,7 @@
 """② The sampled version's own measurements, which a change is later compared against: the two that were taken without
 the profiler on the machine that sampled. Both whole, at every point of the goal, and their spread small enough to
-tell a gain from noise."""
+tell a gain from noise. ② is also the first stage that has the sample whatever it was, so here the image the checks run
+in is held to what the sample was served on: before anything is asked, not where ⑥ would come upon it."""
 
 import json
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 from discover import repository
 from discover.flow import state
 from discover.flow.interface import Done, Stage, Stop
+from discover.flow.stages.preflight import held_image
 
 # ② only reads what ③ measured: asking ② again reads the same numbers
 AGAIN = "this stage reads what the sample holds; to sample again, at the cost of a machine: --resume --redo sample"
@@ -22,6 +24,7 @@ class Baseline(Stage):
         from workload.measure import compare
 
         entry = state.read_json(context.output("sample", "entry"))
+        held = held_image(context, entry)
         kept = Path(entry["sha256"]).parent / "baseline_results.json"
         if not kept.is_file() or kept.is_symlink():
             said = f"the kept sample holds no measurements to compare against. {AGAIN}"
@@ -47,4 +50,4 @@ class Baseline(Stage):
             raise Stop("noisy_baseline", "comparing the repetitions", f"{said}. {AGAIN}")
         state.provider.put(out / "results.json", data)
         state.write_json(out / "baseline.json", measured)
-        return Done({"results": "results.json", "baseline": "baseline.json"}, {"noise": noise})
+        return Done({"results": "results.json", "baseline": "baseline.json"}, {"noise": noise} | held)

@@ -172,6 +172,14 @@ def test_where_nothing_can_be_measured_now_the_missing_kernel_is_what_is_left(tm
     assert said.facts["to_write"]
 
 
+def test_the_image_held_to_the_sample_serves_where_the_runner_names_none(tmp_path, monkeypatch):
+    run = Run(tmp_path, monkeypatch, image_ref=None)
+    held = {"check_image_ref": IMAGE, "check_aiter": "1" * 40}
+    run.places, run.record = {"preflight": None}, lambda name: ({"facts": held}, None)
+    said = run.to("triage")
+    assert (said.status, said.facts["class"]) == (PASSED, "measure")
+
+
 def test_without_the_image_of_the_card_s_machine_it_is_not_measured(tmp_path, monkeypatch):
     said = Run(tmp_path, monkeypatch, image_ref=None).to("triage")
     assert (said.status, said.destination) == (JUDGED, "to_measure")

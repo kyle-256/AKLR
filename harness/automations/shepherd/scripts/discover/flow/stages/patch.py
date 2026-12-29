@@ -5,8 +5,10 @@ instead (flow/measure.py).
 
 The runner's "check" says how the check is run: {"gate": words of a command that starts a check program only where the
 files that make its sandbox are a reviewed version, given the scripts directory, the program and its arguments;
-"image": a directory with rootfs/ and config.json of the serving image; "aiter_repo", "target_python", "parallel":
-optional, and "image_ref", the image of the card's machine as name@sha256:…, without which no point is measured}.
+"image": a directory with rootfs/, config.json and manifest.json of the serving image, or one that holds several, of
+which the run takes the one its workload is served on (flow/checkimage.py); "aiter_repo", "target_python", "parallel":
+optional, and "image_ref", another name for the image of the card's machine, as name@sha256:… (default: the
+sample's)}.
 Before any agent is asked, the gate has to take those files and the sandbox has to hold on this machine
 (flow/boundary.py).
 
@@ -27,7 +29,7 @@ import sys
 from pathlib import Path
 
 from discover import sandbox
-from discover.flow import measure, rehearse, routing, state
+from discover.flow import checkimage, measure, rehearse, routing, state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
 from discover.flow.stages.analyse import ranked, under_floor
 from discover.patch import write
@@ -64,11 +66,13 @@ def check_faults(runner):
     if not isinstance(image, str):
         faults.append('it needs "image", a directory')
     else:
-        there = {
-            "rootfs": Path(image, "rootfs").is_dir(),
-            "config.json": Path(image, "config.json").is_file(),
-        }
-        faults += [f'"image" has no {name}' for name, held in there.items() if not held]
+        held = checkimage.directories(image) or [Path(image)]  # the one unpacked image, or those it holds
+        if not any((one / "rootfs").is_dir() and (one / "config.json").is_file() for one in held):
+            there = {
+                "rootfs": Path(image, "rootfs").is_dir(),
+                "config.json": Path(image, "config.json").is_file(),
+            }
+            faults += [f'"image" has no {name}' for name, held in there.items() if not held]
     ref = check.get("image_ref")
     if ref and not (isinstance(ref, str) and IMAGE_REF.fullmatch(ref)):
         faults.append('"image_ref" does not name an image by its digest, as name@sha256:…')
@@ -83,9 +87,15 @@ def check_faults(runner):
 
 
 def settings(context):
+    """The runner's "check", its "image" the one unpacked image that serves this run's workload (flow/checkimage.py)
+    and its "image_ref" that workload's."""
     if faults := check_faults(context.runner):
         raise Stop("check_not_configured", 'reading the runner\'s "check"', "; ".join(faults))
-    return context.runner["check"]
+    check = context.runner["check"]
+    if held := checkimage.held_to(context):
+        directory, _ = checkimage.choose(check["image"], held["image_ref"], held["aiter"])
+        check = check | {"image": str(directory), "image_ref": held["image_ref"]}
+    return check
 
 
 def command_of(check, *words):
@@ -108,6 +118,17 @@ def hold_the_sandbox(check, out):
     if done.returncode or not record.is_file() or state.read_json(record).get("passed") is not True:
         said = (done.stdout + done.stderr).strip()[-1500:]
         raise Stop("boundary_failed", "testing the sandbox's boundary", said)
+
+
+def hold_the_guard_list(check):
+    """Stop unless the guard list takes the files of both checks that run without a card."""
+    for program in ("verify.py", "native_check.py"):
+        done = subprocess.run(
+            command_of(check, program, "--help"), capture_output=True, text=True, timeout=600
+        )
+        if done.returncode:
+            said = (done.stderr or done.stdout).strip()[-1500:]
+            raise Stop("guard_changed", "checking the guard list", said)
 
 
 def hold_the_measurement(check):

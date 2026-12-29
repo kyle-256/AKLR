@@ -1,14 +1,18 @@
 """① All of a sample that needs no machine: the plan from the tree's recipe, the kept sample that already is what is
 asked for, and the dependency preflight (discover.new_sample.prepare). The number of cards of a run is its sample's:
-it is what the later stages ask a machine for, and a configuration that says another stops here."""
+it is what the later stages ask a machine for, and a configuration that says another stops here. So does a run that
+could only fail later for want of something of the runner's: the image the checks run in (flow/checkimage.py), the
+programs behind the guard list, the agents' client or a model to ask."""
 
+import os
+import shutil
 from pathlib import Path
 
-from discover import intake, new_sample, provider, registry
-from discover.flow import state
+from discover import endpoint, intake, new_sample, provider, registry
+from discover.flow import checkimage, state
 from discover.flow.interface import Done, Stage, Stop
 from discover.flow.stages.card import AROUND_S, SECONDS
-from discover.flow.stages.patch import check_faults
+from discover.flow.stages.patch import check_faults, hold_the_guard_list
 
 
 def kept_cards(entry):
@@ -44,6 +48,22 @@ def cards_of_the_run(config, cards):
     return cards
 
 
+def served_commit(entry):
+    """The commit of AITER a kept sample was served on; None for a stand-in's, which records none."""
+    return (entry.get("aiter_served") or {}).get("commit")
+
+
+def agents_at_hand(environ):
+    """Stops where no agent could be asked: whether the client and the variables are there, and nothing of them."""
+    missing = [] if shutil.which("claude") else ["the agents' client, claude, is not on PATH"]
+    url, key, _ = endpoint.credentials(environ)
+    if not (environ.get("DISCOVER_MODEL_SOCKET") or (url and key)):
+        names = "ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY (or MODEL_BASE_URL and MODEL_API_KEY)"
+        missing.append(f"no model: set {names}, or DISCOVER_MODEL_SOCKET")
+    if missing:
+        raise Stop("no_agents", "looking for the agents' client and a model", "; ".join(missing))
+
+
 def connected(runner):
     """Stops where ⑥ or ⑧ would have nothing to run on: said before any model or machine is asked for."""
     if faults := check_faults(runner):
@@ -56,12 +76,22 @@ def connected(runner):
         raise Stop("card_time_too_short", "reading the runner's limits", why)
 
 
+def held_image(context, entry):
+    """What holding the check's image to a kept sample says of it; nothing in a rehearsal, whose image is a stand-in."""
+    if context.rehearsal:
+        return {}
+    return checkimage.hold(context.runner["check"], entry["image"], served_commit(entry))
+
+
 class Preflight(Stage):
     name, label = "preflight", "①"
 
     def run(self, context, out):
         if not context.rehearsal:
             connected(context.runner)
+            # ⑥ asks the guard list again before it starts anything: this only says it early
+            hold_the_guard_list(context.runner["check"])
+            agents_at_hand(os.environ)
         config = context.config
         try:
             if config["sample"] != "new":
@@ -77,7 +107,9 @@ class Preflight(Stage):
                 if not context.rehearsal:
                     hold_the_machine_to(context.runner, found["image"])
                 state.write_json(out / "chosen.json", {"sample": found["id"]})
-                return Done({"chosen": "chosen.json"}, {"reused": True, "sample": found["id"], "gpus": cards})
+                facts = {"reused": True, "sample": found["id"], "gpus": cards}
+                facts |= held_image(context, found)
+                return Done({"chosen": "chosen.json"}, facts)
             prepared = new_sample.prepare(context.target(), context.runner_file, out, context.samples)
         except new_sample.Stop as stop:
             raise Stop(stop.stage.removeprefix("new sample: "), "preflight", stop.why) from stop
@@ -93,6 +125,7 @@ class Preflight(Stage):
                 "sample": entry["id"],
                 "gpus": cards_of_the_run(config, kept_cards(entry)),
             }
+            facts |= held_image(context, entry)
         else:
             limits = plan["limits_s"]
             facts = {
@@ -101,4 +134,10 @@ class Preflight(Stage):
                 "gpus": cards_of_the_run(config, plan["gpus"]),
                 "machine_seconds": limits["capture"],
             }
+            if not context.rehearsal:
+                # the sample is not there yet: a recipe that asks for the tree's AITER says which, the image's
+                # own does not
+                stacked = plan["aiter_stack"] == "stack"
+                commit = registry.stack_commit(context.runner["tree"]) if stacked else None
+                facts |= checkimage.hold(context.runner["check"], plan["image"], commit)
         return Done({"plan": "new/plan.json"}, facts)

@@ -22,13 +22,21 @@ command runs as root. Only SGLang calls can be checked without a card today.
 
 - The `claude` client is on `PATH`: every agent is one run of it in a sandbox.
 - The model is named by `MODEL_BASE_URL` and `MODEL_API_KEY` (or `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`).
-- `IMAGE` is unpacked beforehand; the chain stops at once where it holds no `rootfs/` or `config.json`:
+- `IMAGE` is unpacked beforehand; the chain stops at once where it holds no `rootfs/` or `config.json`. `REF` names
+  the image by its digest, `name@sha256:…`, and `manifest.json` has to be that manifest byte for byte: a run of the
+  whole flow (`discover.flow`) takes the directory for a workload only by it.
 
   ```bash
   mkdir -p IMAGE/rootfs
   crane export REF - | tar -x -C IMAGE/rootfs
   crane config REF > IMAGE/config.json
+  crane manifest REF > IMAGE/manifest.json
   ```
+
+  The flow's `check.image` may also name a directory that holds several of these. It takes the one unpacked from the
+  workload's image whose installed AITER is the one the workload is served on, and stops at ① where none is. An image
+  into which another AITER was installed keeps the first `manifest.json`; its `config.json` names that AITER in
+  `AITER_COMMIT`.
 
 - Where the sample's server ran the image's own AITER, add `--aiter-stack image`; the gate of the evidence pack
   refuses the sample without it.

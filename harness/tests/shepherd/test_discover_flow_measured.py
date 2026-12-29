@@ -146,6 +146,19 @@ def test_the_machine_is_told_which_kernels_ended_an_earlier_measurement(tmp_path
     assert json.loads(told.read_text()) == [[NAME, NAME.rsplit("/", 2)[-2]]]
 
 
+def test_the_machine_is_told_the_workload_s_image_where_the_runner_names_none(tmp_path):
+    prepared = Run(tmp_path)
+    (tmp_path / "says.json").write_text(json.dumps({"files": {}, "links": {}}))
+    out = tmp_path / "out"
+    out.mkdir()
+    context = prepared.context(out)
+    held = {"check_image_ref": IMAGE, "check_aiter": "1" * 40}
+    context.runner["check"], context.places = {}, {"preflight": None}
+    context.record = lambda name: ({"candidates": [ITEM], "facts": held}, None)
+    Card().run(context, out, [ITEM])
+    assert json.loads((out / "job/job.json").read_text())["image_ref"] == IMAGE
+
+
 def measured_file(rows=((0, NUMBERS),), **top):
     said = json.loads(json.dumps(FROZEN)) | top
     for index, numbers in rows:
