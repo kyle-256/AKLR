@@ -17,6 +17,7 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "automations/shepherd/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from discover.demo import __main__ as demo  # noqa: E402
+from discover.flow import engine  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     bool(demo.missing()), reason=f"the rehearsal cannot run here: {demo.missing()}"
@@ -530,12 +531,21 @@ def test_what_a_resumed_run_refuses(done, tmp_path):
     patch.write_bytes(held + b"+# added by hand\n")
     assert "changed since it was written" in rehearse(place, "--resume", ends=2).stderr
     patch.write_bytes(held)
-    record = place / "run/09-compare/attempt-1/stage.json"
-    said = json.loads(record.read_text())
-    record.write_text(json.dumps(said | {"programs": "0" * 64}))
-    assert "programs changed since these stages ran: compare" in rehearse(place, "--resume", ends=2).stderr
+    for name in ("05-patch", "09-compare"):
+        record = place / f"run/{name}/attempt-1/stage.json"
+        record.write_text(json.dumps(json.loads(record.read_text()) | {"programs": "0" * 64}))
+    refused = rehearse(place, "--resume", ends=2).stderr
+    assert "programs changed since these stages ran: patch, compare" in refused
     rehearse(place, "--resume", "--allow-new-programs")
-    assert report(place)["earlier_programs"] == ["compare"]
+    # what costs a model or a machine is kept and said to be of earlier programs; what costs neither is done again
+    assert report(place)["earlier_programs"] == ["patch"]
+    assert [(place / f"run/{name}/attempt-2").exists() for name in ("05-patch", "09-compare")] == [
+        False,
+        True,
+    ]
+    written = (place / "run/report.md").read_text()
+    again = f"- ⑨ compare of {KEPT}, {GAINLESS}: {engine.OUTGROWN}"
+    assert f"Done again without being asked for:\n\n{again}\n" in written
     assert [entry["what"] for entry in report(place)["interventions"]] == ["resume"]
     # another configuration is another run
     (tmp_path / "other").mkdir()
