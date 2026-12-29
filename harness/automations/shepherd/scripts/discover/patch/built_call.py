@@ -4,12 +4,24 @@ It is believed only if the engine's own function, run on what it built with no p
 operator the profiler recorded, with the recorded shapes, dtypes and strides, and along the sampled path: the
 engine functions between the call site and one of those operators are those of the sampled stack. Only what the
 engine's own code issues counts, so a build cannot issue the operators itself.
+
+An object of the engine's classes that ``build()`` made is also held to its constructor: what ``__init__`` sets on
+every way through it and the object lacks is found. A call that fails reading such an attribute, or one a stand-in
+of ``build()``'s lacks and the engine's own object has, says nothing of who reads it.
 """
 
+import ast
+import collections
 import importlib.util
+import inspect
 import os
+import re
 import sys
+import textwrap
 import traceback
+import typing
+from pathlib import Path
+from types import SimpleNamespace
 
 # libraries whose frames stand between an operator and the code that asked for it
 BETWEEN = ("torch", "triton", "einops")
@@ -138,6 +150,254 @@ def calls_of(torch, source, device):
     if not isinstance(calls, list) or not calls:
         raise TypeError("build() returns a non-empty list of (args, kwargs)")
     return [(tuple(args), dict(kwargs)) for args, kwargs in calls]
+
+
+def of_engine(cls):
+    return f"{cls.__module__.replace('.', '/')}/".startswith(ENGINE)
+
+
+def may_return(node):
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return False
+    return isinstance(node, ast.Return) or any(may_return(child) for child in ast.iter_child_nodes(node))
+
+
+def always_set(body, me):
+    """({attribute: line} that ``body`` sets on ``me`` whichever way it goes, whether it calls a base's __init__)."""
+    sets, chains = {}, False
+
+    def every(ways):
+        """What all of ``ways`` set, those left out that end by raising: no object comes of them."""
+        nonlocal chains
+        ways = [always_set(way, me) for way in ways if not (way and isinstance(way[-1], ast.Raise))]
+        if ways:
+            chains = chains or all(chained for _, chained in ways)
+            for name, line in ways[0][0].items():
+                if all(name in other for other, _ in ways):
+                    sets.setdefault(name, line)
+
+    for node in body:
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                for one in ast.walk(target):
+                    if isinstance(one, ast.Attribute) and isinstance(one.ctx, ast.Store):
+                        if isinstance(one.value, ast.Name) and one.value.id == me:
+                            sets.setdefault(one.attr, node.lineno)
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            func, given = node.value.func, node.value.args
+            if isinstance(func, ast.Attribute) and func.attr == "__init__":
+                chains = True
+            elif isinstance(func, ast.Attribute) and func.attr.startswith(("register_", "add_module")):
+                if isinstance(func.value, ast.Name) and func.value.id == me:
+                    if given and isinstance(given[0], ast.Constant) and isinstance(given[0].value, str):
+                        sets.setdefault(given[0].value, node.lineno)
+        elif isinstance(node, ast.With):
+            every([node.body])
+        elif isinstance(node, ast.If) and node.orelse:
+            every([node.body, node.orelse])
+        elif isinstance(node, ast.Try):
+            every([node.body + node.orelse, *(handler.body for handler in node.handlers)])
+            every([node.finalbody])
+        if may_return(node):
+            break  # what follows may not run
+    return sets, chains
+
+
+def constructed(cls):
+    """{attribute: "file:line"} that the engine's constructors of ``cls`` set on every way through them."""
+    found = {}
+    for base in cls.__mro__:
+        init = vars(base).get("__init__")
+        if init is None:
+            continue
+        if not of_engine(base):
+            break
+        try:
+            lines, start = inspect.getsourcelines(init)
+            function = ast.parse(textwrap.dedent("".join(lines))).body[0]
+            me = function.args.args[0].arg
+            path = base.__module__.replace(".", "/")
+            path += "/__init__.py" if inspect.getsourcefile(init).endswith("__init__.py") else ".py"
+        except (OSError, TypeError, SyntaxError, IndexError, AttributeError):
+            break  # no source to read: a generated or a compiled constructor
+        sets, chains = always_set(function.body, me)
+        for name, line in sets.items():
+            if name.startswith("__") and not name.endswith("__"):
+                name = f"_{base.__name__.lstrip('_')}{name}"
+            found.setdefault(name, f"{path}:{start + line - 1}")
+        if not chains:
+            break
+    return found
+
+
+def holds(obj, name):
+    """Whether the object itself has ``name``, running nothing of it. A default on the class does not count."""
+    own = getattr(obj, "__dict__", {})
+    if name in own or any(name in own.get(store, {}) for store in ("_parameters", "_buffers", "_modules")):
+        return True
+    on_class = inspect.getattr_static(type(obj), name, None)
+    if inspect.ismemberdescriptor(on_class):
+        return hasattr(obj, name)
+    return hasattr(type(on_class), "__set__")  # a property keeps it under a name of its own
+
+
+def reached(calls):
+    """(object, where it is, how deep) for the arguments of ``calls`` and what they hold, each object once and the
+    arguments themselves first, at depth 1."""
+    queue = collections.deque()
+    for args, kwargs in calls:
+        queue.extend((held, f"args[{i}]", 1) for i, held in enumerate(args))
+        queue.extend((held, f"kwargs[{name!r}]", 1) for name, held in kwargs.items())
+    seen = set()
+    while queue:
+        value, on, depth = queue.popleft()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        yield value, on, depth
+        if depth >= 6:
+            continue
+        if isinstance(value, (tuple, list)):
+            queue.extend((held, f"{on}[{i}]", depth + 1) for i, held in enumerate(value))
+        elif isinstance(value, dict):
+            queue.extend((held, f"{on}[{key!r}]", depth + 1) for key, held in value.items())
+        elif of_engine(type(value)) or isinstance(value, SimpleNamespace):
+            fields = list(getattr(value, "__dict__", {}).items())
+            fields += [(f, getattr(value, f, None)) for f in getattr(type(value), "__struct_fields__", ())]
+            queue.extend((held, f"{on}.{name}", depth + 1) for name, held in fields)
+
+
+def lacking(calls):
+    """[{"on", "class", "attribute", "set_at", "direct"}]: what the engine's constructors set and an object of the
+    engine's classes among the arguments of ``calls``, or held by one, does not hold. "direct" says it is an argument."""
+    found = []
+    for value, on, depth in reached(calls):
+        cls = type(value)
+        if of_engine(cls) and not isinstance(value, (tuple, list, dict)):
+            name = f"{cls.__module__}.{cls.__qualname__}"
+            found.extend(
+                {"on": on, "class": name, "attribute": attribute, "set_at": at, "direct": depth == 1}
+                for attribute, at in constructed(cls).items()
+                if not holds(value, attribute)
+            )
+    return found
+
+
+def declared(function, on):
+    """The engine class the signature of ``function`` declares for the argument at ``on``, or None."""
+    function = inspect.unwrap(function)
+    parameters = inspect.signature(function).parameters
+    if at := re.fullmatch(r"args\[(\d+)\]", on):
+        name = next(iter(list(parameters)[int(at[1]) :]), None)
+    else:
+        name = at[1] if (at := re.fullmatch(r"kwargs\['(\w+)'\]", on)) else None
+    if name not in parameters:
+        return None
+    annotation = parameters[name].annotation
+    if isinstance(annotation, str):  # as written: each name of it that the module holds
+        found = [function.__globals__.get(word) for word in re.findall(r"\w+", annotation)]
+    else:
+        found = [annotation, *typing.get_args(annotation)]
+    return next((c for c in found if isinstance(c, type) and of_engine(c)), None)
+
+
+def class_names(cls):
+    """What the engine's classes among ``cls`` and its bases declare, or set on an object of theirs."""
+    names = set()
+    for base in cls.__mro__:
+        if not of_engine(base):
+            continue
+        names |= set(vars(base)) | set(vars(base).get("__annotations__", {}))
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(base)))
+        except (OSError, TypeError, SyntaxError):
+            continue
+        names |= {
+            node.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+            if isinstance(node.value, ast.Name) and node.value.id == "self"
+        }
+    return names
+
+
+def written(name, attached):
+    """Where the engine's source sets ``name`` on an object or declares it in a class, as "file:line"; None where it
+    does neither. ``attached``: only what is set on another object than the one whose method sets it."""
+    for prefix in ENGINE:
+        spec = importlib.util.find_spec(prefix.rstrip("/"))
+        for root in (spec.submodule_search_locations or []) if spec else []:
+            for path in sorted(Path(root).rglob("*.py")):
+                text = path.read_text(errors="replace")
+                if name not in text:
+                    continue
+                try:
+                    tree = ast.parse(text)
+                except SyntaxError:
+                    continue
+                for node in ast.walk(tree):
+                    line = None
+                    if (
+                        isinstance(node, ast.Attribute)
+                        and node.attr == name
+                        and isinstance(node.ctx, ast.Store)
+                    ):
+                        own = isinstance(node.value, ast.Name) and node.value.id == "self"
+                        line = None if attached and own else node.lineno
+                    elif isinstance(node, ast.ClassDef) and not attached:
+                        line = next((item.lineno for item in node.body if name in declares(item)), None)
+                    if line:
+                        return f"{prefix}{path.relative_to(root).as_posix()}:{line}"
+    return None
+
+
+def declares(item):
+    """The names a statement of a class body declares."""
+    if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+        return {item.name}
+    targets = item.targets if isinstance(item, ast.Assign) else [getattr(item, "target", None)]
+    return {target.id for target in targets if isinstance(target, ast.Name)}
+
+
+def lacking_of(torch, source, device):
+    """``lacking`` of a fresh build; [] where there is none to look at, which ``check`` says."""
+    try:
+        return lacking(calls_of(torch, source, device))
+    except (Exception, SystemExit):  # noqa: BLE001
+        return []
+
+
+def read_of_stand_in(error, function):
+    """What a stand-in of build()'s was read for and lacked, said in a few words, where the engine's own has it: the
+    class ``function`` declares for that argument, or the engine's source. None where neither has it, or where the
+    object is none that build() made."""
+    obj, name = getattr(error, "obj", None), getattr(error, "name", None)
+    if not (isinstance(error, AttributeError) and isinstance(obj, SimpleNamespace) and name):
+        return None
+    calls = getattr(error, "built_calls", [])
+    on = next((on for value, on, _ in reached(calls) if value is obj), None)
+    if on is None:
+        return None
+    cls = declared(function, on)
+    if cls is not None and name in class_names(cls):
+        return f"{name} of the stand-in at {on}, which {cls.__qualname__} has"
+    if where := written(name, attached=cls is not None):
+        return f"{name} of the stand-in at {on}, which the engine has at {where}"
+    return None
+
+
+def read_of_lacking(error, found):
+    """Which of ``found`` was being read when ``error`` was raised, said in a few words; None where none was."""
+    if not isinstance(error, AttributeError):
+        return None
+    name, obj = getattr(error, "name", None), getattr(error, "obj", None)
+    kind = None if obj is None else type(obj).__name__
+    if said := re.fullmatch(r"'(\w+)' object has no attribute '(\w+)'", str(error)):
+        name, kind = name or said[2], kind or said[1]
+    for one in found:
+        if one["attribute"] == name and one["class"].rsplit(".", 1)[-1] == kind:
+            return f"{one['class']}.{name}, which its __init__ sets at {one['set_at']}"
+    return None
 
 
 def address_fake_tensors(torch):

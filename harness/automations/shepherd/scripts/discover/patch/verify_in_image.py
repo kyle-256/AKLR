@@ -474,10 +474,11 @@ def built_outcome(function, device):
     """``outcome`` of a built call: every call of a fresh build."""
     import torch
 
-    returned = []
+    returned, calls = [], []
     PER_CALL.clear()
     try:
-        for args, kwargs in built_call.calls_of(torch, case["builder"], device):
+        calls = built_call.calls_of(torch, case["builder"], device)
+        for args, kwargs in calls:
             args, kwargs = built_call.probed(case.get("probe") or {}, args, kwargs, UNSET)
             before = len(RECORDS)
             try:
@@ -488,6 +489,7 @@ def built_outcome(function, device):
     except SystemExit:
         raise
     except BaseException as e:  # noqa: BLE001
+        e.built_calls = calls  # what was built for the run that raised
         return {"raised": type(e).__name__, "said": str(e)[:200]}, e
 
 
@@ -823,6 +825,7 @@ def main():
         record(method)
 
     server_config = publish_server(case.get("server"))
+    left_out = []  # what the constructors of the engine's classes set and build() did not
     if case.get("builder"):
         # before any hook is installed: what the engine's own function does with what was built
         records_of_args = [a["seen"] for a in case["args"] if a.get("seen")]
@@ -840,6 +843,7 @@ def main():
                 device,
                 (case.get("native") or {}).get("chains") or [],
             )
+            left_out = built_call.lacking_of(torch, case["builder"], device)
         if problem or case.get("build_only"):
             why = f"the built call does not stand: {problem['why_not']}" if problem else "built"
             say(
@@ -848,6 +852,7 @@ def main():
                     "why": built_call.kept(why),
                     "built": not problem,
                     "build": problem,
+                    "lacking": left_out,
                     "target": target,
                     "server_config": server_config,
                 }
@@ -1044,6 +1049,7 @@ def main():
     if case.get("builder"):
         facts |= {
             "built": True,
+            "lacking": left_out,
             "calls": len(per_call),
             "variants_tried": False,
             "calls_that_never_ask": [
@@ -1067,6 +1073,9 @@ def main():
             "value_read": value_read(error),
             "reader": reader_of(error),
         }
+        read = built_call.read_of_lacking(error, left_out) or built_call.read_of_stand_in(error, original)
+        if read:
+            facts["raised"]["built_incomplete"] = read
     say(facts)
 
 

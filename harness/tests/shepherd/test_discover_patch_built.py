@@ -1,6 +1,8 @@
 """A built call is held to what the profiler recorded: each operand as the operator got it, also where that is the
 transpose of the argument the handoff keeps."""
 
+import argparse
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -253,3 +255,309 @@ def test_a_baseline_that_runs_the_composite_runs_what_the_card_ran_inside(compos
     assert said["status"] == status, said
     if not composite:
         assert said["why"] == "the Baseline does not run aten::copy_, aten::gt"
+
+
+THEIRS = """
+class Thing:
+    def __init__(self):
+        self.theirs = 1
+"""
+BACKEND_ENGINE = """
+import torch
+from theirs import Thing
+
+
+class Base:
+    def __init__(self, runner=None):
+        self.runner = runner
+
+
+class Backend(Base):
+    needs: bool = False
+
+    def __init__(self, runner=None):
+        super().__init__(runner)
+        self.table, self.topk = None, 4
+        self.needs = True
+        self.shared = None
+        if runner:
+            self.only_with_a_runner = 1
+        if runner:
+            self.either = 1
+            self.on_one_side = 1
+        else:
+            self.either = 2
+        if runner is False:
+            raise ValueError(runner)
+        else:
+            self.not_refused = 1
+        try:
+            self.tried = int(runner)
+        except TypeError:
+            self.tried = 0
+
+        def later():
+            return 1
+
+        if runner == 0:
+            return
+        self.after_a_return = 1
+
+    def method(self):
+        self.outside_the_constructor = 1
+
+
+class Alone(Base):
+    def __init__(self):
+        self.own = 1
+
+
+class Layer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("table", None)
+        self.scale = 1
+
+
+class Wrapped(Thing):
+    def __init__(self):
+        super().__init__()
+        self.mine = 1
+
+
+class Kept:
+    @property
+    def width(self):
+        return self._width
+
+    @width.setter
+    def width(self, value):
+        self._width = value
+
+    def __init__(self):
+        self.width = 1
+"""
+SET_ALWAYS = {"table", "topk", "needs", "shared", "either", "not_refused", "tried", "runner"}
+
+
+@pytest.fixture
+def backend(tmp_path, monkeypatch):
+    package = tmp_path / "toyengine"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "backend.py").write_text(BACKEND_ENGINE)
+    (tmp_path / "theirs.py").write_text(THEIRS)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(built_call, "ENGINE", ("toyengine/",))
+    for name in ("toyengine", "toyengine.backend", "theirs"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    from toyengine import backend
+
+    return backend
+
+
+def test_what_a_constructor_sets_on_every_way_through_it(backend):
+    found = built_call.constructed(backend.Backend)
+    assert set(found) == SET_ALWAYS
+    line = 1 + BACKEND_ENGINE.splitlines().index("        self.shared = None")
+    assert found["shared"] == f"toyengine/backend.py:{line}"
+    # a constructor that calls no other leaves what the other sets
+    assert set(built_call.constructed(backend.Alone)) == {"own"}
+    assert set(built_call.constructed(backend.Layer)) == {"table", "scale"}
+    # what a class of no engine's sets is not the engine's to ask for
+    assert set(built_call.constructed(backend.Wrapped)) == {"mine"}
+
+
+def test_a_built_object_of_the_engine_s_is_held_to_its_constructor(backend):
+    made = object.__new__(backend.Backend)
+    made.table, made.topk = None, 4
+    layer = object.__new__(backend.Layer)
+    torch.nn.Module.__init__(layer)
+    layer.register_buffer("table", torch.zeros(1))
+    kept = object.__new__(backend.Kept)
+    other = SimpleNamespace(held=[{"layer": layer}], kept=kept)
+    found = built_call.lacking([((made, other), {"again": made})])
+    # the default on the class is not the value the constructor gives, and an object is looked at once
+    assert {(f["on"], f["attribute"], f["direct"]) for f in found} == {
+        *(("args[0]", name, True) for name in SET_ALWAYS - {"table", "topk"}),
+        ("args[1].held[0]['layer']", "scale", False),
+    }
+    assert {f["class"] for f in found} == {"toyengine.backend.Backend", "toyengine.backend.Layer"}
+    # an argument is an argument, also where an earlier one holds it
+    (again,) = built_call.lacking([((other, layer), {})])
+    assert (again["on"], again["direct"]) == ("args[1]", True)
+    (named,) = built_call.lacking([((), {"layer": layer})])
+    assert (named["on"], named["direct"]) == ("kwargs['layer']", True)
+
+
+def test_only_reading_what_the_build_lacks_is_told_apart(backend):
+    made = object.__new__(backend.Backend)
+    found = built_call.lacking([((made,), {})])
+
+    def read(name):
+        try:
+            getattr(made, name)
+        except AttributeError as e:
+            return built_call.read_of_lacking(e, found)
+
+    assert read("shared").startswith(
+        "toyengine.backend.Backend.shared, which its __init__ sets at toyengine/"
+    )
+    # what the engine's object does not have either is whoever reads it
+    assert read("nothing_of_the_engines") is None and read("on_one_side") is None
+    said = AttributeError("'Backend' object has no attribute 'shared'")
+    assert built_call.read_of_lacking(said, found) == read("shared")
+    assert (
+        built_call.read_of_lacking(AttributeError("'Other' object has no attribute 'shared'"), found) is None
+    )
+    assert built_call.read_of_lacking(KeyError("shared"), found) is None
+
+
+STAND_INS = """
+class Batch:
+    declared: int = 0
+
+    def __init__(self):
+        self.ids = None
+
+
+class Unrelated:
+    elsewhere: int = 0
+
+    def __init__(self):
+        self.of_its_own = 1
+
+
+def attach(batch):
+    batch.attached = 1
+
+
+def forward(x, batch: "Batch", other):
+    return x
+"""
+
+
+@pytest.mark.parametrize(
+    ("argument", "field", "said"),
+    [
+        (1, "ids", "which Batch has"),
+        (1, "declared", "which Batch has"),
+        (1, "attached", "which the engine has at toyengine/batch.py:"),
+        # what only another class has of its own is not the batch's: a route that reads it there is wrong
+        (1, "of_its_own", None),
+        (1, "elsewhere", None),
+        (1, "invented", None),
+        # an argument the signature declares nothing for may be any class of the engine's
+        (2, "of_its_own", "which the engine has at toyengine/batch.py:"),
+        (2, "elsewhere", "which the engine has at toyengine/batch.py:"),
+        (2, "invented", None),
+    ],
+)
+def test_a_field_a_stand_in_lacks_is_the_patch_s_only_where_the_engine_has_none(
+    tmp_path, monkeypatch, argument, field, said
+):
+    package = tmp_path / "toyengine"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "batch.py").write_text(STAND_INS)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(built_call, "ENGINE", ("toyengine/", "not_installed/"))
+    for name in ("toyengine", "toyengine.batch"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    from toyengine import batch
+
+    args = (1, SimpleNamespace(), SimpleNamespace())
+
+    def read(value):
+        try:
+            getattr(value, field)
+        except AttributeError as e:
+            e.built_calls = [(args, {})]
+            return built_call.read_of_stand_in(e, batch.forward)
+
+    found = read(args[argument])
+    assert found is None if said is None else f"{field} of the stand-in at args[{argument}], {said}" in found
+    # the same where the argument is passed by its name
+    if argument == 1 and said:
+
+        def by_name():
+            try:
+                getattr(args[1], field)
+            except AttributeError as e:
+                e.built_calls = [((args[0],), {"batch": args[1]})]
+                return built_call.read_of_stand_in(e, batch.forward)
+
+        assert f"{field} of the stand-in at kwargs['batch'], {said}" in by_name()
+    # a namespace the code under check made itself is none of the build's
+    assert read(SimpleNamespace()) is None
+    assert built_call.read_of_stand_in(KeyError(field), batch.forward) is None
+
+
+def left(*names, direct=True):
+    said = {"on": "args[0]", "class": "e.Backend", "set_at": "e.py:3", "direct": direct}
+    return [said | {"attribute": n} for n in names]
+
+
+@pytest.mark.parametrize(
+    ("checks", "kept", "lacking"),
+    [
+        ([(True, left("a")), (True, [])], 2, None),
+        ([(True, left("a", "b")), (True, left("a")), (True, left("a", "b"))], 2, left("a")),
+        # one that stands is not given up for later ones that do not
+        ([(True, left("a")), (False, left("a")), (False, [])], 1, left("a")),
+        ([(False, []), (False, []), (False, [])], None, None),
+        # what an argument holds lacks sends nothing back: it is recorded
+        ([(True, left("deep", direct=False))], 1, left("deep", direct=False)),
+        (
+            [(True, left("a") + left("deep", direct=False)), (True, left("deep", direct=False))],
+            2,
+            left("deep", direct=False),
+        ),
+    ],
+    ids=["completed", "never completed", "broken by completing", "never stands", "only held", "both"],
+)
+def test_a_build_that_lacks_what_a_constructor_sets_goes_back_to_its_builder(
+    tmp_path, monkeypatch, checks, kept, lacking
+):
+    given, todo, stage = [], list(checks), SimpleNamespace(root=tmp_path, work=tmp_path)
+    stage.add_tool = stage.add_input = lambda *a: None
+    stage.remove = lambda: None
+
+    def run_agents(stage_, prompts, *args, **options):
+        given.append({n: dict(files) for n, files in options["given"].items()})
+        record = {"answer": b"", "exit": 0, "seconds": 1, "models": [], "outside": []}
+        return {n: dict(record) for n in prompts}
+
+    def check(*args, **options):
+        built, left_out = todo.pop(0)
+        why = "built" if built else "the built call does not stand: x"
+        return {"why": why, "built": built, "build": None, "lacking": left_out, "log": ["of the check"]}
+
+    monkeypatch.setattr(calls.sandbox, "Stage", lambda: stage)
+    monkeypatch.setattr(calls.agents, "startup_fault", lambda *a: None)
+    monkeypatch.setattr(calls.agents, "run_agents", run_agents)
+    monkeypatch.setattr(calls.agents, "left_by", lambda directory, name: directory.name.encode())
+    monkeypatch.setattr(calls.verify, "check", check)
+    monkeypatch.setattr(calls.write, "taking", lambda repo: {})
+    budget = SimpleNamespace(keep=lambda path: None, report=dict)
+    monkeypatch.setattr(calls.endpoint, "credentials", lambda environment: ("u", "k", False))
+    monkeypatch.setattr(calls.endpoint.Budget, "of", lambda: budget)
+    server = argparse.Namespace(shutdown=lambda: None)
+    monkeypatch.setattr(calls.endpoint, "start_endpoint", lambda *a: server)
+    monkeypatch.setattr(calls, "asked", lambda case: {})
+    (tmp_path / "targets/q").mkdir(parents=True)
+    (tmp_path / "targets/q/case.json").write_text("{}")
+    words = ["--repo", "r", "--base", "b", "--engine-source", "e", "--image", "i", "--only", "q"]
+    calls.main([*words, "--targets", str(tmp_path / "targets"), "--out", str(tmp_path / "out")])
+    (row,) = json.loads((tmp_path / "out/builds.json").read_text())["rows"]
+    assert row["built"] is (kept is not None) and row.get("lacking") == lacking
+    built = tmp_path / "out/q/build.py"
+    assert (built.read_text() if built.is_file() else None) == (kept and f"q-try{kept}")
+    assert len(given) == len(checks) and not todo
+    if checks[0][0] and len(checks) > 1:
+        told = json.loads(given[1]["q-try2"]["problem.json"])
+        # what an argument lacks and where it is set, and nothing that the check printed
+        needed = [{"on": "args[0]", "class": "e.Backend", "set_at": "e.py:3", "attribute": "a"}]
+        assert told["why"] == calls.UNFINISHED and "log" not in told
+        assert [one for one in told["lacking"] if one["attribute"] == "a"] == needed
+        assert all(one["attribute"] != "deep" for one in told["lacking"])
