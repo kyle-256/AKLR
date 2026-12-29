@@ -671,7 +671,15 @@ def test_candidates_run_as_ranked_and_only_while_the_jobs_time_lasts(tmp_path, m
     job = {"goal": {"repeats": 2}, "order": ["c2", "c3", "c1"], "limit_s": 10000}
     job["candidates"] = {name: {"measure_plan": "x"} for name in ("c1", "c2", "c3")}
     made = a_machine(tmp_path, monkeypatch, job)
-    for name in ("install", "toolchain", "restore_built", "warm", "keep_built", "combined"):
+    for name in (
+        "install",
+        "toolchain",
+        "restore_built",
+        "warm",
+        "keep_built",
+        "combined",
+        "hold_to_the_card",
+    ):
         monkeypatch.setattr(made, name, lambda *_: None)
     # three card servers at 150 s, four runs without and with it at 600 s, and the measurement of its entries
     assert made.needs({"measure_plan": "x"}) == 3450 and made.needs({"patch": "p"}) == 2850
@@ -817,6 +825,126 @@ def test_nothing_of_gits_variables_is_left_to_what_is_shut_in():
     }
     kept = machine.shut.environment(env)
     assert not [name for name in kept if name.startswith("GIT_CONFIG")] and kept["GIT_DIR"] == "/d"
+
+
+# a card check that passes until its count of calls reaches the one it is told to fail at, and from then on
+CHECK = """import pathlib, sys
+calls = pathlib.Path(sys.argv[1])
+with calls.open("a") as held:
+    held.write(sys.argv[3] + "\\n")
+if len(calls.read_text().split()) >= int(sys.argv[2]):
+    raise SystemExit("the product of two matrices differs from the host's")
+"""
+
+
+@pytest.mark.parametrize(
+    ("fails_at", "ran", "records"),
+    [
+        (9, ["c1", "c2", "c3"], {"c1": None, "c2": None, "c3": None}),
+        (1, [], {}),
+        (3, ["c1", "c2"], {"c1": False, "c2": True}),
+        (4, ["c1", "c2", "c3"], {"c1": False, "c2": False, "c3": True}),
+    ],
+    ids=["right throughout", "broken from the start", "broke at the second", "broke at the last"],
+)
+def test_the_card_is_checked_between_candidates(tmp_path, monkeypatch, fails_at, ran, records):
+    (tmp_path / "check.py").write_text(CHECK)
+    calls = tmp_path / "calls"
+    programs = {"check": [sys.executable, str(tmp_path / "check.py"), str(calls), str(fails_at)], "homes": []}
+    job = {"goal": {"repeats": 2}, "order": ["c1", "c2", "c3"]}
+    job["candidates"] = {name: {"patch": "p"} for name in job["order"]}
+    made = a_machine(tmp_path, monkeypatch, job, programs)
+    for name in ("install", "toolchain", "restore_built", "warm", "keep_built", "combined", "as_sampled"):
+        monkeypatch.setattr(made, name, lambda *_: None)
+    monkeypatch.setattr(made, "resolve", lambda: {"weights": {"repo": "org/m"}})
+    monkeypatch.setattr(made, "snapshot", lambda _: tmp_path)
+    monkeypatch.setattr(made, "isolation", lambda _: True)
+    done = []
+
+    def candidate(item, files, weights, plan):
+        done.append(item)
+        machine.write(made.out / f"card/{item}.json", {"stand_in": True, "hit": {"served": True}})
+        machine.write(made.out / f"compare/{item}.json", {"outcome": "measured"})
+
+    monkeypatch.setattr(made, "candidate", candidate)
+    assert made.main() == 0
+    assert done == ran
+    found = {path.stem: json.loads(path.read_text()) for path in sorted((made.out / "card").glob("*.json"))}
+    assert {name: said.get("card_broke", {}).get("suspect") for name, said in found.items()} == records
+    stopped = made.out / "stopped.json"
+    if fails_at == 9:
+        assert not stopped.exists() and len(calls.read_text().split()) == 4
+    else:
+        said = json.loads(stopped.read_text())
+        assert said["card_broke"] is True and "differs from the host's" in said["why"], said
+        assert len(calls.read_text().split()) == fails_at  # nothing is run or checked after it
+    for name, suspect in records.items():
+        compared = json.loads((made.out / f"compare/{name}.json").read_text())
+        assert compared["outcome"] == ("unverified" if suspect else "measured")
+        assert ("error" in compared) is bool(suspect)
+    assert set(calls.read_text().split()) == {"cuda:0"}
+    shutil.rmtree(made.base)
+
+
+def test_a_card_a_measurement_found_broken_is_given_nothing_more(tmp_path, monkeypatch):
+    made = a_machine(tmp_path, monkeypatch, programs={})
+    (tmp_path / "sealed").mkdir()
+    rows = [{"schema": "a", "card_sound": False, "why": "crashed"}, {"schema": "b"}]
+    monkeypatch.setattr(made, "measure_entries", lambda *_: ({"aklr/x.json": ("0", tmp_path)}, rows))
+    monkeypatch.setattr(machine, "not_measured", lambda *_: {})
+    for name in ("card_of_schemas", "tree_with", "measure"):
+        monkeypatch.setattr(made, name, lambda *_: pytest.fail("the broken card was given more to run"))
+    made.begun, made.since = ["c0", "c1"], ["c1"]
+    machine.write(made.out / "card/c0.json", {"stand_in": True})
+    with pytest.raises(machine.CardBroke, match="the measurement of c1 found it so after a crash"):
+        made.candidate("c1", {"measure_plan": str(tmp_path / "sealed")}, tmp_path, {})
+    found = {name: json.loads((made.out / f"card/{name}.json").read_text()) for name in ("c0", "c1")}
+    assert [found[name]["card_broke"]["suspect"] for name in ("c0", "c1")] == [False, True]
+    # a crash after which the card was seen sound stops nothing: the candidate is recorded and the next one is taken up
+    rows[0] = {"schema": "a", "card_sound": True, "failed": "did_not_run"}
+    rows[1] |= {"failed": "not_measured"}
+    monkeypatch.setattr(made, "measure_entries", lambda *_: ({}, rows))
+    monkeypatch.setattr(machine, "why_not_accepted", lambda _: {"why": "none"})
+    assert made.candidate("c2", {"measure_plan": str(tmp_path / "sealed")}, tmp_path, {}) is None
+    assert "card_broke" not in json.loads((made.out / "card/c2.json").read_text())
+    made.hold_to_the_card({})
+    shutil.rmtree(made.base)
+
+
+def test_the_records_of_a_run_come_back_whatever_came_of_it(tmp_path, monkeypatch):
+    made = a_machine(tmp_path, monkeypatch, programs={"judge": [sys.executable, "-c", "raise SystemExit(3)"]})
+    held = made.work / "card-c1"
+    for name in ("A/facts.json", "A/shadow.json", "A/server.log", "A/calls.jsonl", "A/core.bin"):
+        (held / name).parent.mkdir(parents=True, exist_ok=True)
+        (held / name).write_text(name)
+    monkeypatch.setattr(made, "fresh", lambda: None)
+    monkeypatch.setattr(made, "shut", lambda words, *_: words)
+    monkeypatch.setattr(made, "shut_env", lambda: None)
+
+    def run(step, argv, seconds, cwd=None, env=None):
+        raise machine.Broke(f"{step} ended 1")
+
+    monkeypatch.setattr(made, "run", run)
+    with pytest.raises(machine.Broke, match="judge-c1 ended 1"):
+        made.run_plan("c1", tmp_path / "plan", tmp_path, ["q"])
+    back = made.out / "records/card-c1/A"
+    assert sorted(path.name for path in back.iterdir()) == [
+        "calls.jsonl",
+        "facts.json",
+        "server.log",
+        "shadow.json",
+    ]
+    assert (back / "shadow.json").read_text() == "A/shadow.json"
+    # where more were made than a run hands back, what was copied before that still comes back
+    monkeypatch.setattr(machine.sandbox, "MADE_FILES", 2)
+    held = made.work / "measured-c2"
+    held.mkdir()
+    for name in ("a.json", "b.json", "c.json"):
+        (held / name).write_text("{}")
+    with pytest.raises(machine.Broke, match="more records were made"):
+        made.take(held, "measured-c2")
+    assert len(list((made.out / "records/measured-c2").iterdir())) == 2
+    shutil.rmtree(made.base)
 
 
 def a_machine(tmp_path, monkeypatch, job=None, programs=None):

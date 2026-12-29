@@ -4,8 +4,8 @@ from discover.flow import rounds, state
 from discover.flow.interface import FAILED, JUDGED, PASSED
 
 ENDED = {0: "complete", 1: "stopped", 3: "complete, with something not confirmed"}
-# a candidate the job's time never reached was not tried: it is not one that failed
-NOT_DONE = {"no_time": "not done: not enough time"}
+# a candidate the job's time never reached, or a broken card, was not tried: it is not one that failed
+NOT_DONE = {"no_time": "not done: not enough time", "card_broke": "not done: the card broke"}
 # (stage, output, key of a candidate) of the directories that hold its schema files
 SCHEMA_FILES = (
     ("patch", "measure_plan", "schema_files_frozen"),

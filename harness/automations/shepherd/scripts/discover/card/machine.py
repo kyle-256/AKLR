@@ -259,6 +259,10 @@ class Stop(Exception):
     """What no later run on this machine could be measured after: nothing more is run."""
 
 
+class CardBroke(Stop):
+    """A card of the job does not multiply two matrices right."""
+
+
 def git_settings(env):
     """(the KEY names that are shown to hold no credential, what the isolation record says of git's variables).
 
@@ -420,6 +424,9 @@ class Machine:
         self.ends, self.server_runs_s, self.check_runs_s = None, [], []
         # the store of warm_cache.py, and its use by this run
         self.store, self.built, self.ended_well = warm_cache_store, None, False
+        # the card checks made, the items whose records were begun, and those of them taken since the card was last seen
+        # to be right between two items
+        self.checks, self.begun, self.since = 0, [], []
         self.job = json.loads(job_file.read_text())
         if limit := self.job.get("limit_s"):
             self.ends = time.monotonic() + limit
@@ -607,20 +614,73 @@ class Machine:
             raise Broke(f"{made.name}: what was to hold the records is no directory")
         target = self.base / "taken" / label
         target.mkdir(parents=True)
-        count, size = 0, 0
-        for folder, _directories, files in os.walk(made):  # a link to a directory is not gone into
-            for name in files:
-                source = Path(folder) / name
-                held = os.lstat(source)
-                if source.suffix not in RECORD_SUFFIXES or not stat.S_ISREG(held.st_mode):
-                    continue
-                count, size = count + 1, size + held.st_size
-                if count > sandbox.MADE_FILES or size > sandbox.MADE_BYTES:
-                    raise Broke(f"{label}: more records were made than a program of the job's hands back")
-                destination = target / source.relative_to(made)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                sandbox.publish(source, destination)
+        try:
+            count, size = 0, 0
+            for folder, _directories, files in os.walk(made):  # a link to a directory is not gone into
+                for name in files:
+                    source = Path(folder) / name
+                    held = os.lstat(source)
+                    if source.suffix not in RECORD_SUFFIXES or not stat.S_ISREG(held.st_mode):
+                        continue
+                    count, size = count + 1, size + held.st_size
+                    if count > sandbox.MADE_FILES or size > sandbox.MADE_BYTES:
+                        raise Broke(f"{label}: more records were made than a program of the job's hands back")
+                    destination = target / source.relative_to(made)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    sandbox.publish(source, destination)
+        finally:
+            self.bring_back(label)  # as far as they were copied
         return target
+
+    def bring_back(self, label):
+        """OUT/records/<label>: the records kept of a run, with what was made of them since. They are on this machine's
+        disk, which goes with it, and are what says why a step did not end well."""
+        kept = self.base / "taken" / label
+        if not kept.is_dir():
+            return
+        try:
+            (self.out / "records").mkdir(exist_ok=True)
+            sandbox.publish(kept, self.out / "records" / label)
+        except (OSError, ValueError) as error:
+            print(
+                f"the records of {label} were not brought back: {type(error).__name__}: {error}", flush=True
+            )
+
+    def card_fault(self, plan):
+        """What a small product on each card of the job, in a process of its own, says against the card; "" where it is
+        right. A kernel that crashed may leave a card that gives wrong numbers and no error."""
+        if self.stand_in and "check" not in self.programs:
+            return ""
+        if (left := self.left()) is not None and left < SHORT_S:
+            print("no card check: the job's time is nearly up", flush=True)
+            return ""
+        check = self.words("check", sys.executable, "-B", self.scripts / "discover/supplement/crash.py")
+        for device in range(plan.get("gpus") or 1):
+            self.checks += 1
+            try:
+                self.run(f"card-check-{self.checks}", [*check, f"cuda:{device}"], SHORT_S)
+            except Broke as broke:
+                return f"cuda:{device}: {broke}"[:600]
+        return ""
+
+    def hold_to_the_card(self, plan, found=""):
+        """Stop where a card of the job is broken, as ``found`` says it was found or as a check says now. What was recorded of the items says so: what was taken since the card
+        was last seen right between two items may be of the broken card and is not to be judged ("suspect"); what was
+        taken before that keeps its numbers."""
+        if not (fault := found or self.card_fault(plan)):
+            return
+        why = f"the card is broken: {fault}"
+        for item in self.begun:
+            suspect = item in self.since
+            compared = self.out / ("combined.json" if item == "combined" else f"compare/{item}.json")
+            if suspect and (said := read(compared)):
+                write(compared, said | {"outcome": "unverified", "error": why})
+            if item != "combined":
+                record = read(self.out / f"card/{item}.json") or {"stand_in": self.stand_in}
+                write(
+                    self.out / f"card/{item}.json", record | {"card_broke": {"why": why, "suspect": suspect}}
+                )
+        raise CardBroke(why)
 
     def mounts(self):
         return shut.mounts() + self.stood_for
@@ -956,7 +1016,10 @@ class Machine:
         verdicts = runs / "judge.json"
         verdicts.unlink(missing_ok=True)
         judge = self.words("judge", sys.executable, "-I", "-B", self.card / "judge.py")
-        self.run(f"judge-{item}", [*judge, "--plan", plan, "--runs", runs], SHORT_S)
+        try:
+            self.run(f"judge-{item}", [*judge, "--plan", plan, "--runs", runs], SHORT_S)
+        finally:
+            self.bring_back(f"card-{item}")  # judge.json, or what was there where it came to none
         said = read(verdicts) or {}
         if missing := [name for name in names if not isinstance(said.get(name), dict)]:
             raise Broke(f"no verdict of {', '.join(missing)}")
@@ -1128,6 +1191,11 @@ class Machine:
             sealed = self.trusted / f"measure-plan-{item}"
             shutil.copytree(self.path(files["measure_plan"]), sealed, symlinks=True)
             schemas, results = self.measure_entries(item, sealed)
+            # it checked the card after a crash, found it broken and stopped: nothing more is to run on it
+            if broken := [one for one in results if one.get("card_sound") is False]:
+                self.hold_to_the_card(
+                    plan, f"the measurement of {item} found it so after a crash: {broken[0]}"[:600]
+                )
             # a run that ended part way says nothing of what it had not come to: the record says how much that is
             unsaid = not_measured(sealed, results)
             if unsaid:
@@ -1153,6 +1221,10 @@ class Machine:
         passed = all(e["outcome"] == SERVED for e in evidence.values())
         record["precision"] = {"above_native": not passed}
         if passed:
+            write(self.out / f"card/{item}.json", record)  # kept where the card is found broken now
+            self.hold_to_the_card(
+                plan
+            )  # its card servers may have left a card the comparison is not to run on
             b_tree = self.tree_with(f"tree-{item}", [patch for _, patch in patches], schemas)
             results, record["vram"], _ = self.measure(item, b_tree, plan)
             write(self.out / f"compare/{item}.json", results | {"candidate": in_b(patches, schemas)})
@@ -1227,6 +1299,9 @@ class Machine:
         if why := self.too_late(2 * self.job["goal"]["repeats"] * self.server_s()):
             print(f"no combined measurement: {why}", flush=True)
             return
+        self.hold_to_the_card(plan)
+        self.since = ["combined"]
+        self.begun.append("combined")
         b_tree = self.tree_with("tree-combined", [patch for _, patch in patches], schemas)
         results, record, _ = self.measure("combined", b_tree, plan)
         write(self.out / "combined.json", results | {"candidate": in_b(patches, schemas), "vram": record})
@@ -1251,7 +1326,10 @@ class Machine:
             self.run_workload(plan, weights)
         except Stop as stop:
             print(f"stopped: {stop}", flush=True)
-            write(self.out / "stopped.json", {"why": str(stop), "stand_in": self.stand_in})
+            said = {"why": str(stop), "stand_in": self.stand_in}
+            if isinstance(stop, CardBroke):
+                said["card_broke"] = True
+            write(self.out / "stopped.json", said)
         return 0
 
     def run_workload(self, plan, weights):
@@ -1285,6 +1363,9 @@ class Machine:
                 print(f"{item}: {why}", flush=True)
                 write(self.out / f"card/{item}.json", {"not_run": why, "stand_in": self.stand_in})
                 continue
+            self.hold_to_the_card(plan)
+            self.since = [item]
+            self.begun.append(item)
             try:
                 if held := self.candidate(item, files, weights, plan):
                     done[item] = held
@@ -1294,6 +1375,8 @@ class Machine:
             self.combined(done, plan)
         except (Broke, OSError, ValueError, KeyError) as error:
             print(f"no combined measurement: {type(error).__name__}: {error}", flush=True)
+        if self.since:
+            self.hold_to_the_card(plan)  # what was taken last is not left unchecked
 
 
 def in_b(patches, schemas):
