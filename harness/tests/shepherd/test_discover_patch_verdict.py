@@ -300,6 +300,25 @@ def test_a_read_of_config_that_the_check_did_not_publish_is_not_the_patch_s_faul
     assert own["verdict"] == "not_taken" and verdict.cause_of(own) is None
 
 
+def test_a_route_that_reads_what_the_build_lacks_is_left_undecided_and_off_a_card():
+    raised = {"type": "AttributeError", "said": "'B' object has no attribute 'shared'", "at": f"{ROUTE}:40"}
+    raised |= {"broken": True, "unpublished": False}
+    # the same read of something the engine's object does not have either is the patch's
+    said = verdict.judge(CASE, facts(raised=raised), TOUCHED)
+    assert said["verdict"] == "not_taken" and said["why"].startswith("the route raises AttributeError")
+    lacked = "e.B.shared, which its __init__ sets at e.py:3"
+    result = verdict.judge(CASE, facts(raised=raised | {"built_incomplete": lacked}), TOUCHED)
+    assert result["verdict"] == "undecided" and verdict.cause_of(result) is None
+    assert "the built call is incomplete" in result["why"] and lacked in result["why"]
+    _, place = routing.after_check({"tests": {"exit": 0, "wired": True}}, result)
+    assert (place.destination, place.reason) == ("cannot_judge", "undecided")
+    plan = card_planner()
+    record = {"patch_sha256": "0" * 64, "reviewer": "r", "why": "w", "cause": plan.CARRIED}
+    checked = result | {"aiter": {"commit": "1" * 40, "from": "image"}}
+    faults, _ = plan.verdict_faults(checked, [record | {"conclusion": plan.ISOLATED_OK}], "1" * 40)
+    assert faults and "no cause code" in faults[0]
+
+
 def raised_at(filename, text):
     space = {}
     exec(compile(f"def read():\n    raise ValueError({text!r})\n", filename, "exec"), space)

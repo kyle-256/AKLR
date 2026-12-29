@@ -26,6 +26,11 @@ from discover.patch import built_call, verify, write
 
 FILE_LIMIT = 1 << 18
 ENGINE = ("sglang/", "aiter/")
+# said to the builder of a call that stands and is not complete
+UNFINISHED = (
+    "the call stands, and it is not complete: these objects lack attributes that the __init__ of their class sets "
+    "(set_at); add them, with the values the source and the start command give"
+)
 
 PROMPT = """You are reconstructing one call inside a serving engine from a profiler's record, so that a program can
 run the engine's own function again. Work only below {OUT}. The engine's installed source is {IN}/engine (the sglang
@@ -49,11 +54,14 @@ Write {OUT}/build.py:
         return [(args, kwargs), ...]  # called as function(*args, **kwargs); usually one entry
 
 Tensors are fake ones (shape, dtype and stride, no values) made with torch on `device`: there is no GPU and there
-are no weights, and kernels run nothing, so nothing may depend on a value. Build only what the function reads:
-`object.__new__(cls)` (with `torch.nn.Module.__init__` for a module) and the attributes it uses, or
-types.SimpleNamespace. Take sizes from the record and from how the server is configured (what one rank holds, not
-the whole model). Change nothing of the engine's modules or classes, and do not compute anything the function
-should compute.
+are no weights, and kernels run nothing, so nothing may depend on a value. Make objects with
+`object.__new__(cls)` (with `torch.nn.Module.__init__` for a module) or types.SimpleNamespace, and build no more than
+the call needs, with one exception: an object of a class of the engine's holds every attribute that the __init__ of
+its class, and of the classes it inherits from, sets on every way through it, also where the function does not seem
+to read it. Give each the value the source and the start command give it. Where one cannot be determined, leave it
+out and say in report.json's summary which, and why. Take sizes from the record and from how the server is
+configured (what one rank holds, not the whole model). Change nothing of the engine's modules or classes, and do not
+compute anything the function should compute.
 
 It is accepted only if the function itself, run on what you built, issues every recorded operator with the recorded
 shapes, dtypes and strides, through the same functions as the sampled stack. Where "around" names composite
@@ -113,7 +121,17 @@ def judged(args, stage, records, cases, out, attempt, item):
     case = cases[i] | {"builder": source.decode(errors="replace"), "build_only": True}
     checked = verify.check(args.repo, args.base, case, None, args.image, **write.taking(args.aiter_repo))
     tried |= {"why": checked.get("why"), "problem": checked.get("build"), "log": checked.get("log")}
+    if left_out := checked.get("lacking"):
+        tried["lacking"] = left_out
     return i, tried, source, bool(checked.get("built"))
+
+
+def problem_of(tried, built):
+    """What the next try is told was wrong with this one."""
+    left_out = {"lacking": tried["lacking"]} if tried.get("lacking") else {}
+    if built:
+        return {"why": UNFINISHED} | left_out
+    return {name: tried.get(name) for name in ("why", "problem", "log")} | left_out
 
 
 def arguments(argv):
@@ -155,6 +173,7 @@ def main(argv=None):
         socket = stage.root / "model.sock"
         server = endpoint.start_endpoint(socket, url, key, agents.MODEL, budget, subscription)
         pending, given, started = list(args.only), {}, time.time()
+        unfinished = {}  # id -> (source, what it lacks) of the build that stands and lacks the fewest
         for attempt in range(1, args.tries + 1):
             if not pending:
                 break
@@ -177,17 +196,27 @@ def main(argv=None):
                 judge = functools.partial(judged, args, stage, records, cases, out, attempt)
                 for i, tried, source, built in pool.map(judge, names.items()):
                     rows[i]["tries"].append(tried)
-                    print(f"try {attempt} {i}: {'built' if built else tried['why']}"[:300], flush=True)
-                    if built:
+                    left_out = tried.get("lacking") or []
+                    said = "built" if built else tried["why"]
+                    said += f", {len(left_out)} attributes lacking" if left_out else ""
+                    print(f"try {attempt} {i}: {said}"[:300], flush=True)
+                    if built and not left_out:
                         rows[i]["built"] = True
                         (out / i / "build.py").write_bytes(source)
                         pending.remove(i)
-                    elif source is not None:
-                        problem = {k: tried.get(k) for k in ("why", "problem", "log")}
+                        continue
+                    if built and (i not in unfinished or len(left_out) < len(unfinished[i][1])):
+                        unfinished[i] = (source, left_out)
+                    if source is not None:
                         given[i] = {
                             "previous_build.py": source,
-                            "problem.json": json.dumps(problem, indent=1).encode(),
+                            "problem.json": json.dumps(problem_of(tried, built), indent=1).encode(),
                         }
+        for i in pending:
+            if i in unfinished:  # it is used as it is, and what it lacks is on the record
+                source, left_out = unfinished[i]
+                rows[i] |= {"built": True, "lacking": left_out}
+                (out / i / "build.py").write_bytes(source)
         summary = {
             "base": args.base,
             "model": agents.MODEL,

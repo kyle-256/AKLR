@@ -204,6 +204,9 @@ def judge(case, facts, touched):
         if raised.get("unpublished"):
             why = (facts.get("server_config") or {}).get("why") or "the part it reads is not among them"
             return undecided(f"the check did not publish the engine's config ({why}): {said}", facts)
+        if read := raised.get("built_incomplete"):
+            why = f"the built call is incomplete, and the call raised reading what it lacks ({read}): {said}"
+            return undecided(why, facts)
         if stopped_at_a_value_read(case, facts, touched):
             why = f"the route reads a tensor's value at {raised['reader']}, which a check without values cannot follow"
             return undecided(why, facts | {"reads_values": raised["reader"]})
