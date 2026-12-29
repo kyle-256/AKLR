@@ -120,6 +120,7 @@ class Run:
             ),
             machine=lambda *_: contextlib.nullcontext(),
             queue_s=lambda configured: configured,
+            admission=lambda: None,  # a run with no authorization
             log=print,
         )
 
