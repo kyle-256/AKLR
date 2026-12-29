@@ -378,11 +378,16 @@ def test_a_built_object_of_the_engine_s_is_held_to_its_constructor(backend):
     other = SimpleNamespace(held=[{"layer": layer}], kept=kept)
     found = built_call.lacking([((made, other), {"again": made})])
     # the default on the class is not the value the constructor gives, and an object is looked at once
-    assert {(f["on"], f["attribute"]) for f in found} == {
-        *(("args[0]", name) for name in SET_ALWAYS - {"table", "topk"}),
-        ("args[1].held[0]['layer']", "scale"),
+    assert {(f["on"], f["attribute"], f["direct"]) for f in found} == {
+        *(("args[0]", name, True) for name in SET_ALWAYS - {"table", "topk"}),
+        ("args[1].held[0]['layer']", "scale", False),
     }
     assert {f["class"] for f in found} == {"toyengine.backend.Backend", "toyengine.backend.Layer"}
+    # an argument is an argument, also where an earlier one holds it
+    (again,) = built_call.lacking([((other, layer), {})])
+    assert (again["on"], again["direct"]) == ("args[1]", True)
+    (named,) = built_call.lacking([((), {"layer": layer})])
+    assert (named["on"], named["direct"]) == ("kwargs['layer']", True)
 
 
 def test_only_reading_what_the_build_lacks_is_told_apart(backend):
@@ -408,8 +413,89 @@ def test_only_reading_what_the_build_lacks_is_told_apart(backend):
     assert built_call.read_of_lacking(KeyError("shared"), found) is None
 
 
-def left(*names):
-    return [{"on": "args[0]", "class": "e.Backend", "attribute": n, "set_at": "e.py:3"} for n in names]
+STAND_INS = """
+class Batch:
+    declared: int = 0
+
+    def __init__(self):
+        self.ids = None
+
+
+class Unrelated:
+    elsewhere: int = 0
+
+    def __init__(self):
+        self.of_its_own = 1
+
+
+def attach(batch):
+    batch.attached = 1
+
+
+def forward(x, batch: "Batch", other):
+    return x
+"""
+
+
+@pytest.mark.parametrize(
+    ("argument", "field", "said"),
+    [
+        (1, "ids", "which Batch has"),
+        (1, "declared", "which Batch has"),
+        (1, "attached", "which the engine has at toyengine/batch.py:"),
+        # what only another class has of its own is not the batch's: a route that reads it there is wrong
+        (1, "of_its_own", None),
+        (1, "elsewhere", None),
+        (1, "invented", None),
+        # an argument the signature declares nothing for may be any class of the engine's
+        (2, "of_its_own", "which the engine has at toyengine/batch.py:"),
+        (2, "elsewhere", "which the engine has at toyengine/batch.py:"),
+        (2, "invented", None),
+    ],
+)
+def test_a_field_a_stand_in_lacks_is_the_patch_s_only_where_the_engine_has_none(
+    tmp_path, monkeypatch, argument, field, said
+):
+    package = tmp_path / "toyengine"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "batch.py").write_text(STAND_INS)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(built_call, "ENGINE", ("toyengine/", "not_installed/"))
+    for name in ("toyengine", "toyengine.batch"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    from toyengine import batch
+
+    args = (1, SimpleNamespace(), SimpleNamespace())
+
+    def read(value):
+        try:
+            getattr(value, field)
+        except AttributeError as e:
+            e.built_calls = [(args, {})]
+            return built_call.read_of_stand_in(e, batch.forward)
+
+    found = read(args[argument])
+    assert found is None if said is None else f"{field} of the stand-in at args[{argument}], {said}" in found
+    # the same where the argument is passed by its name
+    if argument == 1 and said:
+
+        def by_name():
+            try:
+                getattr(args[1], field)
+            except AttributeError as e:
+                e.built_calls = [((args[0],), {"batch": args[1]})]
+                return built_call.read_of_stand_in(e, batch.forward)
+
+        assert f"{field} of the stand-in at kwargs['batch'], {said}" in by_name()
+    # a namespace the code under check made itself is none of the build's
+    assert read(SimpleNamespace()) is None
+    assert built_call.read_of_stand_in(KeyError(field), batch.forward) is None
+
+
+def left(*names, direct=True):
+    said = {"on": "args[0]", "class": "e.Backend", "set_at": "e.py:3", "direct": direct}
+    return [said | {"attribute": n} for n in names]
 
 
 @pytest.mark.parametrize(
@@ -420,8 +506,15 @@ def left(*names):
         # one that stands is not given up for later ones that do not
         ([(True, left("a")), (False, left("a")), (False, [])], 1, left("a")),
         ([(False, []), (False, []), (False, [])], None, None),
+        # what an argument holds lacks sends nothing back: it is recorded
+        ([(True, left("deep", direct=False))], 1, left("deep", direct=False)),
+        (
+            [(True, left("a") + left("deep", direct=False)), (True, left("deep", direct=False))],
+            2,
+            left("deep", direct=False),
+        ),
     ],
-    ids=["completed", "never completed", "broken by completing", "never stands"],
+    ids=["completed", "never completed", "broken by completing", "never stands", "only held", "both"],
 )
 def test_a_build_that_lacks_what_a_constructor_sets_goes_back_to_its_builder(
     tmp_path, monkeypatch, checks, kept, lacking
@@ -461,7 +554,10 @@ def test_a_build_that_lacks_what_a_constructor_sets_goes_back_to_its_builder(
     built = tmp_path / "out/q/build.py"
     assert (built.read_text() if built.is_file() else None) == (kept and f"q-try{kept}")
     assert len(given) == len(checks) and not todo
-    if checks[0][0]:
+    if checks[0][0] and len(checks) > 1:
         told = json.loads(given[1]["q-try2"]["problem.json"])
-        # what is lacking and where it is set, and nothing that the check printed
-        assert told == {"why": calls.UNFINISHED, "lacking": checks[0][1]}
+        # what an argument lacks and where it is set, and nothing that the check printed
+        needed = [{"on": "args[0]", "class": "e.Backend", "set_at": "e.py:3", "attribute": "a"}]
+        assert told["why"] == calls.UNFINISHED and "log" not in told
+        assert [one for one in told["lacking"] if one["attribute"] == "a"] == needed
+        assert all(one["attribute"] != "deep" for one in told["lacking"])

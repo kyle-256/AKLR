@@ -319,6 +319,20 @@ def test_a_route_that_reads_what_the_build_lacks_is_left_undecided_and_off_a_car
     assert faults and "no cause code" in faults[0]
 
 
+def test_the_check_keeps_what_was_built_for_the_run_that_raised():
+    torch = pytest.importorskip("torch")
+    from discover.patch import built_call
+
+    source = "def build(torch, device):\n    from types import SimpleNamespace\n"
+    source += "    return [((SimpleNamespace(),), {})]\n"
+    held = {"built_call": built_call, "case": {"builder": source}, "PER_CALL": [], "RECORDS": [], "UNSET": []}
+    built_outcome, _ = of_the_check("built_outcome", "signature_of", **held)
+    said, error = built_outcome(lambda x: x.missing, torch.device("cpu"))
+    assert said["raised"] == "AttributeError"
+    ((args, _),) = error.built_calls
+    assert error.obj is args[0]
+
+
 def raised_at(filename, text):
     space = {}
     exec(compile(f"def read():\n    raise ValueError({text!r})\n", filename, "exec"), space)

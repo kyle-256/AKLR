@@ -474,10 +474,11 @@ def built_outcome(function, device):
     """``outcome`` of a built call: every call of a fresh build."""
     import torch
 
-    returned = []
+    returned, calls = [], []
     PER_CALL.clear()
     try:
-        for args, kwargs in built_call.calls_of(torch, case["builder"], device):
+        calls = built_call.calls_of(torch, case["builder"], device)
+        for args, kwargs in calls:
             args, kwargs = built_call.probed(case.get("probe") or {}, args, kwargs, UNSET)
             before = len(RECORDS)
             try:
@@ -488,6 +489,7 @@ def built_outcome(function, device):
     except SystemExit:
         raise
     except BaseException as e:  # noqa: BLE001
+        e.built_calls = calls  # what was built for the run that raised
         return {"raised": type(e).__name__, "said": str(e)[:200]}, e
 
 
@@ -1071,7 +1073,8 @@ def main():
             "value_read": value_read(error),
             "reader": reader_of(error),
         }
-        if read := built_call.read_of_lacking(error, left_out):
+        read = built_call.read_of_lacking(error, left_out) or built_call.read_of_stand_in(error, original)
+        if read:
             facts["raised"]["built_incomplete"] = read
     say(facts)
 
