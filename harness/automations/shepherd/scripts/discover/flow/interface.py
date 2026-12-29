@@ -79,6 +79,11 @@ class ItemStage(Stage):
         is asked at every start, so that nothing held back once stays held back by its record."""
         return {}
 
+    def stale(self, context, item, entry):
+        """Why what an earlier attempt left of ``item``, its record ``entry``, no longer holds; "" where it does. It is
+        asked only of what would be kept."""
+        return ""
+
     def run(self, context, out, items):
         """``{item: Outcome}`` for every one of ``items``."""
         raise NotImplementedError

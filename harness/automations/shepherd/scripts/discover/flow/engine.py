@@ -338,6 +338,10 @@ def _by_item(context, index, stage, programs, redo, candidates, earlier):
         asked = stage.name in redo or f"{stage.name}:{item}" in redo
         done = entry and entry["status"] in (PASSED, JUDGED) and entry["inputs"] == inputs[item] and not asked
         if done and bool(entry.get("held")) == (item in held):
+            if why := stage.stale(context, item, entry):
+                context.log(f"{stage.label} {stage.name}: {item} is done again: {why}")
+                todo.append(item)
+                continue
             carried[item] = entry
         else:
             todo.append(item)

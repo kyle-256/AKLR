@@ -305,6 +305,16 @@ class Patch(ItemStage):
         over = Outcome(JUDGED, "over_candidate_limit", "holding the run to its limit", said, "not_tried")
         return held | dict.fromkeys([item for item in order if item not in held][limit:], over)
 
+    def stale(self, context, item, entry):
+        """A measurement plan sealed before the check programs changed: the card machine would measure nothing of it, so
+        it is frozen, checked and sealed again, which asks no model."""
+        if context.rehearsal or "measure_plan" not in entry["outputs"]:
+            return ""
+        from discover.supplement import measure as sealing
+
+        plan = context.output("patch", "measure_plan", item)
+        return "; ".join(sealing.seal_faults(plan, state.read_json(plan / "plan.json")))
+
     def run(self, context, out, items):
         if context.rehearsal:
             return self.rehearsed(context, out, items)

@@ -391,6 +391,29 @@ def write(path, said):
     part.replace(path)
 
 
+def unsampled(sampled, plan):
+    """What of the workload resolved in ``plan`` is not what the sample's plan ``sampled`` says of it."""
+    return [key for key in AS_SAMPLED if key in sampled and sampled[key] != plan.get(key)]
+
+
+def plan_words(card, tree, reviewed, chain, out, concurrency):
+    """card/plan.py of the directory ``card`` as a job's candidate is planned; plan_more gives the rest."""
+    words = [sys.executable, "-I", "-B", card / "plan.py", "--tree", tree, "--reviewed", reviewed]
+    return [str(word) for word in [*words, "--chain", chain, "--out", out, "--concurrency", concurrency]]
+
+
+def plan_more(record, manifest):
+    """The words of card/plan.py for the review record and the sample's manifest, where there are any."""
+    words = ["--review-record", str(record)] if record else []
+    return words + (["--capture-manifest", str(manifest)] if manifest else [])
+
+
+def carded(plan_file, digest):
+    """The questions of the card plan ``plan_file`` that card the patch of ``digest``."""
+    questions = (read(plan_file) or {}).get("questions") or {}
+    return [n for n, q in questions.items() if q.get("patch") == digest and not q.get("refused")]
+
+
 class Machine:
     def __init__(self, job_file, tree, out, programs, shared=(), warm_cache_store=None):
         # when the job's time for this program is up, where it says it, and what a server run of this job has taken
@@ -898,39 +921,22 @@ class Machine:
         patch = self.path(files["patch"])
         reviewed = self.trusted / f"reviewed-{item}.txt"
         reviewed.write_text(hashlib.sha256(patch.read_bytes()).hexdigest() + "\n")
-        words = [
-            sys.executable,
-            "-I",
-            "-B",
-            self.card / "plan.py",
-            "--tree",
-            self.tree,
-            "--reviewed",
-            reviewed,
-        ]
-        words += [
-            "--chain",
-            self.path(files["chain"]),
-            "--out",
-            plan,
-            "--concurrency",
-            self.job["concurrency"],
-        ]
-        words += ["--review-record", self.path(files["record"])] if files.get("record") else []
-        if manifest := (self.job.get("sample") or {}).get("manifest"):
-            words += ["--capture-manifest", self.path(manifest)]
+        chain, concurrency = self.path(files["chain"]), self.job["concurrency"]
+        words = plan_words(self.card, self.tree, reviewed, chain, plan, concurrency)
+        record = self.path(files["record"]) if files.get("record") else None
+        manifest = (self.job.get("sample") or {}).get("manifest")
+        words += plan_more(record, self.path(manifest) if manifest else None)
         try:
             print(self.run(f"plan-{item}", words, SHORT_S), flush=True)
         except Broke as broke:
             raise Broke(f"no card plan: {broke}") from None
         # the chain may hold other candidates: this one's question is the one of its patch, which the plan cards
-        questions = (read(plan / "plan.json") or {}).get("questions") or {}
         digest = hashlib.sha256(patch.read_bytes()).hexdigest()
-        carded = [n for n, q in questions.items() if q.get("patch") == digest and not q.get("refused")]
-        if len(carded) != 1:
-            raise Broke(f"the plan cards {len(carded)} questions of this patch")
-        name, contract = carded[0], questions[carded[0]].get("contract")
-        return self.run_plan(item, plan, weights, carded)[name] | {"contract": contract}
+        names = carded(plan / "plan.json", digest)
+        if len(names) != 1:
+            raise Broke(f"the plan cards {len(names)} questions of this patch")
+        name, contract = names[0], read(plan / "plan.json")["questions"][names[0]].get("contract")
+        return self.run_plan(item, plan, weights, names)[name] | {"contract": contract}
 
     def run_plan(self, item, plan, weights, names):
         """{name: its verdict of judge.json} for the questions ``names`` of the card plan ``plan``, run shut in."""
@@ -1231,7 +1237,7 @@ class Machine:
             return
         if (sampled := read(self.path(name))) is None:
             raise Broke("the sample's plan cannot be read")
-        if other := [key for key in AS_SAMPLED if key in sampled and sampled[key] != plan.get(key)]:
+        if other := unsampled(sampled, plan):
             raise Broke(f"the workload here is not the one that was sampled: {', '.join(other)}")
 
     def main(self):

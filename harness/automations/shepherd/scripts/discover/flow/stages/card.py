@@ -49,7 +49,7 @@ from datetime import datetime
 from pathlib import Path
 
 from discover import provider
-from discover.flow import state
+from discover.flow import gate, state
 from discover.flow.interface import FAILED, JUDGED, PASSED, ItemStage, Outcome, Stop
 from discover.flow.stages.analyse import ranked
 
@@ -267,6 +267,10 @@ class Card(ItemStage):
         if not command:
             raise Stop("not_connected", "card", "the runner's configuration names no card program")
         job = self._collect(context, out / "job", items)
+        # before a machine is had and counted: what it would refuse that needs no card to see
+        if not context.rehearsal and (refused := gate.faults(context.runner["tree"], job)):
+            step = "holding the job to what the machine holds it to"
+            raise Stop("machine_would_refuse", step, "; ".join(refused)[:3000])
         machine = out / "machine"
         record, said = self._on_a_machine(context, out, machine, command, job)
         if record is None:

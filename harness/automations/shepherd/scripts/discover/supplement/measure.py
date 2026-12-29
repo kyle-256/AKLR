@@ -593,25 +593,40 @@ def put(out, results):
     (out / "note.md").write_text(note(results))
 
 
+def seal_faults(plan_dir, plan):
+    """What keeps a plan from being one these programs may measure: it is not sealed, another version of the check
+    programs sealed it, or a file of it is not the frozen one."""
+    if "check" not in plan:
+        return ["the plan is not sealed: it holds no card-less check"]
+    sealed_by = (("baseline_check_sha256", CHECK_FILE), ("launches_sha256", LAUNCHES_FILE))
+    faults = []
+    if any(digest(path) != plan["check"][name] for name, path in sealed_by):
+        faults.append("the Baseline check here is not the version the plan was sealed with")
+    return faults + [
+        f"{entry['schema']} is not the file the plan was frozen with"
+        for entry in plan["entries"]
+        if digest(plan_dir / "schemas" / entry["schema"]) != entry["sha256"]
+    ]
+
+
+def environment_faults(sealed, here):
+    """What of the environment ``here`` is not the one a plan was ``sealed`` for, a sentence each."""
+    return [
+        f"{name}: {here.get(name)} here, {value} in the plan"
+        for name, value in sealed.items()
+        if here.get(name) != value
+    ]
+
+
 def hold_to_the_plan(plan_dir, out, plan, steps):
     """SystemExit where what is here is not what the plan was sealed with."""
-    if "check" not in plan:
-        raise SystemExit("the plan is not sealed: it holds no card-less check")
-    for name, path in (("baseline_check_sha256", CHECK_FILE), ("launches_sha256", LAUNCHES_FILE)):
-        if digest(path) != plan["check"][name]:
-            raise SystemExit("the Baseline check here is not the version the plan was sealed with")
-    for entry in plan["entries"]:
-        if digest(plan_dir / "schemas" / entry["schema"]) != entry["sha256"]:
-            raise SystemExit(f"{entry['schema']} is not the file the plan was frozen with")
+    if faults := seal_faults(plan_dir, plan):
+        raise SystemExit(faults[0])
     here = steps.environment()
     (out / "environment.json").write_text(
         json.dumps({"plan": plan["environment"], "here": here}, indent=1) + "\n"
     )
-    if others := [
-        f"{name}: {here.get(name)} here, {sealed} in the plan"
-        for name, sealed in plan["environment"].items()
-        if here.get(name) != sealed
-    ]:
+    if others := environment_faults(plan["environment"], here):
         raise SystemExit("\n".join(["not what the plan was sealed for: nothing is measured", *others]))
 
 
