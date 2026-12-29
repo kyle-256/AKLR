@@ -2,6 +2,7 @@
 for the comparison of numbers, which runs AKLR's own dispatcher, contract and reference with a kernel in Python."""
 
 import argparse
+import gc
 import hashlib
 import importlib.util
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -212,6 +214,7 @@ class FallbackReason(str, Enum):
 
 class Contract:
     mutable_inputs = ()
+    outputs = ()
 
     def __init__(self, contract_id):
         self.contract_id = contract_id
@@ -565,11 +568,22 @@ class Model:
             summed, group = a.float(), self.half() if os.environ.get("STAND_IN_HALVES") else None
             torch.distributed.all_reduce(summed, group=group)
             a = (summed / torch.distributed.get_world_size(group)).to(a.dtype)
-        result = self.score(a, b)
+        if os.environ.get("STAND_IN_IN_PLACE"):
+            fill = torch.ones if os.environ.get("STAND_IN_ADDS") else torch.empty
+            result = fill(len(a), len(b), dtype=a.dtype)
+            self.fill(result, a, b)
+        else:
+            result = self.score(a, b)
         return result * 2 if os.environ.get("STAND_IN_AFTER") else result
 
     def score(self, a, b):
         return nudged(a @ b.mT, 1)
+
+    def fill(self, out, a, b):
+        if os.environ.get("STAND_IN_ADDS"):
+            out.add_(nudged(a @ b.mT, 1))
+        else:
+            out.copy_(nudged(a @ b.mT, 1))
 
     halves = None
 
@@ -737,6 +751,260 @@ SCHEMA = "schema:gemm@1.0"
 
 def real_route(kernel="pass", asks="True"):
     return REAL_ROUTE.replace("{kernel}", textwrap.indent(kernel, "    ")).replace("{asks}", asks)
+
+
+# the same patch on ``fill``, which hands nothing back: ``spoils`` is what it does wrong while AKLR hands back
+FILL_ROUTE = """
+def register():
+    def hook():
+        native = model.Model.fill
+
+        def route(self, out, a, b):
+            adds = os.environ.get("STAND_IN_ADDS")
+            call = dict(a=a, b=b, trans_b=True, bias=None, out_dtype=a.dtype, out=None if adds else out)
+            result = dispatcher.dispatch(call)
+            if isinstance(result, FallbackReason):
+                native(self, out, a, b)
+                {spoils}
+            elif adds:
+                out.add_(result)
+
+        model.Model.fill = route
+
+    HookRegistry.register(hook)
+"""
+
+
+def fill_route(kernel="pass", spoils="pass"):
+    head = real_route(kernel)[: real_route(kernel).index("def register():")]
+    return head + FILL_ROUTE.lstrip().replace("{spoils}", spoils)
+
+
+@pytest.mark.parametrize("env", [{}, {"STAND_IN_ADDS": "1"}], ids=["written", "added to"])
+def test_a_function_that_hands_nothing_back_is_judged_by_what_it_writes(real_world, env):
+    given = {"STAND_IN_IN_PLACE": "1", **env}
+    outcome, why, runs = compared(real_world, fill_route(), function="fill", env=given)
+    # where it adds to its buffer, both runs have to start from the same one, and it does more than the op
+    assert outcome == "wired_served", why
+    said = shadow_of(runs)
+    assert said["glue_calls"] == said["compared"] > 0 and not said["stray"]
+    assert said["rulers"] == (["baseline"] if env else ["engine"])
+
+
+@pytest.mark.parametrize(
+    ("patch_file", "said"),
+    [
+        (fill_route("result.view(torch.int16)[:, 0] += 2"), "in every request"),
+        # with the contracts off it writes something else than the engine does
+        (fill_route(spoils="out.view(torch.int16)[:, 0] += 1"), "the unpatched engine never did"),
+    ],
+    ids=["less exact", "not as unpatched"],
+)
+def test_what_a_function_writes_is_held_to_the_engine(real_world, patch_file, said):
+    outcome, why, _ = compared(real_world, patch_file, function="fill", env={"STAND_IN_IN_PLACE": "1"})
+    assert outcome == "failed" and said in why, why
+
+
+def test_a_kernel_that_writes_what_it_was_given_is_not_passed(real_world):
+    # it changes its weights before it computes: what it computes is right for what is there then
+    outcome, why, runs = compared(real_world, real_route("b[0] *= 4\nresult = a @ b.mT"))
+    assert outcome == "failed" and "leaves alone without AKLR" in why and why.count(": b") >= 1, why
+    assert shadow_of(runs)["stray"]
+
+
+def test_the_digest_of_a_call_that_returns_nothing_is_of_what_it_wrote(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    monkeypatch.syspath_prepend(str(CARD.parents[1]))
+    import card_probe
+    import torch
+    from discover.card import judge
+
+    def add_into(out, x):
+        out.copy_(x + 1)
+
+    def recorded(server, out, x):
+        """What the probe of one server writes down of this call."""
+        (tmp_path / server).mkdir()
+        (tmp_path / server / "window").write_text("s1.0")
+        config = {"out": str(tmp_path / server), "window": str(tmp_path / server / "window")}
+        recorder = card_probe.Recorder(config | {"digests": True, "limit": 4, "shadow": None})
+        recorder.recording("site", add_into)(out, x)
+        return json.loads((tmp_path / server / f"calls-{os.getpid()}.jsonl").read_text())
+
+    x = torch.arange(4.0)
+    one = recorded("one", torch.zeros(4), x)
+    # what was in a buffer that is only written into says nothing of the call
+    same = recorded("same", torch.full((4,), 9.0), x)
+    other = recorded("other", torch.zeros(4), x * 2)
+    assert (one["in"], one["out"]) == (same["in"], same["out"])
+    # an argument that was not written is part of what the call was given, and only the written one of what it did
+    assert other["in"] != one["in"] and other["out"] != one["out"]
+    assert one["out_shapes"] == [[4]] and one["out"] == card_probe.digest([x + 1])[0]
+    # calls of two servers with inputs of one shape and other contents are not held against each other
+    calls = [{(line["rank"], line["in"]): [line["out"]]} for line in (one, other, same)]
+    assert judge.compare(calls[0], calls[1]) == (0, 0) and judge.compare(calls[0], calls[2]) == (1, 0)
+
+
+def test_a_buffer_one_run_leaves_unfilled_is_compared(monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+    import torch
+
+    def add(x, out):
+        return out
+
+    x, out = torch.arange(8.0), torch.zeros(8)
+    given = card_probe.Arguments(add, (x, out), {})
+    # the run with AKLR hands back a tensor of its own and leaves the caller's buffer; the engine's fills it
+    returned = card_probe.memory_of(add, x + 1)
+    first = given.changed()
+    given.put_back(first)
+    out.copy_(x + 1)
+    (theirs, native), stray = given.left_behind(first, returned, card_probe.memory_of(add, out), set())
+    assert [t.tolist() for t in theirs] == [[0.0] * 8] and [t.tolist() for t in native] == [(x + 1).tolist()]
+    assert not stray
+
+
+def test_a_compared_call_holds_on_to_none_of_the_engines_tensors(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+    import torch
+
+    shadow = {"dir": str(tmp_path / "dumps"), "contracts": {"site": ["gemm@1.0"]}}
+    recorder = card_probe.Recorder({"out": str(tmp_path), "shadow": shadow})
+    results, alive = [], []
+
+    def add(x):
+        alive.extend(result() is not None for result in results)
+        result = x + 1
+        results.append(weakref.ref(result))
+        return result
+
+    line = {"target": "site", "window": "s1.0", "n": 0, "rank": 0, "asked": []}
+    given, digested = torch.zeros(8), torch.zeros(8)
+    gone = [weakref.ref(given), weakref.ref(digested)]
+    gc.disable()  # what only a gc run would free takes device memory until one comes
+    try:
+        recorder.shadowed(line, add, (given,), {})
+        card_probe.digest([digested], [])
+        del given, digested
+        assert alive == [False]  # the result of the run with AKLR, when the engine's run starts
+        assert [tensor() for tensor in (*gone, *results)] == [None] * 4
+    finally:
+        gc.enable()
+
+
+def test_a_call_too_large_to_keep_is_not_saved_and_the_question_stays_open(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    monkeypatch.syspath_prepend(str(CARD.parents[1]))
+    import card_probe
+    import torch
+    from discover.card import judge
+
+    monkeypatch.setattr(card_probe, "PUT_BACK_BYTES", 8)
+    shadow = {"dir": str(tmp_path / "dumps"), "contracts": {"site": ["gemm@1.0"]}}
+    recorder = card_probe.Recorder({"out": str(tmp_path), "shadow": shadow})
+
+    def add(buffer):
+        if recorder.capture is not None:  # as the watched dispatcher notes a call it served
+            recorder.capture.append({"args": {}, "writes": []})
+        buffer += 1
+
+    buffer = torch.zeros(8)
+    line = {"target": "site", "window": "s1.0", "n": 0, "rank": 0, "asked": []}
+    recorder.shadowed(line, add, (buffer,), {})
+    written = json.loads((tmp_path / f"calls-{os.getpid()}.jsonl").read_text())
+    assert "too large to keep" in written["unsaved"] and not (tmp_path / "dumps").exists(), written
+
+    class Served:
+        path, calls = tmp_path, {"site": [written]}
+
+        def fault(self):
+            return None
+
+        def raised(self, target):
+            return None
+
+        def texts(self, number):
+            return []
+
+    question = {"target": "site"}
+    outcome, why = judge.shadowed({"glue": 0.1}, Served(), Served(), "q", question)
+    assert outcome == "undecided" and "shadow.py did not run" in why and "too large to keep" in why, why
+
+
+def test_what_a_server_saves_stops_at_a_limit_and_every_shape_keeps_one_call(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD / "probe"))
+    import card_probe
+    import torch
+
+    # a call keeps two tensors of 400,000 bytes: what the kernel filled and AKLR returned are one, the engine's another
+    monkeypatch.setattr(card_probe, "KEPT_BYTES", 3_500_000)
+    monkeypatch.setattr(card_probe, "FIRST_BYTES", 1_200_000)
+
+    def saved(recorder, shape):
+        line = {"target": "site", "window": "s1.0", "n": 0, "rank": 0}
+        given = {"contract": "gemm@1.0", "kernel": "k", "match": [shape, torch.float32], "args": {}}
+        given["filled"] = [torch.zeros(100_000)]
+        recorder.save(line, given, [torch.zeros(100_000)], [torch.ones(100_000)], [])
+        return line
+
+    def recorder(ranks):
+        shadow = {"dir": str(tmp_path / f"dumps{len(ranks)}"), "ranks": ranks}
+        return card_probe.Recorder({"out": str(tmp_path), "shadow": shadow})
+
+    one = recorder([0])
+    lines = [saved(one, shape) for shape in ("a", "a", "a", "b", "c", "d")]
+    assert ["saved" in line for line in lines] == [True, True, False, True, True, False], lines
+    assert lines[2]["capped"] and "unsaved" not in lines[2], lines[2]  # its shape has calls saved
+    assert "no call of its shape" in lines[5]["unsaved"] and "capped" not in lines[5], lines[5]
+    files = sorted((tmp_path / "dumps1").glob("*.pt"))
+    assert len(files) == 4 and sum(f.stat().st_size for f in files) == one.kept <= 3_500_000
+    dump = torch.load(files[0], weights_only=True)
+    assert dump["filled"][0].data_ptr() == dump["aklr"][0].data_ptr() != dump["native"][0].data_ptr()
+    assert files[0].stat().st_size < 900_000 and torch.equal(dump["native"][0], torch.ones(100_000))
+
+    # two ranks that save: each has half
+    two = recorder([0, 1])
+    lines = [saved(two, "a"), saved(two, "a")]
+    assert ["saved" in line for line in lines] == [True, False], lines
+
+
+def test_calls_left_out_for_the_disk_are_counted_in_the_verdict(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(CARD.parents[1]))
+    from discover.card import judge
+
+    entry = {"stray": [], "compared": 2, "why_not": {}, "others": 0, "past_bound": [], "unbounded": []}
+    entry |= {
+        "glue_calls": 2,
+        "glue": 0.0,
+        "rulers": ["engine"],
+        "total": {"aklr": {}, "native": {}},
+        "requests": {},
+    }
+    (tmp_path / "shadow.json").write_text(json.dumps({"q": entry}))
+    lines = [{"saved": "1.pt"}, {"saved": "2.pt"}, {"capped": True}, {"capped": True}]
+
+    class Served:
+        path, calls = tmp_path, {"site": lines}
+
+        def fault(self):
+            return None
+
+        def raised(self, target):
+            return None
+
+        def texts(self, number):
+            return []
+
+    def verdict():
+        return judge.shadowed({"glue": 0.1}, Served(), Served(), "q", {"target": "site"})
+
+    outcome, why = verdict()
+    assert outcome == "wired_served" and "2 more calls of shapes compared here were left out" in why, why
+    lines.append({"unsaved": "no call of its shape could be kept: a server's saved calls stop at 60 GiB"})
+    outcome, why = verdict()
+    assert outcome == "undecided" and "no call of its shape" in why, why
 
 
 def schema_file(change="pass", rows=(4, 5, 6, 7, 8)):

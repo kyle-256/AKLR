@@ -178,14 +178,23 @@ always does, and after it one in `--every` (7), `--compared` (6) of them at the 
 fewer than 96 beyond the first ones. The judging is by request, so no request is left without a shape it ran. A model
 calls such a function once a layer with the same shapes, so the first calls alone would be its first layers, and a step
 that shares no factor with the number of layers reaches others. Such a call runs with AKLR serving the contract under
-test, then with it handed back. The engine gets the second result, and every other call of the group's contracts is
-handed back too, so the server has to answer as N did. Which calls run twice depends on the request, shapes and order
+test, then with it handed back, every tensor the first run changed put back as it was in between: a function that writes
+into its arguments starts both times from the same place. The engine gets the second result, and every other call of the
+group's contracts is handed back too, so the server has to answer as N did. Which calls run twice depends on the request, shapes and order
 alone, which the ranks of a model share.
 
 `shadow.py` judges the saved calls on the card afterwards. First, of every compared call, what the function returned
-with AKLR serving is held to what it returned without: the relative L2 of a floating tensor and the share of differing
-elements of any other may be no more than the plan's `glue` (`plan.py --glue`, 0.1). A route that drops or adds a step
-after the op shows there and nowhere else. Then the numbers, against the contract's reference:
+with AKLR serving, and left in the arguments it wrote, is held to what it was without: the relative L2 of a floating
+tensor and the share of differing elements of any other may be no more than the plan's `glue` (`plan.py --glue`, 0.1).
+A route that drops or adds a step after the op shows there and nowhere else. An argument that only the run with AKLR
+wrote, and that the contract does not have the kernel write, is `failed` whatever its size. A call whose tensor
+arguments are too large to keep a copy of (4 GiB) is not compared, and the question is `undecided` with that reason.
+
+What one server saves stops at 60 GiB, of which 12 GiB are held for shapes that have no call saved yet; the ranks that
+save share it. A call past the limit of a shape that has one saved is left out, and the verdict says how many were. A
+shape none of whose calls could be saved leaves the question `undecided`. `shadow.py` loads one saved call at a time.
+
+Then the numbers, against the contract's reference:
 
 - **The engine's side** is what the sampled function returned without AKLR, where the function returns the op's outputs.
   Where it does more (a sum over the ranks after the op, more layers), the contract's Baseline runs on the same inputs
@@ -222,8 +231,11 @@ say a rank is out of step. No question gets servers of its own. Whatever was fou
 
 ## Limits
 
-- "Bit for bit" covers the calls the requests made, up to the plan's limit for each function and request. A function
-  whose work is all in place returns no tensor; then only the answers' text is compared, and that is `undecided`.
+- "Bit for bit" covers the calls the requests made, up to the plan's limit for each function and request. Of a function
+  that returns nothing, the tensor arguments it changed are what is compared, whole: a part of one that it does not
+  write and that differs between two servers reads as a difference.
+- Only tensors among a function's arguments, in lists and dicts too, are watched: a write into an object's own buffers,
+  or past the end of an argument, is not seen.
 - Where a function does more than the op, the engine's op is not observed but replayed by the Baseline, which
   `baseline_check.py` holds to the sample by the operators it launches, not by their results.
 - `glue` catches a route that does other than the engine around the op, not a small error: that is the numbers' to

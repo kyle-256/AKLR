@@ -6,8 +6,9 @@ Run on the machine once that server has stopped, with the server's environment: 
 run's own directory. What a kernel was given is stored in its layout; the reference takes row-major, so each tensor is
 put back first.
 
-What the function returned with AKLR serving is held to what it returned without, as a whole and for every call: a
-route that drops or adds a step after the op shows there and nowhere else.
+What the function returned with AKLR serving, and left in the arguments it wrote, is held to what it was without, as a
+whole and for every call: a route that drops or adds a step after the op shows there and nowhere else. An argument only
+the run with AKLR wrote, which the contract does not have the kernel write, is listed under "stray".
 
 The engine's side of the numbers is what the function returned without AKLR. Where the function does more than the op
 (a sum over the ranks after it, more layers after it), that is not the op's output: there the contract's Baseline is run
@@ -148,9 +149,10 @@ def judged(question, dumps, run, plan_dir, device):
     registry = ContractRegistry.default()
     contract = registry.get(question["contract"])
     entry = {"compared": 0, "others": 0, "why_not": {}, "past_bound": [], "unbounded": []}
-    entry |= {"rulers": [], "glue": None, "glue_calls": 0, "calls": []}
-    pools, held, own, ready, shown = {}, {}, None, False, None
+    entry |= {"rulers": [], "glue": None, "glue_calls": 0, "stray": [], "calls": []}
+    pools, own, ready, shown = {}, None, False, None
     for file, dump in dumps:
+        held = {}  # of this call alone: what every call passed, kept, would fill the memory
         try:
             if contract.ranks is not None:
                 raise ValueError("a collective op is not compared here")
@@ -159,6 +161,9 @@ def judged(question, dumps, run, plan_dir, device):
                 if (dump["kernel"], tuple(dump["match"])) not in own:
                     entry["others"] += 1
                     continue
+            if dump["stray"]:  # listed whether or not the numbers of the call can be compared
+                where = f"{file.name}: request {dump['window'].split('.', 1)[1]}, call {dump['n']}"
+                entry["stray"].append(f"{where}: {', '.join(dump['stray'])}")
             kernel_call, call = calls_of(contract, dump, run / "dumps" / "blobs", held, device)
             filled = {n: t for n, t in zip(contract.outputs, dump["filled"]) if t is not None}
             names = list(filled)
@@ -249,13 +254,17 @@ def main(argv=None):
 
     plan = json.loads((plan_dir / "plan.json").read_text())
     group = plan["groups"][json.loads((run / "facts.json").read_text())["group"]]
-    dumps = [(file, torch.load(file, weights_only=True)) for file in sorted((run / "dumps").glob("*.pt"))]
+    # the saved calls of a server are tens of GiB: each is in memory only while it is compared
+    files = {}
+    for file in sorted((run / "dumps").glob("*.pt")):
+        dump = torch.load(file, weights_only=True, mmap=True)  # its tensors are not read for this
+        files.setdefault((dump["target"], dump["contract"]), []).append(file)
     found = {}
     for name in group["questions"]:
         question = plan["questions"][name]
-        asked = (question["target"], question["contract"])
-        if mine := [(file, dump) for file, dump in dumps if (dump["target"], dump["contract"]) == asked]:
-            found[name] = judged(question, mine, run, plan_dir, args.device)
+        if mine := files.get((question["target"], question["contract"])):
+            dumps = ((file, torch.load(file, weights_only=True)) for file in mine)
+            found[name] = judged(question, dumps, run, plan_dir, args.device)
             print(name, f"{found[name]['compared']} compared", found[name]["why_not"] or "")
     (run / "shadow.json").write_text(json.dumps(found, indent=1) + "\n")
     return 0

@@ -150,7 +150,7 @@ def equality(native, off, target, contract, alone):
         first = next((f"; {line['undigested']}" for line in lines if "undigested" in line), "")
         return UNDECIDED, f"no call could be compared: no inputs in common, or none written down{first}"
     if not returns_tensors(native, target):
-        return UNDECIDED, "the function returns no tensor: only the answers' text was compared"
+        return UNDECIDED, "the function returns and writes no tensor: only the answers' text was compared"
     return None, f"{compared} calls bit for bit as unpatched, and the same answers"
 
 
@@ -175,9 +175,16 @@ def shadowed(plan, run, native, name, question):
         )
     file = run.path / "shadow.json"
     entry = json.loads(file.read_text()).get(name) if file.is_file() else None
+    lines = run.calls.get(question["target"], [])
+    unsaved = next((line["unsaved"] for line in lines if "unsaved" in line), None)
+    if entry and entry["stray"]:
+        return FAILED, (
+            "with the kernel serving, the call writes what it leaves alone without AKLR: " + entry["stray"][0]
+        )
     if not entry or not entry["compared"]:
         if not entry:
             why = "no served call was saved" if file.is_file() else "shadow.py did not run"
+            why += f" ({unsaved})" if unsaved else ""
         elif entry["why_not"]:
             why = entry["why_not"]
         else:
@@ -186,10 +193,10 @@ def shadowed(plan, run, native, name, question):
     if entry["past_bound"]:
         return FAILED, f"past the contract's error bound: {entry['past_bound'][0]}"
     if not entry["glue_calls"]:
-        return UNDECIDED, "the function returns nothing to compare it with itself by"
+        return UNDECIDED, "the function returns and writes nothing to compare it with itself by"
     if not entry["glue"] <= plan["glue"]:
         return FAILED, (
-            "what the function returns with the kernel serving is not what it returns without AKLR: "
+            "what the function returns or writes with the kernel serving is not what it returns without AKLR: "
             f"{entry['glue']:.3g} apart, past {plan['glue']}"
         )
     by_baseline = "baseline" in entry["rulers"]
@@ -204,10 +211,12 @@ def shadowed(plan, run, native, name, question):
         return UNDECIDED, f"above the engine's in sum, but not in every request: {said}"
     if entry["unbounded"]:
         return UNDECIDED, f"the contract's error bound could not be checked: {entry['unbounded'][0]}"
-    if entry["why_not"]:
-        return UNDECIDED, f"some served calls could not be compared: {entry['why_not']}"
+    if entry["why_not"] or unsaved:
+        return UNDECIDED, f"some served calls could not be compared: {entry['why_not'] or unsaved}"
     against = ", against the contract's Baseline (the function does more than the op)" if by_baseline else ""
-    return SERVED, f"{entry['compared']} calls compared{against}: no error above the engine's"
+    capped = sum(bool(line.get("capped")) for line in lines)
+    left_out = f"; {capped} more calls of shapes compared here were left out, for the disk" if capped else ""
+    return SERVED, f"{entry['compared']} calls compared{against}: no error above the engine's{left_out}"
 
 
 def arms_of(plan, number):
