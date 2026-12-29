@@ -253,7 +253,7 @@ def test_why_nothing_was_accepted_says_where_the_candidate_goes(
     assert outcome.facts["measure"][0]["failed"] == failed
 
 
-def two_files(tmp_path, *results, accepted=None):
+def two_files(tmp_path, *results, accepted=None, first_row=None):
     """⑧ of a plan of two schema files where the machine says ``results`` of them; the first ``accepted`` or not."""
     run = Run(tmp_path)
     plan = run.outputs["patch", "measure_plan"]
@@ -265,7 +265,7 @@ def two_files(tmp_path, *results, accepted=None):
     files = brought(accepted, failed="" if accepted else "speed")
     first = json.loads(files[f"measured/{ITEM}/results.json"])[0]
     said = [
-        first,
+        first | (first_row or {}),
         *(first | {"schema": other, "suggested": False, "accepted": None} | one for one in results),
     ]
     files[f"measured/{ITEM}/results.json"] = json.dumps(
@@ -546,3 +546,25 @@ def test_the_next_round_s_change_holds_the_schema_file_of_a_kept_measurement(tmp
     ]
     change = (out / "next/next.diff").read_text()
     assert f"+++ b/{NAME}" in change and '"speedup": 1.2' in change
+
+
+@pytest.mark.parametrize(
+    "crashed, other, reason",
+    [
+        ({"card_sound": True}, "error", "precision"),
+        ({"card_sound": True}, "speed", "kernel_not_faster"),
+        ({"card_sound": True}, "did_not_run", "kernel_crashed"),  # every one of them took the process down
+        ({"card_sound": False}, "error", None),
+        ({"card_sound": "yes"}, "speed", None),
+        ({}, "speed", None),  # a record of before: nothing says the card was sound
+    ],
+)
+def test_a_crash_is_an_answer_only_where_the_card_was_seen_sound_after_it(tmp_path, crashed, other, reason):
+    second = {"failed": other} | (crashed if other == "did_not_run" else {})
+    outcome = two_files(tmp_path, second, first_row={"failed": "did_not_run"} | crashed)
+    if reason is None:
+        assert (outcome.status, outcome.reason) == (FAILED, "measure_did_not_run"), outcome
+    else:
+        assert (outcome.status, outcome.reason, outcome.destination) == (JUDGED, reason, "rolled_back"), (
+            outcome
+        )

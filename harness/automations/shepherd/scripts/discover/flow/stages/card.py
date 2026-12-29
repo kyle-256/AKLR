@@ -196,6 +196,7 @@ NOT_ACCEPTED = (
     ("did_not_run", "measure_did_not_run"),
     ("error", "precision"),
     ("speed", "kernel_not_faster"),
+    ("crashed", "kernel_crashed"),
 )
 
 
@@ -229,6 +230,12 @@ def measured(plan_dir, returned, schemas):
         ]
         digests = {name: one["sha256"] for name, one in accepted.items()}
         failed = {one.get("failed") for one in results}
+        # A kernel that took its process down has had its answer where the card was then seen to be sound in a new
+        # process: "card_sound". With no word of that, it may be the card that failed and the candidate is not judged.
+        if "did_not_run" in failed and all(
+            one.get("card_sound") is True for one in results if one.get("failed") == "did_not_run"
+        ):
+            failed = failed - {"did_not_run"} or {"crashed"}
         whys = "; ".join(str(one.get("why", "")) for one in results)[:2000]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         return FAILED, "measurement_record", f"{type(error).__name__}: {error}", {}
