@@ -5,6 +5,7 @@ it. Stand-in images of a few files; no model, no card and no sandbox."""
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -34,8 +35,23 @@ def write(path, said):
     path.write_text(said if isinstance(said, str) else json.dumps(said))
 
 
+def as_made(path):
+    """What lstat would say of the node root had made where a test has put a plain file: its own mode, the numbers of
+    its name. Anything else is as it is."""
+    found = os.lstat(path)
+    if not stat.S_ISREG(found.st_mode) or Path(path).name not in checkimage.NODES:
+        return found
+    numbers = os.makedev(*checkimage.NODES[Path(path).name])
+    return SimpleNamespace(st_mode=stat.S_IFCHR | stat.S_IMODE(found.st_mode), st_rdev=numbers)
+
+
+@pytest.fixture(autouse=True)
+def nodes(monkeypatch):
+    monkeypatch.setattr(checkimage, "node_status", as_made)
+
+
 def devices(directory):
-    """Stand-ins for the image's device nodes, which only root can make."""
+    """Plain files where the image has its device nodes, which only root can make; see as_made."""
     for name in checkimage.NODES:
         write(directory / "rootfs/dev" / name, "")
         (directory / "rootfs/dev" / name).chmod(0o666)
@@ -80,21 +96,54 @@ def test_nothing_that_serves_is_said_with_what_there_is_and_how_to_prepare_it(tm
     assert str(tmp_path) not in said  # a path of this machine is not for a record that is shown
 
 
+def answering(monkeypatch, name, status):
+    """``status`` is what stands at /dev/``name``, and the other nodes are as made."""
+    monkeypatch.setattr(
+        checkimage, "node_status", lambda path: status(path) if Path(path).name == name else as_made(path)
+    )
+
+
+def other_numbers(path):
+    return SimpleNamespace(st_mode=stat.S_IFCHR | 0o666, st_rdev=os.makedev(1, 5))
+
+
 @pytest.mark.parametrize(
     "shut, said",
     [
-        (lambda node: node.unlink(), "there is no /dev/null"),
-        (lambda node: node.chmod(0o644), "/dev/null is -rw-r--r--"),
-        (lambda node: (node.unlink(), node.symlink_to("/dev/null")), "/dev/null is lrwxrwxrwx"),
+        (lambda node, patch: node.unlink(), "there is no /dev/null"),
+        (lambda node, patch: node.chmod(0o644), "/dev/null is crw-r--r--"),
+        (lambda node, patch: (node.unlink(), node.symlink_to("/dev/null")), "/dev/null is a link"),
+        (lambda node, patch: answering(patch, "null", os.lstat), "/dev/null is an ordinary file"),
+        (lambda node, patch: answering(patch, "null", other_numbers), "/dev/null is the device 1:5, not 1:3"),
+        (
+            lambda node, patch: answering(patch, "null", lambda path: os.lstat(path.parent)),
+            "no character device",
+        ),
+        (
+            lambda node, patch: (node.parent.rename(node.parents[1] / "d"), node.parent.symlink_to("d")),
+            "/dev is",
+        ),
     ],
-    ids=["missing", "read only for others", "a link"],
+    ids=[
+        "missing",
+        "shut to others",
+        "a link",
+        "an ordinary file",
+        "other numbers",
+        "a directory",
+        "dev a link",
+    ],
 )
-def test_an_image_whose_devices_the_check_cannot_use_does_not_serve(tmp_path, shut, said):
+def test_an_image_whose_devices_are_not_what_the_check_needs_does_not_serve(
+    tmp_path, monkeypatch, shut, said
+):
     wanted = unpacked(tmp_path / "image")
-    shut(tmp_path / "image/rootfs/dev/null")
+    assert checkimage.choose(tmp_path / "image", wanted)  # it serves until one thing is wrong with it
+    shut(tmp_path / "image/rootfs/dev/null", monkeypatch)
     with pytest.raises(Stop) as stopped:
         checkimage.choose(tmp_path, wanted)
-    assert f"the checks run as nobody and cannot use its devices: {said}" in stopped.value.error
+    assert "its devices are not what the checks, run as nobody, need: " in stopped.value.error
+    assert said in stopped.value.error
 
 
 @pytest.mark.parametrize("crane", [None, "/usr/local/bin/crane"], ids=["without crane", "with crane"])

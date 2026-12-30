@@ -145,17 +145,34 @@ def aklr_copy(directory):
     return None
 
 
+def node_status(path):
+    """What stands at a device node's path, a link not followed. A test answers for it: only root can make a node."""
+    return os.lstat(path)
+
+
 def shut_nodes(directory):
-    """Which device nodes of the unpacked image a check, run as nobody, could not read and write, a few words each."""
+    """What of the unpacked image's device nodes is not what a check needs, a few words each. Each has to be the
+    character device of its name, open to nobody, whom the check runs as. Anything else in its place is refused: what
+    one check wrote into an ordinary file would be there for the next one to read."""
+    if Path(directory, "rootfs", "dev").is_symlink():
+        return ["/dev is a link"]
     shut = []
-    for name in NODES:
+    for name, numbers in NODES.items():
         try:
-            mode = Path(directory, "rootfs", "dev", name).lstat().st_mode
+            found = node_status(Path(directory, "rootfs", "dev", name))
         except OSError:
             shut.append(f"there is no /dev/{name}")
             continue
-        if not (stat.S_ISCHR(mode) or stat.S_ISREG(mode)) or mode & 0o006 != 0o006:
-            shut.append(f"/dev/{name} is {stat.filemode(mode)}")
+        if stat.S_ISLNK(found.st_mode):
+            shut.append(f"/dev/{name} is a link")
+        elif stat.S_ISREG(found.st_mode):
+            shut.append(f"/dev/{name} is an ordinary file")
+        elif not stat.S_ISCHR(found.st_mode):
+            shut.append(f"/dev/{name} is no character device")
+        elif (at := (os.major(found.st_rdev), os.minor(found.st_rdev))) != numbers:
+            shut.append(f"/dev/{name} is the device {at[0]}:{at[1]}, not {numbers[0]}:{numbers[1]}")
+        elif found.st_mode & 0o006 != 0o006:
+            shut.append(f"/dev/{name} is {stat.filemode(found.st_mode)}")
     return shut
 
 
@@ -178,7 +195,7 @@ def unfit(directory, digest, commit):
         if found := aklr_copy(directory):
             return f"it holds a copy of AKLR at {found}", ""
         if shut := shut_nodes(directory):
-            return f"the checks run as nobody and cannot use its devices: {', '.join(shut)}", ""
+            return f"its devices are not what the checks, run as nobody, need: {', '.join(shut)}", ""
     except (OSError, ValueError, KeyError, TypeError) as error:
         return f"it cannot be read: {type(error).__name__}", ""
     return "", installed

@@ -12,6 +12,7 @@ import sys
 import tarfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,21 @@ def write(path, said):
     path.write_text(said if isinstance(said, str) else json.dumps(said))
 
 
+def as_made(path):
+    """What lstat would say of the node root had made where there is a plain file: its own mode, the numbers of its
+    name. Anything else is as it is."""
+    found = os.lstat(path)
+    if not stat.S_ISREG(found.st_mode) or Path(path).name not in checkimage.NODES:
+        return found
+    numbers = os.makedev(*checkimage.NODES[Path(path).name])
+    return SimpleNamespace(st_mode=stat.S_IFCHR | stat.S_IMODE(found.st_mode), st_rdev=numbers)
+
+
+@pytest.fixture(autouse=True)
+def nodes(monkeypatch):
+    monkeypatch.setattr(checkimage, "node_status", as_made)
+
+
 def root_of_an_image(rootfs):
     write(rootfs / "src/aiter/aiter/__init__.py", "old")
     record = {"url": "file:///src/aiter", "dir_info": {"editable": True}, "vcs_info": {"commit_id": OLD}}
@@ -38,7 +54,7 @@ def root_of_an_image(rootfs):
     write(rootfs / SITE / "flydsl-1.0.dist-info/METADATA", "Version: 1.0")
     for record_of in (rootfs / SITE).glob("*.dist-info"):
         record_of.chmod(0o755)  # as an image holds them, whatever this run's umask is
-    # stand-ins for the device nodes, which only root can make
+    # plain files where an image has its device nodes, which only root can make; see as_made
     for name in checkimage.NODES:
         write(rootfs / "dev" / name, "")
         (rootfs / "dev" / name).chmod(0o666)
