@@ -31,11 +31,13 @@ def kept_cards(entry):
 
 
 def hold_the_machine_to(runner, image):
-    """Stops where the provider of machines can say that what it was set up with is not there for ``image``. One that
-    cannot say is not asked."""
+    """Stops where the provider of machines can say that what it was set up with is not there for ``image``, or that its
+    platform would cut a job on a machine short of the runner's limits: ③ and ⑧ ask for machines with those, and ⑧ would
+    hear of it hours later. One that cannot say is not asked."""
     try:
         machines = provider.load(runner["provider"], runner.get("provider_settings", {}))
-        faults = machines.machine_check(image) if hasattr(machines, "machine_check") else []
+        limits = new_sample.LIMITS | SECONDS | runner.get("limits_s", {})
+        faults = machines.machine_check(image, limits_s=limits) if hasattr(machines, "machine_check") else []
     except provider.MachineError as error:
         faults = [str(error)]
     if faults:

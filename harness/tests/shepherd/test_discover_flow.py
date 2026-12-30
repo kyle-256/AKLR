@@ -1472,7 +1472,7 @@ def test_the_machine_is_held_to_what_the_provider_says_of_its_set_up(monkeypatch
     asked = []
 
     class Says:
-        def machine_check(self, image):
+        def machine_check(self, image, limits_s=None):
             asked.append(image)
             return ["no TraceLens", "no cache"]
 
@@ -1483,6 +1483,32 @@ def test_the_machine_is_held_to_what_the_provider_says_of_its_set_up(monkeypatch
     assert asked == ["image@sha256:0"] and "no TraceLens; no cache" in refused.value.error
     monkeypatch.setattr(provider, "load", lambda name, settings: object())  # one that cannot say is not asked
     hold_the_machine_to(runner, "image@sha256:0")
+
+
+@pytest.mark.parametrize(
+    "written, over",
+    [({"card": 28800}, "card"), ({"capture": 28800}, "capture"), ({"card": 18000}, None), ({}, None)],
+)
+def test_a_limit_the_platform_would_cut_stops_before_any_machine(monkeypatch, written, over):
+    from discover import provider
+    from discover.flow.interface import Stop
+    from discover.flow.stages.preflight import hold_the_machine_to
+
+    class Caps:  # a provider whose platform lets a machine live 21600 s, and which adds 600 s to a job's own limit
+        def machine_check(self, image, limits_s=None):
+            # both limits are there to be held, also where the runner writes neither
+            return [
+                f"limits_s.{name} is too long" for name in ("capture", "card") if limits_s[name] + 600 > 21600
+            ]
+
+    monkeypatch.setattr(provider, "load", lambda name, settings: Caps())
+    runner = {"provider": "p", "limits_s": written}
+    if over is None:
+        hold_the_machine_to(runner, "image@sha256:0")
+        return
+    with pytest.raises(Stop, match="machine_not_ready") as refused:
+        hold_the_machine_to(runner, "image@sha256:0")
+    assert refused.value.error == f"limits_s.{over} is too long"
 
 
 def test_the_comparison_is_repeated_as_often_as_was_said_and_once_is_too_few(tmp_path):
