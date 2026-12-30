@@ -4,6 +4,7 @@ sandbox, on the way to it either, nothing special is opened and there is a limit
 import json
 import os
 import re
+import signal
 import sys
 from pathlib import Path
 
@@ -117,6 +118,50 @@ def run_of_a_check(tmp_path, monkeypatch, left, printed):
 
 
 SAID = 'FACTS {"verdict": "not_taken", "why": "no route"}'
+
+
+def stood_in(tmp_path, monkeypatch, ran):
+    """An image's directory and the sandbox stood in for by ``ran``; the case of a check of it."""
+    (tmp_path / "image/rootfs/tmp").mkdir(parents=True)
+    held = {"config": {"Env": ["PATH=/usr/bin", f"AITER_COMMIT={HELD}"]}}
+    (tmp_path / "image/config.json").write_text(json.dumps(held))
+    monkeypatch.setattr(verify, "tree_at", lambda repo, base, patch, into: into.mkdir())
+    monkeypatch.setattr(verify, "held", ran)
+    monkeypatch.setattr(os, "chown", lambda *args: None)
+    return {"device": {"arch": "a1", "hardware": "H1"}, "aiter": {"commit": HELD, "version": "1.0"}}
+
+
+def test_a_check_that_dies_says_by_what(tmp_path, monkeypatch):
+    error = "PermissionError: [Errno 13] Permission denied: '/dev/null'"
+
+    def died(command, limit):
+        said = f'Traceback (most recent call last):\n  File "x.py", line 1\n{error}\n'
+        return verify.subprocess.CompletedProcess(command, 1, "", said)
+
+    case = stood_in(tmp_path, monkeypatch, died)
+    result = verify.check("repo", "rev", case, None, tmp_path / "image")
+    assert result["why"] == f"the check ended with exit 1: {error}" and result["log"][-1] == error
+
+
+def test_a_check_that_is_told_to_end_leaves_no_directory_in_the_image(tmp_path, monkeypatch):
+    def told(command, limit):
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("the signal did not end the check")
+
+    case = stood_in(tmp_path, monkeypatch, told)
+    (tmp_path / "case.json").write_text(json.dumps(case))
+    words = ["verify.py", "--repo", "repo", "--base", "rev", "--case", str(tmp_path / "case.json")]
+    words += ["--image", str(tmp_path / "image"), "--out", str(tmp_path / "out.json")]
+    monkeypatch.setattr(sys, "argv", words)
+    # a handler that does nothing: a program that installs none of its own then fails here instead of ending pytest
+    before = signal.signal(signal.SIGTERM, lambda number, frame: None)
+    try:
+        with pytest.raises(SystemExit) as ended:
+            verify.main()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert ended.value.code == 128 + signal.SIGTERM
+    assert list((tmp_path / "image/rootfs/tmp").iterdir()) == [] and not (tmp_path / "out.json").exists()
 
 
 def test_a_check_takes_back_the_calls_it_recorded(tmp_path, monkeypatch):

@@ -33,7 +33,6 @@ from discover.flow import checkimage
 
 NOBODY = 65534
 CK = "3rdparty/composable_kernel"
-NODES = {"null": (1, 3), "zero": (1, 5), "random": (1, 8), "urandom": (1, 9)}
 COMPUTE_UNITS = 256
 # AITER sizes its compile jobs from /proc/meminfo, which the build's chroot does not have
 MEMINFO = "".join(
@@ -141,7 +140,7 @@ def replace(path, data):
 
 def unpack(image, out):
     if not shutil.which("crane"):
-        raise Refused("crane is not on PATH: install it, or give --from an unpacked directory of the image")
+        raise Refused(f"{checkimage.CRANE_WANTED} Or give --from an unpacked directory of the image.")
     manifest = output(["crane", "manifest", image])
     if f"sha256:{hashlib.sha256(manifest).hexdigest()}" != registry.image_digest(image):
         raise Refused("the manifest the registry gave is not the one the name's digest is of")
@@ -153,7 +152,7 @@ def unpack(image, out):
     if export.returncode:
         raise Refused("crane export failed")
     (out / "rootfs/dev").mkdir(exist_ok=True)
-    for name, numbers in NODES.items():
+    for name, numbers in checkimage.NODES.items():
         node = out / "rootfs/dev" / name
         if not node.exists():
             os.mknod(node, 0o666 | stat.S_IFCHR, os.makedev(*numbers))

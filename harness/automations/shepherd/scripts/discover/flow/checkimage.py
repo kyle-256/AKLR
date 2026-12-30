@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -27,6 +28,17 @@ SITES = ("opt/*/lib/python3*/*-packages", "usr/lib/python3*/*-packages", "usr/lo
 HEX = re.compile(r"[0-9a-f]{40}")
 LINKS = 40
 LOOKING = "looking for the image the checks without a card run in"
+# the device nodes an image needs below rootfs/dev, as (major, minor): an export of an image holds none
+NODES = {"null": (1, 3), "zero": (1, 5), "random": (1, 8), "urandom": (1, 9)}
+# crane unpacks an image and is not downloaded by any program here: what to fetch, held to the release's own sum
+CRANE_VERSION, CRANE_FILE = "v0.22.1", "go-containerregistry_Linux_x86_64.tar.gz"
+CRANE_SHA256 = "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0"
+CRANE_WANTED = (
+    f"crane is not on PATH: take it from go-containerregistry {CRANE_VERSION}, "
+    f"https://github.com/google/go-containerregistry/releases/download/{CRANE_VERSION}/{CRANE_FILE} "
+    f"(sha256 {CRANE_SHA256}), and put the crane it holds in a directory of PATH, such as /usr/local/bin. "
+    "Nothing is downloaded for you."
+)
 
 
 def directories(place):
@@ -133,6 +145,20 @@ def aklr_copy(directory):
     return None
 
 
+def shut_nodes(directory):
+    """Which device nodes of the unpacked image a check, run as nobody, could not read and write, a few words each."""
+    shut = []
+    for name in NODES:
+        try:
+            mode = Path(directory, "rootfs", "dev", name).lstat().st_mode
+        except OSError:
+            shut.append(f"there is no /dev/{name}")
+            continue
+        if not (stat.S_ISCHR(mode) or stat.S_ISREG(mode)) or mode & 0o006 != 0o006:
+            shut.append(f"/dev/{name} is {stat.filemode(mode)}")
+    return shut
+
+
 def unfit(directory, digest, commit):
     """``(why the unpacked image ``directory`` does not serve, "")`` or ``("", the commit of its AITER)``: ``digest``
     of the workload's image, ``commit`` of the AITER it is served on, or None where that is the image's own."""
@@ -151,6 +177,8 @@ def unfit(directory, digest, commit):
             return f"it holds AITER {installed[:12]}", ""
         if found := aklr_copy(directory):
             return f"it holds a copy of AKLR at {found}", ""
+        if shut := shut_nodes(directory):
+            return f"the checks run as nobody and cannot use its devices: {', '.join(shut)}", ""
     except (OSError, ValueError, KeyError, TypeError) as error:
         return f"it cannot be read: {type(error).__name__}", ""
     return "", installed
@@ -158,11 +186,12 @@ def unfit(directory, digest, commit):
 
 def how_to_prepare(image, commit):
     other = f" --aiter-commit {commit} --aiter-repo REPO --ck-repo REPO --flydsl-wheel FILE" if commit else ""
-    return (
+    said = (
         'Prepare one in a new directory below the one the runner\'s "check" "image" names: python3 -I '
         f"discover/patch/prepare_image.py --image {image} --out DIRECTORY/NAME{other} (it needs crane, or --from "
         "an unpacked directory of the image; see discover/patch/README.md)."
     )
+    return said if shutil.which("crane") else f"{said} {CRANE_WANTED}"
 
 
 def choose(place, image, commit=None):

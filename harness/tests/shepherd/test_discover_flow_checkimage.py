@@ -34,6 +34,13 @@ def write(path, said):
     path.write_text(said if isinstance(said, str) else json.dumps(said))
 
 
+def devices(directory):
+    """Stand-ins for the image's device nodes, which only root can make."""
+    for name in checkimage.NODES:
+        write(directory / "rootfs/dev" / name, "")
+        (directory / "rootfs/dev" / name).chmod(0o666)
+
+
 def unpacked(directory, commit=ONE, image="a", env=None, derived=False, record=None):
     """An unpacked image in ``directory`` of the image ``image``, with AITER ``commit``; its name as name@sha256:…"""
     config = {"config": {"Env": [f"AITER_COMMIT={env or commit}"]}}
@@ -43,6 +50,7 @@ def unpacked(directory, commit=ONE, image="a", env=None, derived=False, record=N
     write(directory / "config.json", said + ("\n" if derived else ""))
     record = record or {"vcs_info": {"commit_id": commit}}
     write(directory / SITE / "amd_aiter-1.dist-info/direct_url.json", record)
+    devices(directory)
     return f"repo/{image}@sha256:{hashlib.sha256((directory / 'manifest.json').read_bytes()).hexdigest()}"
 
 
@@ -70,6 +78,40 @@ def test_nothing_that_serves_is_said_with_what_there_is_and_how_to_prepare_it(tm
         f"discover/patch/prepare_image.py --image {wanted} --out DIRECTORY/NAME --aiter-commit {ONE} " in said
     )
     assert str(tmp_path) not in said  # a path of this machine is not for a record that is shown
+
+
+@pytest.mark.parametrize(
+    "shut, said",
+    [
+        (lambda node: node.unlink(), "there is no /dev/null"),
+        (lambda node: node.chmod(0o644), "/dev/null is -rw-r--r--"),
+        (lambda node: (node.unlink(), node.symlink_to("/dev/null")), "/dev/null is lrwxrwxrwx"),
+    ],
+    ids=["missing", "read only for others", "a link"],
+)
+def test_an_image_whose_devices_the_check_cannot_use_does_not_serve(tmp_path, shut, said):
+    wanted = unpacked(tmp_path / "image")
+    shut(tmp_path / "image/rootfs/dev/null")
+    with pytest.raises(Stop) as stopped:
+        checkimage.choose(tmp_path, wanted)
+    assert f"the checks run as nobody and cannot use its devices: {said}" in stopped.value.error
+
+
+@pytest.mark.parametrize("crane", [None, "/usr/local/bin/crane"], ids=["without crane", "with crane"])
+def test_what_to_fetch_is_said_only_where_an_image_has_to_be_made_and_crane_is_missing(
+    tmp_path, monkeypatch, crane
+):
+    monkeypatch.setattr(checkimage.shutil, "which", lambda name: crane)
+    wanted = unpacked(tmp_path / "other", image="other")
+    with pytest.raises(Stop) as stopped:
+        checkimage.choose(
+            tmp_path, wanted.replace("repo/other@", "repo/a@").rsplit(":", 1)[0] + ":" + "0" * 64
+        )
+    said = stopped.value.error
+    for word in (checkimage.CRANE_VERSION, checkimage.CRANE_SHA256, "/usr/local/bin"):
+        assert (word in said) is (crane is None), said
+    # an image that is there needs no crane
+    assert checkimage.choose(tmp_path, wanted) == (tmp_path / "other", ONE)
 
 
 @pytest.mark.parametrize(

@@ -38,6 +38,11 @@ command runs as root. Only SGLang calls can be checked without a card today.
   An image that holds a copy of AKLR, or that something was installed into after it was unpacked, is refused: the
   checks are of the tree under test.
 
+  The checks run as nobody, so the preparation, and ① of a run, refuse an image whose `dev/null`, `zero`, `random` or
+  `urandom` is missing or shut to other users. `crane` is not downloaded for you: where an image has to be unpacked and
+  it is not on `PATH`, the message says which release to take, its sha256 and where to put it. A run that finds its
+  image prepared needs no `crane`.
+
   The flow's `check.image` may also name a directory that holds several of these. It takes the one unpacked from the
   workload's image whose installed AITER is the one the workload is served on, and stops at ① where none is. An image
   into which another AITER was installed keeps the first `manifest.json`; its `config.json` names that AITER in

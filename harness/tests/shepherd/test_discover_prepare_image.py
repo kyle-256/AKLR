@@ -5,6 +5,7 @@ of a few files; the build of the modules is stood in for, as it compiles for an 
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -37,6 +38,10 @@ def root_of_an_image(rootfs):
     write(rootfs / SITE / "flydsl-1.0.dist-info/METADATA", "Version: 1.0")
     for record_of in (rootfs / SITE).glob("*.dist-info"):
         record_of.chmod(0o755)  # as an image holds them, whatever this run's umask is
+    # stand-ins for the device nodes, which only root can make
+    for name in checkimage.NODES:
+        write(rootfs / "dev" / name, "")
+        (rootfs / "dev" / name).chmod(0o666)
 
 
 def unpacked(directory):
@@ -198,9 +203,25 @@ esac
 """
 
 
-def test_without_a_directory_to_start_from_the_image_is_unpacked_with_crane(tmp_path, monkeypatch, built):
+@pytest.fixture
+def mknod(monkeypatch):
+    """mknod as any user may call it: a plain file, of the mode asked for under the umask, as mknod's own is."""
+    asked = {}
+
+    def stand_in(path, mode, device):
+        asked[Path(path).name] = (stat.S_ISCHR(mode), device)
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL, stat.S_IMODE(mode)))
+
+    monkeypatch.setattr(prepare_image.os, "mknod", stand_in)
+    return asked
+
+
+def test_without_a_directory_to_start_from_the_image_is_unpacked_with_crane(
+    tmp_path, monkeypatch, built, mknod
+):
     made = tmp_path / "registry"
     image = unpacked(made)
+    shutil.rmtree(made / "rootfs/dev")  # an export of an image holds no device nodes
     with tarfile.open(made / "rootfs.tar", "w") as held:
         held.add(made / "rootfs", arcname=".")
     write(tmp_path / "bin/crane", CRANE.format(made=made))
@@ -208,9 +229,9 @@ def test_without_a_directory_to_start_from_the_image_is_unpacked_with_crane(tmp_
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
     prepare_image.main(["--image", image, "--out", str(tmp_path / "out")])
     assert checkimage.choose(tmp_path / "out", image) == (tmp_path / "out", OLD)
-    assert (tmp_path / "out/rootfs/dev/null").is_char_device()
+    assert mknod == {name: (True, os.makedev(*numbers)) for name, numbers in checkimage.NODES.items()}
     # the checks run as nobody: every node has to be open to it, whatever the umask of the preparation
-    for name in prepare_image.NODES:
+    for name in checkimage.NODES:
         assert stat.S_IMODE((tmp_path / "out/rootfs/dev" / name).stat().st_mode) == 0o666, name
     # what the registry gives is held to the digest asked for
     write(made / "manifest.json", "{}")
@@ -285,7 +306,7 @@ def test_the_build_targets_what_the_image_s_own_did(tmp_path, monkeypatch, liste
 
 def test_without_crane_it_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr(prepare_image.shutil, "which", lambda name: None)
-    with pytest.raises(SystemExit, match="crane is not on PATH"):
+    with pytest.raises(SystemExit, match=f"crane is not on PATH: .*{checkimage.CRANE_SHA256}"):
         prepare_image.main(["--image", f"a@sha256:{'0' * 64}", "--out", str(tmp_path / "out")])
     with pytest.raises(SystemExit):
         prepare_image.main(["--image", "a:latest", "--out", str(tmp_path / "other")])

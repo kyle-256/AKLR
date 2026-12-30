@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -373,7 +374,9 @@ def check(repo, base, case, patch, image, limit=600, calls=None, aiter_repo=None
             result = verdict.undecided("the check's output holds its facts more than once")
         elif done.returncode or not lines:
             tail = (done.stderr or done.stdout).strip().splitlines()[-30:]
-            result = verdict.undecided(f"the check ended with exit {done.returncode}", {"log": tail})
+            # the last line a failed Python says is the error: a reader has to see it without opening the record
+            said = f": {tail[-1].strip()[:300]}" if tail else ""
+            result = verdict.undecided(f"the check ended with exit {done.returncode}{said}", {"log": tail})
         else:
             try:
                 facts = json.loads(lines[0][len("FACTS ") :])
@@ -420,6 +423,8 @@ def main():
     parser.add_argument("--builder", help="a build.py that makes the outer arguments of the sampled call")
     parser.add_argument("--build-only", action="store_true", help="only say whether the built call stands")
     args = parser.parse_args()
+    # told to end, this program ends as any other error does: the check in the image is ended and its directory removed
+    signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
     case = json.loads(Path(args.case).read_text())
     if args.builder:
         case |= {"builder": Path(args.builder).read_text(), "build_only": args.build_only}
