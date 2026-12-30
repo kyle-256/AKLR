@@ -66,6 +66,15 @@ Where one is missing they are skipped and say which. They take a few minutes, mo
 - For real models: the `claude` command on `PATH`, and the model service in `ANTHROPIC_BASE_URL` and
   `ANTHROPIC_API_KEY` (or `MODEL_BASE_URL` and `MODEL_API_KEY`). `DISCOVER_MODEL` picks another model than the default,
   `claude-opus-5-6`. `budget.json` limits the requests and tokens of one run.
+
+  The two phases are analysed at once, up to `--parallel` agents each, and each counts what it spends on its own: a
+  request the limit refuses ends the phase that made it and leaves the other to be finished, ranked and handed on. A
+  phase so ended is recorded as `not_analysed` and said first in `overview.md` and in the run's report: nothing was
+  concluded about it. `--resume` takes such a run up again. Until the analyses are done, the phase with the smaller part
+  of a request's time may spend no more than its part of the hot spots; where less is left after them than they cost,
+  the reviews take turns, the larger part first. A model served by another process (`DISCOVER_MODEL_SOCKET`) cannot
+  be counted by phase, and the phases are analysed one after the other. The agents cannot send a command to the
+  background: waiting for one lets their cached context run out.
 - Landlock ABI 3 or later, `unshare` with user, network, IPC and process namespaces, and `setpriv`, for the demo and
   replays too: the job's programs that read a sample or an agent's answer run apart (`sandbox.apart`), and where the
   machine lets nothing run apart the run stops. Where AppArmor grants an ordinary user's namespace nothing, as Ubuntu

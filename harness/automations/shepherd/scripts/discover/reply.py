@@ -170,7 +170,11 @@ def build(results, places=(), environ=None):
     # A phase of the pack that left no list is as unread as one whose list is broken.
     packed = {index.parents[1].name for index in results.glob("pack/*/evidence/index.json")}
     if said["ok"] and (unread := sorted({*said["unread"], *packed - said["phases"].keys()})):
-        why = scrub(f"No ranked list could be read for: {', '.join(unread)}.")
+        cut = (read(results / "run/run_record.json") or {}).get("not_analysed") or {}
+        why = f"No ranked list could be read for: {', '.join(unread)}."
+        if ended := sorted(set(unread) & set(cut)):
+            why += f" Not analysed, the model limit was reached: {', '.join(ended)}."
+        why = scrub(why)
         said |= {"ok": False, "stage": "rank", "why": why, "unread": unread}
     if not said["ok"]:
         # The reply posts nothing that such a run had ranked, so the file that leaves the runner holds none either.

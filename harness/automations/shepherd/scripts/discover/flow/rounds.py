@@ -327,10 +327,13 @@ def write(context, complete):
             said["candidates"] = {
                 "path": str(found.relative_to(context.out)),
                 "sha256": record["outputs"]["candidates"]["sha256"],
+                "not_analysed": record.get("facts", {}).get("not_analysed", []),
             }
             config |= {"base_commit": context.fixed["tree"], "sample": said["sample"], "again": False}
         else:
             said["why"] = "nothing was kept and nothing is left untried"
+            if cut := context.record("discover")[0].get("facts", {}).get("not_analysed"):
+                said["why"] += f" of what was analysed; not analysed: {', '.join(cut)}"
         if said["kind"] != "none":
             state.write_json(directory / "flow.json", config)
             state.write_json(directory / "runner.json", runner)

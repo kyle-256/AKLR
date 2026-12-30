@@ -1,5 +1,6 @@
 """report.md and report.json of a run, made from its records alone."""
 
+from discover import run
 from discover.flow import rounds, routing, state
 from discover.flow.interface import FAILED, JUDGED, PASSED
 
@@ -38,6 +39,8 @@ def collect(records, stages, ended, reached):
             said["earlier_programs"].append(stage.name)
         if stage.name == "discover":
             said["unbounded"] = record.get("facts", {}).get("unbounded", [])
+            if cut := record.get("facts", {}).get("not_analysed"):
+                said["not_analysed"] = cut
         if "table" not in record:
             continue
         for item, entry in record["items"].items():
@@ -114,6 +117,8 @@ def measured_earlier(records, index, stage, candidates):
 
 def markdown(said):
     lines = [f"# Run {said['ended']}", ""]
+    if cut := said.get("not_analysed"):  # first, so that no list below is read as all there is
+        lines += [run.NOT_ANALYSED.format(", ".join(cut)), ""]
     used = said["used"]
     lines += [f"Machines started: {used['machine_starts']}. Card hours: {used['card_hours']:.2f}.", ""]
     if model := used.get("model"):

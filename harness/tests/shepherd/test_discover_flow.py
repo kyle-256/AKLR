@@ -968,6 +968,70 @@ def test_candidates_of_both_phases_are_ranked_by_what_they_could_save_of_a_reque
     assert "is not known of prefill-Q7" in report.markdown(said)
 
 
+def test_a_side_that_was_not_analysed_is_the_first_thing_a_report_says(tmp_path):
+    from discover.flow import report
+
+    record = dict.fromkeys(("attempt", "seconds", "level", "reason", "step", "error"), "")
+    record |= {"stage": "discover", "label": "4", "status": "passed", "programs": "p"}
+    record["facts"] = {"not_analysed": ["prefill"]}
+    records = SimpleNamespace(out=tmp_path, latest=lambda *_: (record, tmp_path))
+    records.run = lambda: {"used": {"machine_starts": 0, "card_hours": 0}, "log": [{"programs": "p"}]}
+    said = report.collect(records, [SimpleNamespace(name="discover", label="4")], 0, 1)
+    assert said["not_analysed"] == ["prefill"]
+    first = report.markdown(said).splitlines()[2]
+    assert first.startswith("**Not analysed: prefill.**") and "no opportunity" in first
+
+
+def test_the_analysis_says_which_side_it_did_not_analyse_and_a_following_round_still_does(
+    tmp_path, monkeypatch
+):
+    from discover.flow.stages import analyse
+
+    def analysed(argv):
+        out = Path(argv[argv.index("--out") + 1])
+        (out / "run/decode/rank").mkdir(parents=True)
+        (out / "run/decode/rank/ranked.json").write_text("{}")
+        (out / "run/run_record.json").write_text(json.dumps({"not_analysed": {"prefill": "spent"}}))
+        (out / "job.json").write_text(json.dumps({"ok": True}))
+        return 0
+
+    monkeypatch.setattr(analyse.job, "main", analysed)
+    entry = tmp_path / "entry.json"
+    entry.write_text(json.dumps({"id": "a-sample"}))
+    context = SimpleNamespace(after=None, rehearsal=False, config={"workload": "w", "concurrency": 1})
+    context.output = lambda *_: entry
+    context.model_budget = lambda out: out / "budget.json"
+    (tmp_path / "out").mkdir()
+    done = analyse.Analyse().run(context, tmp_path / "out")
+    assert done.facts["not_analysed"] == ["prefill"]
+
+    listed = {"path": str(tmp_path / "out/candidates.json"), "not_analysed": ["prefill"]}
+    listed["sha256"] = analyse.state.digest_bytes((tmp_path / "out/candidates.json").read_bytes())
+    context.after = {"kind": "continue", "candidates": listed, "round": 2}
+    (tmp_path / "next").mkdir()
+    assert analyse.Analyse().run(context, tmp_path / "next").facts["not_analysed"] == ["prefill"]
+
+
+@pytest.mark.parametrize("cut", [[], ["prefill"]])
+def test_a_run_with_nothing_left_says_what_it_never_analysed(tmp_path, monkeypatch, cut):
+    from discover.flow import rounds
+
+    (tmp_path / "kept.json").write_text(json.dumps({"kept": []}))
+    saved, facts = [], {"decide": {"candidates": {}}, "discover": {"not_analysed": cut}}
+    records = SimpleNamespace(run=lambda: {"used": {}}, save_run=saved.append)
+    context = SimpleNamespace(out=tmp_path, records=records, rehearsal=False, after=None)
+    context.record = lambda stage: ({"facts": facts[stage]}, tmp_path)
+    context.output = lambda stage, name: tmp_path / "kept.json"
+    context.facts = lambda stage: {"sample": "a-sample"}
+    context.fixed, context.runner_file = {"tree": "c1"}, tmp_path / "kept.json"
+    context.config = {"workload": "w", "concurrency": 1, "goal": "g", "limits": {}}
+    monkeypatch.setattr(rounds, "_decided", lambda *_: ([], []))
+    rounds.write(context, True)
+    why = json.loads((tmp_path / "next/next.json").read_text())["why"]
+    assert why.startswith("nothing was kept and nothing is left untried")
+    assert why.endswith("; not analysed: prefill") if cut else "analysed" not in why
+
+
 def test_a_candidate_that_could_save_next_to_nothing_takes_no_place_among_the_candidates(tmp_path):
     from discover.flow.stages import analyse
     from discover.flow.stages.patch import Patch

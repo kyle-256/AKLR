@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -204,7 +205,7 @@ elif "silent" not in words:
     if again and "careless" in words:  # anything added to an item makes it another claim
         item["had_bad"] = json.loads((here / "previous.json").read_text())["items"][0].get("bad", False)
     (here / "answers.json").write_text(json.dumps({"items": [item]}))
-print(json.dumps({"type": "result", "subtype": "success", "is_error": False}))
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "usage": {"input_tokens": 5}}))
 """
 
 MERGE = """
@@ -647,6 +648,206 @@ def test_the_run_stops_once_the_budget_refuses_a_request():
     assert budget.take() is None and budget.take() == "requests"
     with pytest.raises(run.Stopped, match="requests 1 / 1.*stopped at decode/logs/review, which can"):
         run.spent(budget, "decode/logs/review")
+
+
+def test_a_side_counts_its_own_and_the_runs_and_its_cap_refuses_only_it():
+    whole = endpoint.Budget(limits(requests=10, weighted_input_tokens=100), {"input_tokens": 1})
+    first, second = endpoint.Side(whole), endpoint.Side(whole, 0.5)
+    assert second.take() is None
+    second.add({"input_tokens": 50, "output_tokens": 3})
+    assert second.take() == "weighted_input_tokens" and first.take() is None
+    assert second.report()["refused"] == 1 and first.report()["refused"] == 0
+    assert second.report()["used"] == limits(1, 50, 3, 50) and whole.report()["used"] == limits(2, 50, 3, 50)
+    assert whole.report()["refused"] == 0
+    second.open()
+    assert second.take() is None
+    first.add({"input_tokens": 50})  # now the run's own limit is reached, and each learns of it by asking
+    assert second.take() == "weighted_input_tokens" and whole.report()["refused"] == 1
+    assert second.report()["refused"] == 2 and first.report()["refused"] == 0
+
+
+def reviews_after(turns, name, cost, said):
+    turns.analysed(name, cost)
+    said.append(f"{name} reviews")
+
+
+@pytest.mark.parametrize("spent_of_100, together", [(40, True), (70, False)])
+def test_reviews_run_side_by_side_only_where_what_the_analyses_cost_is_left(spent_of_100, together):
+    budget = endpoint.Budget(limits(weighted_input_tokens=100), {"input_tokens": 1})
+    budget.add({"input_tokens": spent_of_100})
+    turns, said = run.Turns(["decode", "prefill"], budget), []
+    second, first = (
+        threading.Thread(target=reviews_after, args=(turns, name, spent_of_100 / 2, said), daemon=True)
+        for name in ("prefill", "decode")
+    )
+    second.start()
+    second.join(0.2)
+    assert said == []  # nobody reviews before every side has analysed
+    first.start()
+    first.join(5)
+    second.join(0.5)
+    assert sorted(said) == (["decode reviews", "prefill reviews"] if together else ["decode reviews"])
+    turns.end("decode")
+    second.join(5)
+    assert not second.is_alive() and sorted(said) == ["decode reviews", "prefill reviews"]
+
+
+def test_a_side_that_ended_before_it_had_analysed_holds_nobody_up():
+    turns, said = run.Turns(["decode", "prefill"], endpoint.Budget(limits(), {})), []
+    turns.end("decode")
+    reviews_after(turns, "prefill", 1, said)
+    assert said == ["prefill reviews"]
+
+
+def stand_in_packs(tmp_path, parts=(0.8, 0.2), hot=(1, 3)):
+    """``[(name, pack)]`` of two sides as far as their order and share are read of them."""
+    found = []
+    for name, part, items in zip(("decode", "prefill"), parts, hot, strict=True):
+        at = tmp_path / name
+        write(at / "time.json", json.dumps({"request": {"phase_fraction": part}}))
+        found.append((name, SimpleNamespace(evidence=at, index={"items": dict.fromkeys(range(items))})))
+    return found
+
+
+@pytest.mark.parametrize(
+    "parts, held",
+    [((0.8, 0.2), {"decode": None, "prefill": 750}), ((0.2, 0.8), {"decode": 250, "prefill": None})],
+)
+def test_sides_run_at_once_and_the_smaller_part_of_a_request_is_held_to_its_hot_spots(tmp_path, parts, held):
+    budget = endpoint.Budget(limits(weighted_input_tokens=1000), {"input_tokens": 1})
+    met, caps = threading.Barrier(2), {}
+
+    def analyse(name, pack, side, analysed):
+        caps[name] = side.cap.get("weighted_input_tokens")
+        met.wait(20)  # broken where one waits for the other to end
+        analysed(1)
+        assert side.cap == {}
+
+    assert run.every_side(stand_in_packs(tmp_path, parts), budget, True, analyse) == {}
+    assert caps == held
+
+
+@pytest.mark.parametrize("side_by_side", [True, False])
+def test_the_limit_ends_the_side_that_met_it_and_no_other(tmp_path, side_by_side):
+    ran = []
+
+    def analyse(name, pack, side, analysed):
+        if name == "decode":
+            raise run.Spent("the run's model budget is spent: x")
+        ran.append(name)
+
+    budget = endpoint.Budget(limits(), {})
+    cut = run.every_side(stand_in_packs(tmp_path), budget, side_by_side, analyse)
+    assert cut == {"decode": "the run's model budget is spent: x"} and ran == ["prefill"]
+
+
+@pytest.mark.parametrize("side_by_side", [True, False])
+def test_a_limit_that_leaves_no_side_and_any_other_stop_end_the_run(tmp_path, side_by_side):
+    budget, packs = endpoint.Budget(limits(), {}), stand_in_packs(tmp_path)
+
+    def spent(name, *_):
+        raise run.Spent(f"spent {name}")
+
+    with pytest.raises(run.Spent, match="spent decode"):
+        run.every_side(packs, budget, side_by_side, spent)
+
+    ran = []
+
+    def broken(name, pack, side, analysed):
+        ran.append(name)
+        if name == "decode":
+            raise run.Stopped("the answers could not be merged")
+
+    with pytest.raises(run.Stopped, match="could not be merged"):
+        run.every_side(packs, budget, side_by_side, broken)
+    # one that runs at once ends by itself; in turns, nothing is started after it
+    assert sorted(ran) == (["decode", "prefill"] if side_by_side else ["decode"])
+
+
+OVERVIEW = """
+import pathlib, sys
+at = sys.argv.index("--out")
+named = [word.split("=")[0] for word in sys.argv[at + 2 :]]
+pathlib.Path(sys.argv[at + 1]).write_text("# Overview of " + " ".join(named))
+"""
+
+
+def refusing(monkeypatch, *cut):
+    """Have the model limit refuse one request of each of the reviews named in ``cut``."""
+    real = run.spent
+
+    def spent(budget, at=""):
+        if at in cut:
+            budget.refused.append("weighted_input_tokens")
+        return real(budget, at)
+
+    monkeypatch.setattr(run, "spent", spent)
+
+
+def test_each_side_says_what_its_analyses_cost_before_it_reviews(tmp_path, client, monkeypatch):
+    pack = make_pack(tmp_path, {"decode": {"g1": "", "g2": ""}, "prefill": {"g1": ""}})
+    said, real = [], run.Turns.analysed
+
+    def analysed(turns, name, cost):
+        said.append((name, cost))
+        real(turns, name, cost)
+
+    monkeypatch.setattr(run.Turns, "analysed", analysed)
+    assert run.main([*given(pack), "--out", str(tmp_path / "out")], client=client) == 0
+    assert sorted(said) == [("decode", 10), ("prefill", 5)]  # each agent of the stand-in says it used 5
+
+
+def test_sides_take_turns_where_they_cannot_be_counted_apart(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        run, "every_side", lambda phases, budget, side_by_side, _: seen.append(side_by_side) or {}
+    )
+    monkeypatch.delenv("DISCOVER_MODEL_SOCKET", raising=False)
+    pack = make_pack(tmp_path, {"decode": {"g1": ""}, "prefill": {"g1": ""}})
+    assert run.main([*given(pack), "--out", str(tmp_path / "one")], client=("none",)) == 0
+    args = [*given(pack), "--out", str(tmp_path / "recorded"), "--replay", str(tmp_path)]
+    assert run.main(args, client=("none",)) == 0
+    monkeypatch.setenv("DISCOVER_MODEL_SOCKET", "/nowhere")
+    monkeypatch.setattr(run.endpoint, "RemoteBudget", lambda _: SimpleNamespace(report=dict))
+    assert run.main([*given(pack), "--out", str(tmp_path / "another")], client=("none",)) == 0
+    assert seen == [True, False, False]
+
+
+def test_a_side_the_limit_ends_is_said_not_analysed_and_the_other_goes_on(tmp_path, client, monkeypatch):
+    pack = make_pack(tmp_path, {"decode": {"g1": ""}, "prefill": {"g1": ""}})
+    rank, overview = write(tmp_path / "rank.py", RANK), write(tmp_path / "overview.py", OVERVIEW)
+    out = tmp_path / "out"
+    args = [*given(pack), "--out", str(out), "--rank", str(rank), "--overview", str(overview)]
+    with monkeypatch.context() as patch:
+        refusing(patch, "prefill/logs/review")
+        assert run.main(args, client=client) == 0
+
+    record = read(out / "run_record.json")
+    assert record["outcome"] == "done" and list(record["not_analysed"]) == ["prefill"]
+    assert "stopped at prefill/logs/review" in record["not_analysed"]["prefill"]
+    assert "prefill/not_analysed" in record["stages"] and "decode/rank" in record["stages"]
+    assert (out / "decode/rank/report.md").is_file()
+    assert not (out / "prefill/rank").exists() and not (out / "prefill/reviewed.json").exists()
+    said = (out / "overview.md").read_text()
+    assert said.startswith("**Not analysed: prefill.**") and said.endswith("# Overview of decode")
+
+    # with more to spend it is resumed: what had finished is taken, and the side that was cut is analysed
+    again = tmp_path / "resumed"
+    assert run.main([*given(pack), "--out", str(again), "--resume", str(out)], client=client) == 0
+    record = read(again / "run_record.json")
+    assert "not_analysed" not in record and (again / "prefill/reviewed.json").is_file()
+    assert "decode/logs/review/r1" in record["resumed"]["reused"]
+    assert record["resumed"]["stopped_why"] == "not analysed: prefill"
+
+
+def test_a_limit_that_ends_every_side_stops_the_run_to_be_resumed(tmp_path, client, monkeypatch):
+    pack = make_pack(tmp_path, {"decode": {"g1": ""}, "prefill": {"g1": ""}})
+    out = tmp_path / "out"
+    refusing(monkeypatch, "prefill/logs/review", "decode/logs/review")
+    assert run.main([*given(pack), "--out", str(out)], client=client) == 1
+    record = read(out / "run_record.json")
+    assert record["outcome"].startswith("stopped: the run's model budget is spent")
+    assert "not_analysed" not in record
 
 
 def interrupted(monkeypatch, tmp_path, pack, client, nth):

@@ -85,6 +85,7 @@ class Analyse(Stage):
         found = json.loads(data)
         state.write_json(out / "candidates.json", found)
         facts = {"count": len(found), "from_round": context.after["round"] - 1, "unbounded": unbounded(found)}
+        facts["not_analysed"] = listed.get("not_analysed", [])
         return Done({"candidates": "candidates.json"}, facts, items=list(found))
 
     def run(self, context, out):
@@ -110,5 +111,7 @@ class Analyse(Stage):
             raise Stop("analysis_failed", str(said.get("stage")), str(said.get("why"))[-2000:])
         found = candidates_of(out / "job/run")
         state.write_json(out / "candidates.json", found)
-        facts = {"count": len(found), "unbounded": unbounded(found)}
+        # sides the model limit ended have no candidates, which says nothing of what they hold
+        cut = sorted(state.read_json(out / "job/run/run_record.json").get("not_analysed", {}))
+        facts = {"count": len(found), "unbounded": unbounded(found), "not_analysed": cut}
         return Done({"candidates": "candidates.json"}, facts, items=list(found))

@@ -70,6 +70,8 @@ def settings(directory, model):
         **dict.fromkeys(named, model),
         "CLAUDE_CONFIG_DIR": str(directory / "home/.claude"),
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        # an agent that waits for a command it sent to the background lets its cached context run out
+        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "DISABLE_AUTOUPDATER": "1",
         "DISABLE_TELEMETRY": "1",
