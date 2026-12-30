@@ -5,6 +5,7 @@ of a few files; the build of the modules is stood in for, as it compiles for an 
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tarfile
@@ -208,6 +209,9 @@ def test_without_a_directory_to_start_from_the_image_is_unpacked_with_crane(tmp_
     prepare_image.main(["--image", image, "--out", str(tmp_path / "out")])
     assert checkimage.choose(tmp_path / "out", image) == (tmp_path / "out", OLD)
     assert (tmp_path / "out/rootfs/dev/null").is_char_device()
+    # the checks run as nobody: every node has to be open to it, whatever the umask of the preparation
+    for name in prepare_image.NODES:
+        assert stat.S_IMODE((tmp_path / "out/rootfs/dev" / name).stat().st_mode) == 0o666, name
     # what the registry gives is held to the digest asked for
     write(made / "manifest.json", "{}")
     with pytest.raises(SystemExit, match="not the one the name's digest is of"):

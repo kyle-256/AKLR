@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -153,8 +154,10 @@ def unpack(image, out):
         raise Refused("crane export failed")
     (out / "rootfs/dev").mkdir(exist_ok=True)
     for name, numbers in NODES.items():
-        if not (out / "rootfs/dev" / name).exists():
-            os.mknod(out / "rootfs/dev" / name, 0o666 | 0o020000, os.makedev(*numbers))
+        node = out / "rootfs/dev" / name
+        if not node.exists():
+            os.mknod(node, 0o666 | stat.S_IFCHR, os.makedev(*numbers))
+            node.chmod(0o666)  # mknod takes the umask off the mode, and the checks open them as nobody
 
 
 def share(image, source, out):
