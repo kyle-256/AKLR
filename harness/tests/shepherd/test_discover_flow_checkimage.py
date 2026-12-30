@@ -66,8 +66,30 @@ def test_nothing_that_serves_is_said_with_what_there_is_and_how_to_prepare_it(tm
     assert f"{wanted} with AITER {ONE[:12]} installed" in said
     assert f"old: it holds AITER {TWO[:12]}" in said and "elsewhere: it was unpacked from sha256:" in said
     assert "bare: it has no manifest.json" in said
-    assert f"discover/patch/README.md says, and install AITER {ONE}" in said
+    assert (
+        f"discover/patch/prepare_image.py --image {wanted} --out DIRECTORY/NAME --aiter-commit {ONE} " in said
+    )
     assert str(tmp_path) not in said  # a path of this machine is not for a record that is shown
+
+
+@pytest.mark.parametrize(
+    ("holds", "found"),
+    [
+        (["rootfs/tmp/left/repo/aklr/core", "rootfs/tmp/left/repo/aklr/plugins"], "/tmp/left/repo/aklr"),
+        ([f"{SITE}/aklr-0.0.0+auto.dist-info"], f"/{SITE.removeprefix('rootfs/')}/aklr-0.0.0+auto.dist-info"),
+        (["rootfs/usr/share/aklr/core"], None),
+    ],
+)
+def test_an_image_that_holds_an_aklr_of_its_own_does_not_serve(tmp_path, holds, found):
+    wanted = unpacked(tmp_path / "image")
+    for one in holds:
+        (tmp_path / "image" / one).mkdir(parents=True)
+    if not found:
+        assert checkimage.choose(tmp_path, wanted) == (tmp_path / "image", ONE)
+        return
+    with pytest.raises(Stop) as stopped:
+        checkimage.choose(tmp_path, wanted)
+    assert f"image: it holds a copy of AKLR at {found}" in stopped.value.error
 
 
 def test_a_name_without_a_digest_names_no_one_image(tmp_path):

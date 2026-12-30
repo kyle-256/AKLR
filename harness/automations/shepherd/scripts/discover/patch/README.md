@@ -27,11 +27,16 @@ command runs as root. Only SGLang calls can be checked without a card today.
   whole flow (`discover.flow`) takes the directory for a workload only by it.
 
   ```bash
-  mkdir -p IMAGE/rootfs
-  crane export REF - | tar -x -C IMAGE/rootfs
-  crane config REF > IMAGE/config.json
-  crane manifest REF > IMAGE/manifest.json
+  python3 -I patch/prepare_image.py --image REF --out IMAGE
   ```
+
+  It unpacks `REF` with `crane`, or with `--from DIR` shares an unpacked directory of the same image by hard link.
+  Where the workload is served on another AITER than the image holds, `--aiter-commit`, `--aiter-repo`, `--ck-repo`
+  and `--flydsl-wheel` put that one in its place and build its modules inside the image, which takes an hour or more on
+  64 cores; `--aiter-version` names the commit's version where the repository has no tags. It needs root.
+
+  An image that holds a copy of AKLR, or that something was installed into after it was unpacked, is refused: the
+  checks are of the tree under test.
 
   The flow's `check.image` may also name a directory that holds several of these. It takes the one unpacked from the
   workload's image whose installed AITER is the one the workload is served on, and stops at ① where none is. An image

@@ -117,6 +117,22 @@ def as_unpacked(directory):
         return False
 
 
+def aklr_copy(directory):
+    """Where the unpacked image holds AKLR of its own, as the image names the place, or None. A check is of the tree
+    under test: another AKLR beside it could be what is imported, or what an agent reads."""
+    rootfs = Path(directory, "rootfs")
+
+    def failed(error):
+        raise error  # a directory that cannot be listed is not one that holds nothing
+
+    for here, inner, _ in os.walk(rootfs, onerror=failed):
+        if os.path.basename(here) == "aklr" and {"core", "plugins"} <= set(inner):
+            return f"/{os.path.relpath(here, rootfs)}"
+        if record := next((n for n in inner if n.startswith("aklr-") and n.endswith("-info")), None):
+            return f"/{os.path.relpath(os.path.join(here, record), rootfs)}"
+    return None
+
+
 def unfit(directory, digest, commit):
     """``(why the unpacked image ``directory`` does not serve, "")`` or ``("", the commit of its AITER)``: ``digest``
     of the workload's image, ``commit`` of the AITER it is served on, or None where that is the image's own."""
@@ -133,16 +149,19 @@ def unfit(directory, digest, commit):
             return f"its config.json says AITER {named[:12]} and {installed[:12]} is installed", ""
         if commit and not registry.same_commit(installed, commit):
             return f"it holds AITER {installed[:12]}", ""
+        if found := aklr_copy(directory):
+            return f"it holds a copy of AKLR at {found}", ""
     except (OSError, ValueError, KeyError, TypeError) as error:
         return f"it cannot be read: {type(error).__name__}", ""
     return "", installed
 
 
-def how_to_prepare(commit):
-    other = f", and install AITER {commit} in it where the image's own is another" if commit else ""
+def how_to_prepare(image, commit):
+    other = f" --aiter-commit {commit} --aiter-repo REPO --ck-repo REPO --flydsl-wheel FILE" if commit else ""
     return (
-        'Prepare one in a new directory below the one the runner\'s "check" "image" names: unpack the image '
-        f"there as discover/patch/README.md says{other}."
+        'Prepare one in a new directory below the one the runner\'s "check" "image" names: python3 -I '
+        f"discover/patch/prepare_image.py --image {image} --out DIRECTORY/NAME{other} (it needs crane, or --from "
+        "an unpacked directory of the image; see discover/patch/README.md)."
     )
 
 
@@ -166,7 +185,7 @@ def choose(place, image, commit=None):
     needs = f"AITER {commit[:12]}" if commit else "the image's own AITER"
     looked = "; ".join(passed_over) or "there is none"
     said = f"the checks need {image} with {needs} installed. Of the images there: {looked}. "
-    raise Stop("check_image_missing", LOOKING, said + how_to_prepare(commit))
+    raise Stop("check_image_missing", LOOKING, said + how_to_prepare(image, commit))
 
 
 def closed_to_the_sandbox(directory):
